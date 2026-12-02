@@ -12,6 +12,7 @@ Changes a user of ziglint notices, newest first, in the
 
 ### Fixes
 
+- An inaccessible source path makes the command exit with status 1.
 - Z034, Z035, and Z036 resolve aliases through enclosing blocks and containers.
   Local aliases work, and shadowed names no longer resolve to file-scope declarations.
 
