@@ -274,7 +274,7 @@ fn parseLibDirFromZigEnv(allocator: Allocator, output: []const u8) ?[]const u8 {
 fn lintPath(allocator: Allocator, io: Io, path: []const u8, zig_lib_path: ?[]const u8, config: *const Config, use_color: bool, project_root: ?[]const u8, writer: *Io.Writer) !usize {
     const stat = Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
         try writer.print("error: cannot access '{s}': {}\n", .{ path, err });
-        return 0;
+        return 1;
     };
 
     if (stat.kind == .directory) {
@@ -654,6 +654,13 @@ test {
     _ = @import("doc_tests.zig");
     _ = explain;
     _ = rule_docs;
+}
+
+test "inaccessible source path counts as a failure" {
+    var buffer: [256]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const issues = try lintPath(std.testing.allocator, std.testing.io, "/dev/null/missing.zig", null, &.{}, false, null, &writer);
+    try std.testing.expectEqual(@as(usize, 1), issues);
 }
 
 test "parseLibDirFromZigEnv" {

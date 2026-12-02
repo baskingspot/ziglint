@@ -24,6 +24,9 @@ points it at another.
 
 - Z023 allows a format string after the allocator, as in
   `ArrayList.print(self, gpa, comptime fmt, args)`. `comptime T: type` there is still flagged.
+- An input the command cannot examine makes it exit with status 1: a missing
+  path, a file it cannot read, or a directory it cannot open or walk. It used
+  to report success for all four.
 - Z034, Z035, and Z036 resolve aliases through enclosing blocks and containers.
   Local aliases work, and shadowed names no longer resolve to file-scope declarations.
 - An eighth argument hid the rest: the parent map held eight children per node,
