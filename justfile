@@ -19,6 +19,11 @@ test-release-safe:
 [group("ci")]
 check: test test-release-safe
 
+[doc("Run this tree's ziglint. Arguments pass through: `just ziglint --explain Z024`, `just ziglint src`")]
+[group("dev")]
+ziglint *ARGS:
+    zig build run -- {{ ARGS }}
+
 [doc("Build the Nix package in the sandbox with no network, and print its version. A Nix build has no .git, so the version comes from build.zig.zon")]
 [group("test")]
 package:
@@ -54,10 +59,10 @@ fmt:
     oxfmt README.md AGENTS.md CHANGELOG.md docs/content docs/config.toml wrangler.jsonc .github .oxfmtrc.jsonc
     just --fmt
 
-[doc("Regenerate build.zig.zon.nix, the package's Zig dependencies, after a dependency bump. Then reapply the two Zig 0.17 edits the file's header names")]
+[doc("Regenerate build.zig.zon.nix, the package's Zig dependencies, after a dependency bump. `--17` picks the expression for this toolchain: it fetches through ZIG_GLOBAL_CACHE_DIR and unpacks the cache's tarball, which is the shape Zig 0.17 uses")]
 [group("build")]
 zon2nix:
-    zon2nix --nix=build.zig.zon.nix build.zig.zon
+    zon2nix --17 --nix=build.zig.zon.nix build.zig.zon
 
 [doc("Regenerate docs/content/rules from src/docs/rules. The changelog page is the root CHANGELOG.md, which baskingspot-docs copies in")]
 [group("docs")]

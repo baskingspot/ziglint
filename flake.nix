@@ -44,14 +44,12 @@
               config.devShells.docs
               config.devShells."zig-0-17"
             ];
-            # The released ziglint, pointed at this toolchain's std, for
-            # `ziglint --explain` and for linting a tree that is not this one.
-            # This repo's own source is linted from source by `zig build test`,
-            # so a rule change is felt before it ships.
-            packages = [
-              config.packages."ziglint-0-17"
-              inputs.zon2nix.packages.${system}.zon2nix
-            ];
+            # No ziglint here on purpose. A repo gets the released ziglint
+            # from the flake module; this repo IS ziglint, so a stale release
+            # on PATH would stand in for the source being edited. `just
+            # ziglint` runs the one built from this tree, and `zig build test`
+            # lints this source with it.
+            packages = [ inputs.zon2nix.packages.${system}.zon2nix ];
           };
         };
     };
