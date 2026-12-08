@@ -584,6 +584,15 @@ fn buildParentMap(self: *Linter) void {
                 }
                 continue;
             },
+            .@"return" => {
+                // Traversal does not descend into return expressions, but the
+                // expression still belongs to the return. Rules ask for this
+                // parent to tell a returned value from a bound one.
+                if (self.tree.nodeData(node).opt_node.unwrap()) |expr| {
+                    self.parent_map[@intFromEnum(expr)] = node.toOptional();
+                }
+                continue;
+            },
             else => {},
         }
 
