@@ -38,7 +38,7 @@ build-targets:
 [doc("Lint the ast-grep rules, Zig, Nix, Markdown, the workflows, and this justfile: baskingspot-lint, zig fmt, nix fmt, oxfmt, actionlint, zizmor, and just --fmt. ziglint is its own business: `zig build test` runs it on src from source. docs/releases is history and stays as written")]
 [group("lint")]
 lint:
-    baskingspot-lint src
+    baskingspot-lint src site.zig
     zig fmt --check src build.zig build.zig.zon site.zig
     nix fmt -- --ci
     oxfmt --check README.md AGENTS.md CHANGELOG.md docs/content docs/config.toml wrangler.jsonc .github .oxfmtrc.jsonc

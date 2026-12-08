@@ -10,6 +10,9 @@
 //! into the site and anchors its headings, so the history is written once.
 
 const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const print = std.debug.print;
 
 const Rule = struct {
     code: []const u8,
@@ -23,7 +26,7 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 3) {
-        std.debug.print("Usage: {s} <rules-dir> <content-dir>\n", .{args[0]});
+        print("Usage: {s} <rules-dir> <content-dir>\n", .{args[0]});
         return error.InvalidArgs;
     }
     const rules_dir = args[1];
@@ -38,20 +41,20 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn fail(path: []const u8, err: anyerror) error{InvalidInput} {
-    std.debug.print("site: {s}: {s}\n", .{ path, @errorName(err) });
+    print("site: {s}: {s}\n", .{ path, @errorName(err) });
     return error.InvalidInput;
 }
 
-fn readFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
-    return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(8 << 20)) catch |err| {
+fn readFile(allocator: Allocator, io: Io, path: []const u8) ![]const u8 {
+    return Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(8 << 20)) catch |err| {
         return fail(path, err);
     };
 }
 
 /// The names of the `.md` files in `dir`, sorted. Only the rules directory is
 /// read, so a flat listing is enough.
-fn listMarkdown(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![]const []const u8 {
-    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| {
+fn listMarkdown(allocator: Allocator, io: Io, dir_path: []const u8) ![]const []const u8 {
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| {
         return fail(dir_path, err);
     };
     defer dir.close(io);
@@ -111,12 +114,12 @@ fn unquote(text: []const u8) []const u8 {
     return text;
 }
 
-fn readRules(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) ![]const Rule {
+fn readRules(allocator: Allocator, io: Io, dir: []const u8) ![]const Rule {
     const names = try listMarkdown(allocator, io, dir);
 
     var rules: std.ArrayList(Rule) = .empty;
     for (names) |name| {
-        const path = try std.Io.Dir.path.join(allocator, &.{ dir, name });
+        const path = try Io.Dir.path.join(allocator, &.{ dir, name });
         const text = try readFile(allocator, io, path);
         const parts = splitFrontmatter(text);
         const code = if (parts.rule.len > 0) parts.rule else std.mem.trimEnd(u8, name, ".md");
@@ -126,19 +129,19 @@ fn readRules(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) ![]const
     return rules.toOwnedSlice(allocator);
 }
 
-fn writePage(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8, title: []const u8, template: []const u8, body: []const u8) !void {
+fn writePage(allocator: Allocator, io: Io, dir: []const u8, name: []const u8, title: []const u8, template: []const u8, body: []const u8) !void {
     const escaped = try escapeToml(allocator, title);
     const page = try allocator.print(
         "+++\ntitle = \"{s}\"\ntemplate = \"{s}\"\n+++\n\n{s}\n",
         .{ escaped, template, std.mem.trim(u8, body, "\n") },
     );
-    const path = try std.Io.Dir.path.join(allocator, &.{ dir, name });
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = page }) catch |err| {
+    const path = try Io.Dir.path.join(allocator, &.{ dir, name });
+    Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = page }) catch |err| {
         return fail(path, err);
     };
 }
 
-fn escapeToml(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
+fn escapeToml(allocator: Allocator, text: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (text) |byte| {
         switch (byte) {
@@ -152,16 +155,16 @@ fn escapeToml(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
     return out.toOwnedSlice(allocator);
 }
 
-fn replaceDir(io: std.Io, path: []const u8) !void {
+fn replaceDir(io: Io, path: []const u8) !void {
     // deleteTree returns without error when the path is already gone.
-    std.Io.Dir.cwd().deleteTree(io, path) catch |err| return fail(path, err);
-    std.Io.Dir.cwd().createDirPath(io, path) catch |err| {
+    Io.Dir.cwd().deleteTree(io, path) catch |err| return fail(path, err);
+    Io.Dir.cwd().createDirPath(io, path) catch |err| {
         return fail(path, err);
     };
 }
 
-fn writeRules(allocator: std.mem.Allocator, io: std.Io, content_dir: []const u8, rules: []const Rule) !void {
-    const dir = try std.Io.Dir.path.join(allocator, &.{ content_dir, "rules" });
+fn writeRules(allocator: Allocator, io: Io, content_dir: []const u8, rules: []const Rule) !void {
+    const dir = try Io.Dir.path.join(allocator, &.{ content_dir, "rules" });
     try replaceDir(io, dir);
 
     var index: std.ArrayList(u8) = .empty;
@@ -186,7 +189,7 @@ fn writeRules(allocator: std.mem.Allocator, io: std.Io, content_dir: []const u8,
 /// A rule that mentions another writes `[Z005](Z005.md)`, which is right for a
 /// file beside it and wrong for a page whose path is `z005/`. Rewrite those
 /// links; an outside link is left alone.
-fn ruleLinks(allocator: std.mem.Allocator, body: []const u8) ![]const u8 {
+fn ruleLinks(allocator: Allocator, body: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var rest = body;
     while (std.mem.find(u8, rest, "](Z")) |start| {
@@ -213,12 +216,12 @@ fn ruleLinks(allocator: std.mem.Allocator, body: []const u8) ![]const u8 {
 /// contains `{{` is an expression to it. Z034 has `writer.print("{{}}", .{})`.
 /// Wrap such a body in Tera's raw block. The markdown twin keeps the two tags;
 /// the alternative is a corrupt example.
-fn protectTera(allocator: std.mem.Allocator, body: []const u8) ![]const u8 {
+fn protectTera(allocator: Allocator, body: []const u8) ![]const u8 {
     if (std.mem.find(u8, body, "{{") == null and std.mem.find(u8, body, "{%") == null) return body;
     return allocator.print("{{% raw %}}\n{s}\n{{% endraw %}}", .{body});
 }
 
-fn lowercase(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
+fn lowercase(allocator: Allocator, text: []const u8) ![]const u8 {
     const out = try allocator.dupe(u8, text);
     for (out) |*byte| byte.* = std.ascii.toLower(byte.*);
     return out;
