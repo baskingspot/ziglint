@@ -9,7 +9,7 @@ Opinionated linting to keep your agent in check.
 
 A compiler does not care that a function is named `MyBadName`, that an import is unused, or that a materialized type hides a private one. An agent learns the same way, from the error it gets, and there is no error to get. ziglint reads the AST that `std.zig.Ast` gives it and reports the 36 things the house style says are wrong, each with a note that says why.
 
-It has no dependencies, runs on the Zig tree you point it at, and prints one line per finding: `Z024: src/Linter.zig:31: line exceeds 120 bytes (252 bytes)`.
+It ships as one static binary with no C dependencies, runs on the Zig tree you point it at, and prints one line per finding: `Z024: src/Linter.zig:31: line exceeds 120 bytes (252 bytes)`. `--fix` applies the edits the fixers know and re-checks what is left.
 
 ## What is in it
 
@@ -19,7 +19,7 @@ It has no dependencies, runs on the Zig tree you point it at, and prints one lin
 
 Not implemented:
 
-- An autofix. A finding names the line and the rule, and the edit is yours.
+- An autofix for every rule. `--fix` covers the ones whose edit is mechanical; the rest name the line and leave the edit to you.
 - Formatting. `zig fmt` owns layout, and ziglint never runs it.
 - A rule over what a parse cannot see: a name built at comptime, a type that exists only after instantiation, or a generated file.
 

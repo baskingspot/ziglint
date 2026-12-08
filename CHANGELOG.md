@@ -5,15 +5,29 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+### Zig 0.17
+
+ziglint now builds with Zig 0.17. It parses the source it is given, so a tree
+on an older release still lints. The standard library that the deprecation
+checks read is the one that ships with the toolchain, and `--zig-lib-path`
+points it at another.
+
 ### Added
 
 - Z037 reports unreferenced container-scoped constants, variables, and functions.
   Public, exported, and test declarations are excluded.
+- `--name=value` works for every option, and short options cluster: `-vv`,
+  `-h`. The same cursor handles `--`, so a path that starts with a dash is a
+  path.
 
 ### Fixes
 
 - Z034, Z035, and Z036 resolve aliases through enclosing blocks and containers.
   Local aliases work, and shadowed names no longer resolve to file-scope declarations.
+- An eighth argument hid the rest: the parent map held eight children per node,
+  so the ninth argument of a call had no parent and was never walked. The same
+  cap hid a local alias declared after the eighth statement in a block, which
+  silenced Z011, Z034, and Z035 there.
 
 ## [0.9.0] - 2026-11-24
 

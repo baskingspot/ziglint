@@ -13,7 +13,8 @@ and each with a note that says why the rule exists.
 - [Rules](#rules): what the 36 checks cover, and how to turn one off. The [rule reference](rules/) has the note for each.
 - [Inline ignores](#inline-ignores): one comment silences one rule on one line, so a deliberate exception costs one line of prose.
 - [Reading a rule](#reading-a-rule): `ziglint --explain Z024` prints the note in the terminal, and `--list-rules` prints every code and title.
-- [Limits](#limits): no autofix, no formatting, and nothing a parse cannot see.
+- [Fix it](#fix-it): `--fix` applies the mechanical edits and re-checks what is left.
+- [Limits](#limits): a fix for some rules and not others, no formatting, and nothing a parse cannot see.
 
 # Getting started
 
@@ -165,7 +166,7 @@ terminal and on the [rule reference](rules/).
 
 # Limits
 
-- No autofix. A finding names the line and the rule; the edit is yours.
+- Not every rule has a fix. A finding always names the line and the rule.
 - No formatting. `zig fmt` owns layout, and ziglint does not run it.
 - A rule reads what a parse can see. A name built at comptime, a type that only exists after instantiation, and a generated file are out of reach.
 - The rules are opinions. A project that disagrees turns one off in `.ziglint.zon` and says why in the commit that does it.
