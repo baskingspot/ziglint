@@ -72,6 +72,20 @@ line. Pass paths to override the config:
 ziglint src build.zig
 ```
 
+## Fix it
+
+`--fix` applies the edits rules can make on their own, then reports what is
+left. A file is written only when the edited result parses, and the output is
+re-rendered with Zig's formatter, so fixed files stay `zig fmt` clean:
+
+```sh
+ziglint --fix
+ziglint --fix --only Z024 src
+```
+
+The rules with a fix are Z007, Z013, Z018, Z024, Z025, Z029, and Z034. A rule
+without one keeps reporting.
+
 ## Configure it
 
 `.ziglint.zon` is a plain Zig object:
@@ -120,6 +134,18 @@ fn AnotherBadName() void {}
 
 An ignore names one code. Two codes take two comments, and a comment that
 names no code silences nothing.
+
+A block silences a rule between a start and an end marker. The end is optional;
+an unterminated block runs to the end of the file:
+
+```zig
+// ziglint-ignore-start: Z024
+const table = [_][]const u8{ "one", "two", "three", "four", "five" };
+// ziglint-ignore-end: Z024
+```
+
+Both markers take a comma or space separated rule list, and `all` for every
+rule. Blocks nest, and `--fix` skips ignored lines.
 
 # Reading a rule
 

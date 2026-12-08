@@ -32,6 +32,12 @@ type_resolver: ?*TypeResolver = null,
 module_path: ?[]const u8 = null,
 config: *const Config = &default_config,
 allocated_contexts: std.ArrayList([]const u8) = .empty,
+/// Backing storage for `Diagnostic.fixes` slices, freed at deinit.
+allocated_fixes: std.ArrayList([]Fix) = .empty,
+/// `ziglint-ignore-start` / `ziglint-ignore-end` regions, built once per lint.
+ignore_ranges: std.ArrayList(IgnoreRange) = .empty,
+/// Single-line `ziglint-ignore:` directives, built once per lint.
+line_ignores: std.ArrayList(LineIgnore) = .empty,
 public_types: std.StringHashMapUnmanaged(void) = .empty,
 imported_types: std.StringHashMapUnmanaged(void) = .empty,
 import_bindings: std.StringHashMapUnmanaged(ImportInfo) = .empty,
@@ -52,6 +58,8 @@ const default_config: Config = .{};
 
 const ImportInfo = struct {
     name_token: Ast.TokenIndex,
+    /// Declaration node, so Z013 can delete the whole binding.
+    node: Ast.Node.Index,
     is_pub: bool,
     is_discard: bool,
 };
@@ -62,12 +70,65 @@ const ContainerDecl = struct {
     is_import: bool,
 };
 
+/// Rule codes are used as bit positions in ignore masks.
+const max_rule_mask_bits = 64;
+
+/// Every rule's bit, for `ziglint-ignore: all`.
+const all_rules_mask: u64 = blk: {
+    var mask: u64 = 0;
+    for (@typeInfo(rules.Rule).@"enum".fields) |field| {
+        if (field.value >= max_rule_mask_bits) {
+            @compileError("rule code does not fit in an ignore mask");
+        }
+        mask |= @as(u64, 1) << @intCast(field.value);
+    }
+    break :blk mask;
+};
+
+fn ruleMask(rule: rules.Rule) u64 {
+    return @as(u64, 1) << @intCast(@intFromEnum(rule));
+}
+
+/// One `ziglint-ignore-start` ... `ziglint-ignore-end` region. `end` is
+/// exclusive; a block with no end marker runs to the end of the file.
+const IgnoreRange = struct {
+    start: u32,
+    end: u32,
+    mask: u64,
+};
+
+/// A single-line `ziglint-ignore:` directive and the rules it names.
+const LineIgnore = struct {
+    line: u32,
+    mask: u64,
+};
+
+const IgnoreKind = enum { line, start, end };
+
+const IgnoreDirective = struct {
+    kind: IgnoreKind,
+    mask: u64,
+};
+
+/// A source edit that resolves a diagnostic. `start` and `end` are byte
+/// offsets into the linter's source, and `start == end` is a pure insertion.
+/// Replacement text is a static literal or owned by the linter, so it stays
+/// valid until `deinit`.
+pub const Fix = struct {
+    start: u32,
+    end: u32,
+    replacement: []const u8,
+};
+
 pub const Diagnostic = struct {
     path: []const u8,
     line: u32,
     column: u32,
     rule: rules.Rule,
     context: []const u8 = "",
+    /// Edits that resolve this diagnostic, applied as a group. Empty when the
+    /// rule has no mechanical fix. Ignored by the reporter; only `--fix` uses it.
+    fixes: []const Fix = &.{},
 
     // ANSI escape codes
     const dim = "\x1b[2m";
@@ -143,6 +204,10 @@ pub fn deinit(self: *Linter) void {
         self.allocator.free(ctx);
     }
     self.allocated_contexts.deinit(self.allocator);
+    for (self.allocated_fixes.items) |fixes| self.allocator.free(fixes);
+    self.allocated_fixes.deinit(self.allocator);
+    self.ignore_ranges.deinit(self.allocator);
+    self.line_ignores.deinit(self.allocator);
     self.tree.deinit(self.allocator);
     self.diagnostics.deinit(self.allocator);
     self.seen_imports.deinit(self.allocator);
@@ -172,6 +237,8 @@ pub fn lint(self: *Linter) void {
     const cyan = if (self.use_color) "\x1b[36m" else "";
     const yellow = if (self.use_color) "\x1b[33m" else "";
     const reset = if (self.use_color) "\x1b[0m" else "";
+
+    self.buildIgnores();
 
     self.checkParseErrors();
     if (self.tree.errors.len > 0) return;
@@ -324,14 +391,14 @@ fn checkUnusedImports(self: *Linter) void {
         // Discarded imports `_ = @import(...)` are always unused
         if (info.is_discard) {
             const loc = self.tree.tokenLocation(0, info.name_token);
-            self.report(loc, .Z013, name);
+            self.reportWithFixes(loc, .Z013, name, self.declarationDeletionFixes(info.node));
             continue;
         }
 
         // Check if the bound name is used elsewhere
         if (!self.used_identifiers.contains(name)) {
             const loc = self.tree.tokenLocation(0, info.name_token);
-            self.report(loc, .Z013, name);
+            self.reportWithFixes(loc, .Z013, name, self.declarationDeletionFixes(info.node));
         }
     }
 }
@@ -2520,7 +2587,7 @@ fn checkVarDecl(self: *Linter, node: Ast.Node.Index) void {
         }
     }
 
-    self.checkDupeImport(var_decl, name_token);
+    self.checkDupeImport(var_decl, name_token, node);
     self.checkRedundantAsInVarDecl(var_decl);
 }
 
@@ -2538,7 +2605,7 @@ fn checkRedundantAsInVarDecl(self: *Linter, var_decl: Ast.full.VarDecl) void {
     // Compare types
     if (std.mem.eql(u8, decl_type_name, as_type_name)) {
         const loc = self.tree.tokenLocation(0, self.tree.nodeMainToken(init_node));
-        self.report(loc, .Z018, as_type_name);
+        self.reportWithFixes(loc, .Z018, as_type_name, self.redundantAsFixes(init_node));
     }
 }
 
@@ -2556,6 +2623,7 @@ fn trackImportBinding(self: *Linter, node: Ast.Node.Index, var_decl: Ast.full.Va
 
     self.import_bindings.put(self.allocator, name, .{
         .name_token = name_token,
+        .node = node,
         .is_pub = is_pub,
         .is_discard = is_discard,
         // ziglint-ignore: Z026 -- import tracking must survive OOM mid-lint
@@ -2581,7 +2649,7 @@ fn trackContainerDecl(self: *Linter, node: Ast.Node.Index, name_token: Ast.Token
     self.container_decls.append(self.allocator, decl) catch {};
 }
 
-fn checkDupeImport(self: *Linter, var_decl: Ast.full.VarDecl, name_token: Ast.TokenIndex) void {
+fn checkDupeImport(self: *Linter, var_decl: Ast.full.VarDecl, name_token: Ast.TokenIndex, node: Ast.Node.Index) void {
     const init_node = var_decl.ast.init_node.unwrap() orelse return;
 
     // Check if this is a @import call
@@ -2600,7 +2668,14 @@ fn checkDupeImport(self: *Linter, var_decl: Ast.full.VarDecl, name_token: Ast.To
     // Check for duplicate
     if (self.seen_imports.get(import_path)) |_| {
         const loc = self.tree.tokenLocation(0, name_token);
-        self.report(loc, .Z007, import_path);
+        // Deleting the duplicate is only safe when nothing refers to its name;
+        // a used second binding would leave dangling references.
+        const name = self.tree.tokenSlice(name_token);
+        const fixes: []const Fix = if (self.used_identifiers.contains(name))
+            &.{}
+        else
+            self.declarationDeletionFixes(node);
+        self.reportWithFixes(loc, .Z007, import_path, fixes);
     } else {
         // ziglint-ignore: Z026 -- import tracking must survive OOM mid-lint
         self.seen_imports.put(self.allocator, import_path, name_token) catch {};
@@ -2661,8 +2736,61 @@ fn checkCatchReturnAll(self: *Linter) void {
         if (!std.mem.eql(u8, payload_name, return_name)) continue;
 
         const loc = self.tree.tokenLocation(0, catch_token);
-        self.report(loc, .Z025, payload_name);
+        self.reportWithFixes(loc, .Z025, payload_name, self.catchReturnFixes(node, data[0]));
     }
+}
+
+/// Z025's fix replaces the whole `catch |e| return e` tail with `try` in front
+/// of the operand. Only operands that bind tighter than `try` qualify; moving
+/// `try` inside a binary expression would change meaning.
+fn catchReturnFixes(self: *Linter, node: Ast.Node.Index, operand: Ast.Node.Index) []const Fix {
+    if (!bindsTighterThanTry(self.tree.nodeTag(operand))) return &.{};
+
+    // `return foo() catch |e| return e` already reads as intent, and `return
+    // try foo()` is exactly what Z017 asks to hoist. Leave the interaction to
+    // the user instead of trading one diagnostic for another.
+    if (self.parent_map.len > 0) {
+        if (self.parent_map[@intFromEnum(node)].unwrap()) |parent| {
+            if (self.tree.nodeTag(parent) == .@"return") return &.{};
+        }
+    }
+
+    const insert_at = self.tree.tokenStart(self.tree.firstToken(operand));
+    const delete_from = self.nodeEndToken(operand);
+    const delete_to = self.nodeEndToken(node);
+    if (delete_to <= delete_from) return &.{};
+
+    const edits = [2]Fix{
+        .{ .start = @intCast(insert_at), .end = @intCast(insert_at), .replacement = "try " },
+        .{ .start = @intCast(delete_from), .end = @intCast(delete_to), .replacement = "" },
+    };
+    return self.ownFixes(&edits);
+}
+
+/// Whether `try <expr>` parses as applying to the whole expression. Binary
+/// operators, `orelse`, blocks and control flow all bind looser than `try`.
+fn bindsTighterThanTry(tag: Ast.Node.Tag) bool {
+    return switch (tag) {
+        .identifier,
+        .number_literal,
+        .string_literal,
+        .char_literal,
+        .call,
+        .call_comma,
+        .call_one,
+        .call_one_comma,
+        .field_access,
+        .array_access,
+        .deref,
+        .unwrap_optional,
+        .grouped_expression,
+        .builtin_call_two,
+        .builtin_call_two_comma,
+        .builtin_call,
+        .builtin_call_comma,
+        => true,
+        else => false,
+    };
 }
 
 fn checkEmptyCatchAll(self: *Linter) void {
@@ -2745,8 +2873,44 @@ fn checkPrintLiteralArgs(self: *Linter) void {
         if (!self.isIoWriterExpr(node, callee_data[0])) continue;
 
         const loc = self.tree.tokenLocation(0, method_token);
-        self.report(loc, .Z034, "");
+        self.reportWithFixes(loc, .Z034, "", self.printLiteralFixes(method_token, call.ast.params));
     }
+}
+
+/// Z034's fix renames the method and drops the args tuple in one edit set.
+/// Doing only one of the two would leave a call that parses but is wrong, so
+/// both edits ride on the same diagnostic.
+fn printLiteralFixes(self: *Linter, method_token: Ast.TokenIndex, params: []const Ast.Node.Index) []const Fix {
+    // `print` collapses escaped braces: `print("{{}}", .{})` writes `{}`, while
+    // `writeAll("{{}}")` writes `{{}}`. Only a literal with no braces at all is
+    // interchangeable.
+    const literal = self.getNodeSource(params[0]);
+    if (std.mem.findAny(u8, literal, "{}") != null) return &.{};
+
+    const method_start = self.tree.tokenStart(method_token);
+    const method_end = method_start + self.tree.tokenSlice(method_token).len;
+
+    const args_start = self.nodeEndToken(params[0]);
+    var args_end = self.nodeEndToken(params[1]);
+    if (args_end <= args_start) return &.{};
+
+    // Swallow a trailing comma after the args tuple, so a call written across
+    // several lines collapses instead of keeping a dangling separator.
+    var probe = args_end;
+    while (probe < self.source.len and (self.source[probe] == ' ' or self.source[probe] == '\t')) probe += 1;
+    if (probe < self.source.len and self.source[probe] == ',') args_end = probe + 1;
+
+    const edits = [2]Fix{
+        .{ .start = @intCast(method_start), .end = @intCast(method_end), .replacement = "writeAll" },
+        .{ .start = @intCast(args_start), .end = @intCast(args_end), .replacement = "" },
+    };
+    return self.ownFixes(&edits);
+}
+
+/// Byte offset just past the last token of `node`.
+fn nodeEndToken(self: *Linter, node: Ast.Node.Index) usize {
+    const last = self.tree.lastToken(node);
+    return self.tree.tokenStart(last) + self.tree.tokenSlice(last).len;
 }
 
 /// Returns true when the argument is a string literal with no format
@@ -3215,8 +3379,40 @@ fn checkRedundantAsInReturn(self: *Linter, return_node: Ast.Node.Index, return_e
     // Compare types
     if (std.mem.eql(u8, as_type_name, fn_return_name)) {
         const loc = self.tree.tokenLocation(0, self.tree.nodeMainToken(return_node));
-        self.report(loc, .Z018, as_type_name);
+        self.reportWithFixes(loc, .Z018, as_type_name, self.redundantAsFixes(return_expr));
     }
+}
+
+/// Removes the `@as(T, ...)` wrapper, keeping the value expression. Every site
+/// that reports Z018 or Z029 hands this a node whose value stands alone (an
+/// initializer, a return value, a call argument, an element, a field value), so
+/// dropping the wrapper cannot change how the value binds.
+///
+/// A multi-line `@as` gets no fix: deleting its brackets leaves the value on a
+/// line of its own, which is not the shape anyone writes.
+fn redundantAsFixes(self: *Linter, node: Ast.Node.Index) []const Fix {
+    var buf: [2]Ast.Node.Index = undefined;
+    const params = self.tree.builtinCallParams(&buf, node) orelse return &.{};
+    if (params.len != 2) return &.{};
+
+    const as_token = self.tree.nodeMainToken(node);
+    const close = self.tree.lastToken(node);
+    if (!std.mem.eql(u8, self.tree.tokenSlice(close), ")")) return &.{};
+
+    const as_loc = self.tree.tokenLocation(0, as_token);
+    const close_loc = self.tree.tokenLocation(0, close);
+    if (as_loc.line != close_loc.line) return &.{};
+
+    const prefix_start = self.tree.tokenStart(as_token);
+    const value_start = self.tree.tokenStart(self.tree.firstToken(params[1]));
+    const close_start = self.tree.tokenStart(close);
+    if (value_start <= prefix_start or close_start < value_start) return &.{};
+
+    const edits = [2]Fix{
+        .{ .start = @intCast(prefix_start), .end = @intCast(value_start), .replacement = "" },
+        .{ .start = @intCast(close_start), .end = @intCast(close_start + 1), .replacement = "" },
+    };
+    return self.ownFixes(&edits);
 }
 
 fn getAsTypeName(self: *Linter, node: Ast.Node.Index) ?[]const u8 {
@@ -3275,7 +3471,7 @@ fn checkRedundantAsInCallArgs(self: *Linter, node: Ast.Node.Index) void {
 
         if (std.mem.eql(u8, as_type_name, param_type_name)) {
             const loc = self.tree.tokenLocation(0, self.tree.nodeMainToken(arg));
-            self.report(loc, .Z029, as_type_name);
+            self.reportWithFixes(loc, .Z029, as_type_name, self.redundantAsFixes(arg));
         }
     }
 }
@@ -3328,7 +3524,7 @@ fn checkRedundantAsInArrayInit(self: *Linter, node: Ast.Node.Index) void {
         const as_type_name = self.getAsTypeName(elem) orelse continue;
         if (std.mem.eql(u8, as_type_name, elem_type_name)) {
             const loc = self.tree.tokenLocation(0, self.tree.nodeMainToken(elem));
-            self.report(loc, .Z029, as_type_name);
+            self.reportWithFixes(loc, .Z029, as_type_name, self.redundantAsFixes(elem));
         }
     }
 }
@@ -3373,7 +3569,7 @@ fn checkRedundantAsInStructInit(self: *Linter, node: Ast.Node.Index) void {
         const field_type_name = self.findContainerFieldType(struct_type_name, field_name) orelse continue;
         if (std.mem.eql(u8, as_type_name, field_type_name)) {
             const loc = self.tree.tokenLocation(0, self.tree.nodeMainToken(field_value));
-            self.report(loc, .Z029, as_type_name);
+            self.reportWithFixes(loc, .Z029, as_type_name, self.redundantAsFixes(field_value));
         }
     }
 }
@@ -4204,8 +4400,14 @@ fn isCamelCase(name: []const u8) bool {
 }
 
 fn isIgnored(self: *Linter, line: usize, rule: rules.Rule) bool {
-    // Check inline comment on current line
-    if (self.lineHasIgnore(self.getLineText(line), rule)) return true;
+    const bit = ruleMask(rule);
+
+    for (self.ignore_ranges.items) |range| {
+        if (line >= range.start and line < range.end and (range.mask & bit) != 0) return true;
+    }
+
+    // Check inline directive on this line
+    if (self.lineHasIgnore(line, bit)) return true;
 
     // Check preceding comment-only lines (walk back through consecutive comments)
     var check_line = line;
@@ -4214,18 +4416,176 @@ fn isIgnored(self: *Linter, line: usize, rule: rules.Rule) bool {
         const prev_line = self.getLineText(check_line);
         const trimmed = std.mem.trimStart(u8, prev_line, " \t");
         if (!std.mem.startsWith(u8, trimmed, "//")) break;
-        if (self.lineHasIgnore(prev_line, rule)) return true;
+        if (self.lineHasIgnore(check_line, bit)) return true;
     }
 
     return false;
 }
 
-fn lineHasIgnore(_: *Linter, line_text: []const u8, rule: rules.Rule) bool {
-    if (std.mem.find(u8, line_text, "// ziglint-ignore:")) |idx| {
-        const ignore_part = line_text[idx + 18 ..];
-        if (std.mem.find(u8, ignore_part, rule.code()) != null) return true;
+fn lineHasIgnore(self: *Linter, line: usize, bit: u64) bool {
+    for (self.line_ignores.items) |entry| {
+        if (entry.line == line and (entry.mask & bit) != 0) return true;
     }
     return false;
+}
+
+/// Collects ignore directives once per lint. This walks comment text itself
+/// rather than raw lines, so a `ziglint-ignore` inside a string literal is not
+/// mistaken for a directive.
+fn buildIgnores(self: *Linter) void {
+    var line: u32 = 0;
+
+    // Depth per rule so nested blocks behave, and the start line of the
+    // outermost block for each rule.
+    var depth: [max_rule_mask_bits]u32 = @splat(0);
+    var start: [max_rule_mask_bits]?u32 = @splat(null);
+
+    var i: usize = 0;
+    while (i < self.source.len) {
+        switch (self.source[i]) {
+            '"' => i = skipQuoted(self.source, i, '"'),
+            '\'' => i = skipQuoted(self.source, i, '\''),
+            '\\' => {
+                // A multiline string line is string content to the end of the
+                // line, including any `//` in it.
+                if (i + 1 < self.source.len and self.source[i + 1] == '\\') {
+                    while (i < self.source.len and self.source[i] != '\n') i += 1;
+                } else i += 1;
+            },
+            '/' => {
+                if (i + 1 >= self.source.len or self.source[i + 1] != '/') {
+                    i += 1;
+                    continue;
+                }
+                const comment_start = i;
+                while (i < self.source.len and self.source[i] != '\n') i += 1;
+                const directive = parseIgnoreDirective(self.source[comment_start..i]) orelse continue;
+                switch (directive.kind) {
+                    // ziglint-ignore: Z026 -- a dropped directive reports more, never less
+                    .line => self.line_ignores.append(self.allocator, .{ .line = line, .mask = directive.mask }) catch {},
+                    .start => openIgnoreBlock(&depth, &start, directive.mask, line),
+                    .end => closeIgnoreBlock(self, &depth, &start, directive.mask, line),
+                }
+            },
+            '\n' => {
+                line += 1;
+                i += 1;
+            },
+            else => i += 1,
+        }
+    }
+
+    // A block that is never closed runs to the end of the file.
+    closeIgnoreBlock(self, &depth, &start, all_rules_mask, line + 1);
+}
+
+/// Advances past a quoted literal. An unterminated literal stops at the newline
+/// so the caller's line count stays honest.
+fn skipQuoted(source: []const u8, start: usize, quote: u8) usize {
+    var i = start + 1;
+    while (i < source.len) {
+        switch (source[i]) {
+            '\\' => i += 2,
+            '\n' => return i,
+            else => {
+                if (source[i] == quote) return i + 1;
+                i += 1;
+            },
+        }
+    }
+    return source.len;
+}
+
+fn openIgnoreBlock(depth: *[max_rule_mask_bits]u32, start: *[max_rule_mask_bits]?u32, mask: u64, line: u32) void {
+    var bits = mask;
+    while (bits != 0) {
+        const i = @ctz(bits);
+        bits &= bits - 1;
+        if (depth[i] == 0) start[i] = line;
+        depth[i] += 1;
+    }
+}
+
+/// Closes the listed rules and records a range for each that reaches depth 0,
+/// so a nested block only ends when its outermost start is matched.
+fn closeIgnoreBlock(
+    self: *Linter,
+    depth: *[max_rule_mask_bits]u32,
+    start: *[max_rule_mask_bits]?u32,
+    mask: u64,
+    line: u32,
+) void {
+    var bits = mask;
+    while (bits != 0) {
+        const i = @ctz(bits);
+        bits &= bits - 1;
+        if (depth[i] == 0) continue;
+        depth[i] -= 1;
+        if (depth[i] != 0) continue;
+        const begin = start[i] orelse continue;
+        start[i] = null;
+        if (line <= begin) continue;
+        self.ignore_ranges.append(self.allocator, .{
+            .start = begin,
+            .end = line,
+            .mask = @as(u64, 1) << @intCast(i),
+            // ziglint-ignore: Z026 -- a dropped directive reports more, never less
+        }) catch {};
+    }
+}
+
+/// Parses a comment token such as `// ziglint-ignore: Z024`.
+/// Returns null for any comment that is not a directive.
+fn parseIgnoreDirective(comment: []const u8) ?IgnoreDirective {
+    var text = std.mem.trimStart(u8, comment, "/");
+    text = std.mem.trimStart(u8, text, "!");
+    text = std.mem.trimStart(u8, text, " \t");
+
+    // A bare start or end marker, like `zig fmt: off`, covers every rule. A
+    // list that names no known rule silences nothing, so a typo cannot turn
+    // into a blanket ignore.
+    if (directiveList(text, "ziglint-ignore-start")) |list| {
+        const mask = parseRuleMask(list, all_rules_mask);
+        if (mask == 0) return null;
+        return .{ .kind = .start, .mask = mask };
+    }
+    if (directiveList(text, "ziglint-ignore-end")) |list| {
+        const mask = parseRuleMask(list, all_rules_mask);
+        if (mask == 0) return null;
+        return .{ .kind = .end, .mask = mask };
+    }
+    if (directiveList(text, "ziglint-ignore")) |list| {
+        const mask = parseRuleMask(list, 0);
+        if (mask == 0) return null;
+        return .{ .kind = .line, .mask = mask };
+    }
+    return null;
+}
+
+/// Returns the text after `name`, with the optional `:` removed. Null when the
+/// comment does not start with that directive name.
+fn directiveList(text: []const u8, name: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, text, name)) return null;
+    var rest = text[name.len..];
+    rest = std.mem.trimStart(u8, rest, " \t");
+    if (rest.len > 0 and rest[0] == ':') rest = rest[1..];
+    return rest;
+}
+
+/// Reads a rule list separated by commas or whitespace. `all` means every rule,
+/// and unknown names are ignored so a typo silences nothing. An empty list
+/// yields `empty_mask`.
+fn parseRuleMask(text: []const u8, empty_mask: u64) u64 {
+    const trimmed = std.mem.trim(u8, text, " \t\r");
+    if (trimmed.len == 0) return empty_mask;
+
+    var mask: u64 = 0;
+    var words = std.mem.tokenizeAny(u8, text, ", \t\r");
+    while (words.next()) |word| {
+        if (std.ascii.eqlIgnoreCase(word, "all")) return all_rules_mask;
+        if (std.meta.stringToEnum(rules.Rule, word)) |rule| mask |= ruleMask(rule);
+    }
+    return mask;
 }
 
 fn getLineText(self: *Linter, line: usize) []const u8 {
@@ -4254,16 +4614,7 @@ fn checkLineLength(self: *Linter) void {
 
     for (self.source, 0..) |c, i| {
         if (c == '\n') {
-            const line_len = sourceLineByteLength(self.source, line_start, i);
-            if (line_len > max_len) {
-                // Format: "actual_len\x00max_len" for the error message
-                const context = std.fmt.allocPrint(self.allocator, "{}\x00{}", .{ line_len, max_len }) catch continue;
-                self.allocated_contexts.append(self.allocator, context) catch {
-                    self.allocator.free(context);
-                    continue;
-                };
-                self.reportLineLength(line_num, context, max_len);
-            }
+            self.checkOneLine(line_num, line_start, i, max_len);
             line_num += 1;
             line_start = i + 1;
         }
@@ -4271,24 +4622,27 @@ fn checkLineLength(self: *Linter) void {
 
     // Check last line if not terminated with newline
     if (line_start < self.source.len) {
-        const line_len = sourceLineByteLength(self.source, line_start, self.source.len);
-        if (line_len > max_len) {
-            const context = std.fmt.allocPrint(self.allocator, "{}\x00{}", .{ line_len, max_len }) catch return;
-            self.allocated_contexts.append(self.allocator, context) catch {
-                self.allocator.free(context);
-                return;
-            };
-            self.reportLineLength(line_num, context, max_len);
-        }
+        self.checkOneLine(line_num, line_start, self.source.len, max_len);
     }
 }
 
-fn sourceLineByteLength(source: []const u8, start: usize, end: usize) usize {
-    const content_end = if (end > start and source[end - 1] == '\r') end - 1 else end;
-    return content_end - start;
+/// `line_end` is exclusive and may include a trailing `\r`; CRLF terminators
+/// are not counted against the limit.
+fn checkOneLine(self: *Linter, line_num: usize, line_start: usize, line_end: usize, max_len: u32) void {
+    const content_end = if (line_end > line_start and self.source[line_end - 1] == '\r') line_end - 1 else line_end;
+    const line_len = content_end - line_start;
+    if (line_len <= max_len) return;
+
+    // Format: "actual_len\x00max_len" for the error message
+    const context = std.fmt.allocPrint(self.allocator, "{}\x00{}", .{ line_len, max_len }) catch return;
+    self.allocated_contexts.append(self.allocator, context) catch {
+        self.allocator.free(context);
+        return;
+    };
+    self.reportLineLength(line_num, context, max_len, line_start, content_end);
 }
 
-fn reportLineLength(self: *Linter, line: usize, context: []const u8, max_len: u32) void {
+fn reportLineLength(self: *Linter, line: usize, context: []const u8, max_len: u32, line_start: usize, line_end: usize) void {
     if (self.isIgnored(line, .Z024)) return;
 
     self.diagnostics.append(self.allocator, .{
@@ -4297,8 +4651,274 @@ fn reportLineLength(self: *Linter, line: usize, context: []const u8, max_len: u3
         .column = @intCast(max_len + 1),
         .rule = .Z024,
         .context = context,
+        .fixes = self.lineWrapFixes(line_start, line_end, max_len),
         // ziglint-ignore: Z026 -- on OOM the diagnostic is dropped, not the pass
     }) catch {};
+}
+
+/// Nesting limits for `lineWrapFixes`. Real lines nest far below these; a line
+/// that exceeds them is left alone rather than risking a bogus edit.
+const max_wrap_groups = 64;
+const max_wrap_depth = 32;
+const max_wrap_commas = 64;
+
+const LineGroup = struct {
+    open: usize,
+    close: ?usize = null,
+};
+
+const LineComma = struct {
+    /// Bracket depth the comma sits at.
+    depth: usize,
+    /// Record index of the innermost enclosing group; null at depth 0.
+    group: ?usize,
+    offset: usize,
+};
+
+const LineScan = struct {
+    /// Every group opened on the line, in order. Records are never reused, so
+    /// a comma's `group` keeps pointing at its own opener even after the group
+    /// closes and a sibling opens at the same depth.
+    groups: [max_wrap_groups]LineGroup,
+    /// Indices into `groups` for the currently open groups.
+    stack: [max_wrap_depth]usize,
+    commas: [max_wrap_commas]LineComma,
+    group_count: usize = 0,
+    depth: usize = 0,
+    comma_count: usize = 0,
+    /// Byte offset of a `//` comment, when the line ends in one.
+    comment_start: ?usize = null,
+    /// A `=>` at depth 0 means a switch prong. Breaking the case list at a
+    /// top-level comma turns `3, 4 =>` into two prongs and stops parsing.
+    has_prong_arrow: bool = false,
+};
+
+/// Splits one line at its brackets and commas. Returns null when the line
+/// cannot be scanned safely: an unterminated string or char literal, or a
+/// `\\` multiline-string token, whose value a wrap would change.
+fn scanLineForBreaks(source: []const u8, start: usize, end: usize) ?LineScan {
+    var result: LineScan = .{ .groups = undefined, .stack = undefined, .commas = undefined };
+    var i = start;
+    while (i < end) {
+        switch (source[i]) {
+            '"' => {
+                i += 1;
+                while (i < end) {
+                    if (source[i] == '\\') {
+                        i += 2;
+                        continue;
+                    }
+                    if (source[i] == '"') break;
+                    i += 1;
+                }
+                if (i >= end) return null;
+                i += 1;
+            },
+            '\'' => {
+                i += 1;
+                while (i < end) {
+                    if (source[i] == '\\') {
+                        i += 2;
+                        continue;
+                    }
+                    if (source[i] == '\'') break;
+                    i += 1;
+                }
+                if (i >= end) return null;
+                i += 1;
+            },
+            '/' => {
+                if (i + 1 < end and source[i + 1] == '/') {
+                    result.comment_start = i;
+                    break;
+                }
+                i += 1;
+            },
+            '\\' => {
+                if (i + 1 < end and source[i + 1] == '\\') return null;
+                i += 1;
+            },
+            '(', '[', '{' => {
+                if (result.group_count == max_wrap_groups) return null;
+                if (result.depth == max_wrap_depth) return null;
+                result.groups[result.group_count] = .{ .open = i };
+                result.stack[result.depth] = result.group_count;
+                result.group_count += 1;
+                result.depth += 1;
+                i += 1;
+            },
+            ')', ']', '}' => {
+                if (result.depth > 0) {
+                    result.depth -= 1;
+                    result.groups[result.stack[result.depth]].close = i;
+                }
+                i += 1;
+            },
+            ',' => {
+                if (result.comma_count == max_wrap_commas) return null;
+                result.commas[result.comma_count] = .{
+                    .depth = result.depth,
+                    .group = if (result.depth > 0) result.stack[result.depth - 1] else null,
+                    .offset = i,
+                };
+                result.comma_count += 1;
+                i += 1;
+            },
+            '=' => {
+                if (result.depth == 0 and i + 1 < end and source[i + 1] == '>') {
+                    result.has_prong_arrow = true;
+                }
+                i += 1;
+            },
+            else => i += 1,
+        }
+    }
+    return result;
+}
+
+/// Builds the edits that wrap one over-long line: break after the shallowest
+/// enclosing opener, after each comma at that depth, and before the matching
+/// closer. Deeper commas are handled by the next `--fix` pass.
+///
+/// A trailing comma is what makes `Ast.render` keep the construct multi-line;
+/// without one it joins the arguments back onto a single line and the fix
+/// undoes itself. So the closer edit usually inserts `,\n`, not just `\n`.
+///
+/// Edits insert bare newlines and indentation comes from re-rendering the
+/// file, so no column arithmetic happens here.
+fn lineWrapFixes(self: *Linter, line_start: usize, line_end: usize, max_len: u32) []const Fix {
+    const scan = scanLineForBreaks(self.source, line_start, line_end) orelse return &.{};
+
+    // A trailing comment can be the only thing over the limit. Wrapping the
+    // code then churns it without making the line fit.
+    const code_end = scan.comment_start orelse line_end;
+    if (code_end - line_start <= max_len) return &.{};
+    if (scan.comma_count == 0) return &.{};
+
+    // Only commas that can grow a line break matter. A separator that ends the
+    // line (`f(a, b),` inside a tuple) would break nothing, and counting it
+    // would hide the real list one level down. A switch prong's case list is
+    // never a candidate: see `has_prong_arrow`.
+    var min_depth: usize = std.math.maxInt(usize);
+    for (scan.commas[0..scan.comma_count]) |comma| {
+        if (comma.offset + 1 >= code_end) continue;
+        if (scan.has_prong_arrow and comma.depth == 0) continue;
+        min_depth = @min(min_depth, comma.depth);
+    }
+    if (min_depth == std.math.maxInt(usize)) return &.{};
+
+    var edits: [max_wrap_commas + 3]Fix = undefined;
+    var edit_count: usize = 0;
+
+    // The list to explode is the one holding the first breakable comma at the
+    // shallowest depth. Any other list on the line is left to a later pass.
+    var group: ?LineGroup = null;
+    for (scan.commas[0..scan.comma_count]) |comma| {
+        if (comma.depth != min_depth or comma.offset + 1 >= code_end) continue;
+        if (scan.has_prong_arrow and comma.depth == 0) continue;
+        if (comma.group) |record| group = scan.groups[record];
+        break;
+    }
+
+    // Close the exploded group on its own line. When the text before the
+    // closer is `,` followed by spaces, the edit swallows the spaces; otherwise
+    // a stray blank line would survive re-rendering.
+    var close_fix: ?Fix = null;
+    if (group) |g| {
+        if (g.close) |close| {
+            if (close < code_end) {
+                var last = close;
+                while (last > line_start and (self.source[last - 1] == ' ' or self.source[last - 1] == '\t')) last -= 1;
+                if (last > line_start and self.source[last - 1] == ',') {
+                    close_fix = .{ .start = @intCast(last), .end = @intCast(close), .replacement = "\n" };
+                } else {
+                    close_fix = .{ .start = @intCast(close), .end = @intCast(close), .replacement = ",\n" };
+                }
+            }
+        }
+    }
+
+    if (group) |g| {
+        const after_open = g.open + 1;
+        if (after_open < code_end and (close_fix == null or after_open < close_fix.?.start)) {
+            edits[edit_count] = .{ .start = @intCast(after_open), .end = @intCast(after_open), .replacement = "\n" };
+            edit_count += 1;
+        }
+    }
+
+    for (scan.commas[0..scan.comma_count]) |comma| {
+        if (comma.depth != min_depth) continue;
+        if (scan.has_prong_arrow and comma.depth == 0) continue;
+        const after = comma.offset + 1;
+        if (after >= code_end) continue;
+        if (close_fix) |fix| {
+            if (after >= fix.start) continue;
+        }
+        edits[edit_count] = .{ .start = @intCast(after), .end = @intCast(after), .replacement = "\n" };
+        edit_count += 1;
+    }
+
+    if (close_fix) |fix| {
+        edits[edit_count] = fix;
+        edit_count += 1;
+    }
+
+    if (edit_count == 0) return &.{};
+
+    std.mem.sort(Fix, edits[0..edit_count], {}, fixStartsBefore);
+
+    return self.ownFixes(edits[0..edit_count]);
+}
+
+/// Copies a fix list into memory the linter frees at deinit.
+fn ownFixes(self: *Linter, fixes: []const Fix) []const Fix {
+    const owned = self.allocator.dupe(Fix, fixes) catch return &.{};
+    self.allocated_fixes.append(self.allocator, owned) catch {
+        self.allocator.free(owned);
+        return &.{};
+    };
+    return owned;
+}
+
+/// Deletes a declaration that sits on its own lines, including the trailing
+/// newline. A declaration that shares a line with other code gets no fix:
+/// deleting part of a line is not a mechanical edit.
+fn declarationDeletionFixes(self: *Linter, node: Ast.Node.Index) []const Fix {
+    const first = self.tree.firstToken(node);
+    const last = self.tree.lastToken(node);
+    if (first > last) return &.{};
+
+    const start = self.tree.tokenStart(first);
+    var end = self.tree.tokenStart(last) + self.tree.tokenSlice(last).len;
+    if (start >= end or end > self.source.len) return &.{};
+
+    // For a variable declaration the last token is the initializer, so the
+    // statement terminator sits just past it.
+    var probe = end;
+    while (probe < self.source.len and (self.source[probe] == ' ' or self.source[probe] == '\t')) probe += 1;
+    if (probe < self.source.len and self.source[probe] == ';') end = probe + 1;
+
+    var line_start = start;
+    while (line_start > 0 and self.source[line_start - 1] != '\n') line_start -= 1;
+
+    var line_end = end;
+    while (line_end < self.source.len and self.source[line_end] != '\n') line_end += 1;
+
+    for (self.source[line_start..start]) |c| {
+        if (c != ' ' and c != '\t') return &.{};
+    }
+    for (self.source[end..line_end]) |c| {
+        if (c != ' ' and c != '\t' and c != '\r') return &.{};
+    }
+    if (line_end < self.source.len) line_end += 1;
+
+    const edits = [1]Fix{.{ .start = @intCast(line_start), .end = @intCast(line_end), .replacement = "" }};
+    return self.ownFixes(&edits);
+}
+
+fn fixStartsBefore(_: void, lhs: Fix, rhs: Fix) bool {
+    if (lhs.start != rhs.start) return lhs.start < rhs.start;
+    return lhs.end < rhs.end;
 }
 
 pub fn diagnosticCount(self: *const Linter, rule: rules.Rule) usize {
@@ -4324,6 +4944,10 @@ fn trackContext(self: *Linter, context: []const u8) void {
 }
 
 fn report(self: *Linter, loc: Ast.Location, rule: rules.Rule, context: []const u8) void {
+    self.reportWithFixes(loc, rule, context, &.{});
+}
+
+fn reportWithFixes(self: *Linter, loc: Ast.Location, rule: rules.Rule, context: []const u8, fixes: []const Fix) void {
     if (self.isIgnored(loc.line, rule)) return;
 
     const line: u32 = @intCast(loc.line + 1);
@@ -4345,6 +4969,7 @@ fn report(self: *Linter, loc: Ast.Location, rule: rules.Rule, context: []const u
         .column = column,
         .rule = rule,
         .context = context,
+        .fixes = fixes,
         // ziglint-ignore: Z026 -- on OOM the diagnostic is dropped, not the pass
     }) catch {};
 }
@@ -5109,6 +5734,146 @@ test "inline ignore: multiple preceding with other comments" {
     linter.lint();
     try std.testing.expectEqual(0, linter.diagnosticCount(.Z001));
     try std.testing.expectEqual(0, linter.diagnosticCount(.Z006));
+}
+
+test "inline ignore: block suppresses everything inside" {
+    var linter: Linter = .init(std.testing.allocator,
+        \\// ziglint-ignore-start: Z001
+        \\fn BadOne() void {}
+        \\fn BadTwo() void {}
+        \\// ziglint-ignore-end: Z001
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try std.testing.expectEqual(0, linter.diagnosticCount(.Z001));
+}
+
+test "inline ignore: block does not extend past the end marker" {
+    var linter: Linter = .init(std.testing.allocator,
+        \\// ziglint-ignore-start: Z001
+        \\fn BadOne() void {}
+        \\// ziglint-ignore-end: Z001
+        \\fn BadTwo() void {}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try std.testing.expectEqual(1, linter.diagnosticCount(.Z001));
+}
+
+test "inline ignore: unterminated block runs to the end of the file" {
+    var linter: Linter = .init(std.testing.allocator,
+        \\fn fine() void {}
+        \\// ziglint-ignore-start: Z001
+        \\fn BadOne() void {}
+        \\fn BadTwo() void {}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try std.testing.expectEqual(0, linter.diagnosticCount(.Z001));
+}
+
+test "inline ignore: nested block closes only at the outer end" {
+    var linter: Linter = .init(std.testing.allocator,
+        \\// ziglint-ignore-start: Z001
+        \\fn BadOne() void {}
+        \\// ziglint-ignore-start: Z001
+        \\fn BadTwo() void {}
+        \\// ziglint-ignore-end: Z001
+        \\fn BadThree() void {}
+        \\// ziglint-ignore-end: Z001
+        \\fn BadFour() void {}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try std.testing.expectEqual(1, linter.diagnosticCount(.Z001));
+}
+
+test "inline ignore: block accepts a rule list and all" {
+    var linter: Linter = .init(std.testing.allocator,
+        \\// ziglint-ignore-start: Z001, Z006
+        \\fn BadOne() void {}
+        \\fn bad_two() void { const myVar = 1; _ = myVar; }
+        \\// ziglint-ignore-end: Z001, Z006
+        \\// ziglint-ignore-start: all
+        \\fn BadThree() void {}
+        \\// ziglint-ignore-end: all
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try std.testing.expectEqual(0, linter.diagnosticCount(.Z001));
+    try std.testing.expectEqual(0, linter.diagnosticCount(.Z006));
+}
+
+test "inline ignore: block ignores Z024" {
+    const long_line = "const x = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\";";
+    const source = try std.fmt.allocPrintSentinel(std.testing.allocator, "// ziglint-ignore-start: Z024\n{s}\n// ziglint-ignore-end: Z024\n", .{long_line}, 0);
+    defer std.testing.allocator.free(source);
+
+    var linter: Linter = .init(std.testing.allocator, source, "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try std.testing.expectEqual(0, linter.diagnosticCount(.Z024));
+}
+
+test "inline ignore: a directive inside a string is not a directive" {
+    var linter: Linter = .init(std.testing.allocator,
+        \\fn f() void {
+        \\    const s = "// ziglint-ignore: Z001";
+        \\    _ = s;
+        \\}
+        \\fn BadName() void {}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try std.testing.expectEqual(1, linter.diagnosticCount(.Z001));
+}
+
+test "inline ignore: a directive inside a multiline string is not a directive" {
+    var linter: Linter = .init(std.testing.allocator,
+        \\fn f() void {
+        \\    const s =
+        \\        \\// ziglint-ignore: Z001
+        \\    ;
+        \\    _ = s;
+        \\}
+        \\fn BadName() void {}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try std.testing.expectEqual(1, linter.diagnosticCount(.Z001));
+}
+
+test "inline ignore: bare markers ignore every rule" {
+    var linter: Linter = .init(std.testing.allocator,
+        \\// ziglint-ignore-start
+        \\fn BadOne() void { const myVar = 1; _ = myVar; }
+        \\// ziglint-ignore-end
+        \\fn BadTwo() void {}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try std.testing.expectEqual(1, linter.diagnosticCount(.Z001));
+    try std.testing.expectEqual(0, linter.diagnosticCount(.Z006));
+}
+
+test "inline ignore: an unknown rule silences nothing" {
+    var linter: Linter = .init(std.testing.allocator,
+        \\// ziglint-ignore-start: Z999
+        \\fn BadOne() void {}
+        \\// ziglint-ignore-end: Z999
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try std.testing.expectEqual(1, linter.diagnosticCount(.Z001));
+}
+
+test "inline ignore: a bare single-line marker silences nothing" {
+    var linter: Linter = .init(std.testing.allocator,
+        \\fn BadOne() void {} // ziglint-ignore:
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try std.testing.expectEqual(1, linter.diagnosticCount(.Z001));
 }
 
 test "Z007: duplicate import" {

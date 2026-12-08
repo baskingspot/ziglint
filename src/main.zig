@@ -8,6 +8,7 @@ const FileConfig = @import("Config.zig");
 const Linter = @import("Linter.zig");
 const ModuleGraph = @import("ModuleGraph.zig");
 const explain = @import("explain.zig");
+const fixer = @import("fixer.zig");
 const rule_docs = @import("rule_docs.zig");
 const rules = @import("rules.zig");
 const TypeResolver = @import("TypeResolver.zig");
@@ -19,6 +20,9 @@ pub const Config = struct {
     ignored_rules: []const rules.Rule = &.{},
     file_config: FileConfig = .{},
     verbose: bool = false,
+    /// Apply rule fixes in place before reporting. Files are only rewritten
+    /// when a rule actually produced an edit and the result parses.
+    fix: bool = false,
     explain_rule: ?rules.Rule = null,
     list_rules: bool = false,
 };
@@ -187,6 +191,8 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8, writer: *st
             config.list_rules = true;
         } else if (std.mem.eql(u8, arg, "--verbose")) {
             config.verbose = true;
+        } else if (std.mem.eql(u8, arg, "--fix")) {
+            config.fix = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             try printUsage(writer);
             return error.HelpOrVersion;
@@ -312,6 +318,13 @@ fn lintDirectory(allocator: std.mem.Allocator, io: std.Io, path: []const u8, zig
 
     if (files.items.len == 0) return 0;
 
+    // Fix before the module graph is built so it reads the final sources.
+    if (config.fix) {
+        for (files.items) |file_path| {
+            try fixOne(allocator, io, file_path, config, project_root, writer);
+        }
+    }
+
     const dim = if (use_color) "\x1b[2m" else "";
     const cyan = if (use_color) "\x1b[36m" else "";
     const reset = if (use_color) "\x1b[0m" else "";
@@ -418,6 +431,8 @@ fn loadGitignore(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ?[]c
 }
 
 fn lintFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, zig_lib_path: ?[]const u8, config: *const Config, use_color: bool, project_root: ?[]const u8, writer: *std.Io.Writer) !usize {
+    if (config.fix) try fixOne(allocator, io, path, config, project_root, writer);
+
     const timer = timerStart(io, config.verbose);
 
     const dim = if (use_color) "\x1b[2m" else "";
@@ -506,6 +521,27 @@ fn lintFileWithGraph(allocator: std.mem.Allocator, io: std.Io, path: []const u8,
     return writeDiagnostics(linter.diagnostics.items, config, use_color, project_root, writer);
 }
 
+/// Applies rule fixes to one file. Failures are reported per file instead of
+/// aborting the run: one unreadable path should not skip the rest.
+fn fixOne(allocator: std.mem.Allocator, io: std.Io, path: []const u8, config: *const Config, project_root: ?[]const u8, writer: *std.Io.Writer) !void {
+    const filter: fixer.Filter = .{
+        .config = &config.file_config,
+        .ignored_rules = config.ignored_rules,
+    };
+
+    const stats = fixer.fixFile(allocator, io, path, filter) catch |err| {
+        try writer.print("error: cannot fix '{s}': {}\n", .{ path, err });
+        return;
+    };
+
+    if (!stats.changed) return;
+    try writer.print("fixed: {s} ({d} fixes, {d} passes)\n", .{
+        makeRelativePath(path, project_root),
+        stats.fixes_applied,
+        stats.passes,
+    });
+}
+
 fn writeDiagnostics(diagnostics: []const Linter.Diagnostic, config: *const Config, use_color: bool, project_root: ?[]const u8, writer: *std.Io.Writer) !usize {
     var count: usize = 0;
     var rule_counts = std.AutoHashMap(rules.Rule, usize).init(std.heap.page_allocator);
@@ -585,7 +621,10 @@ fn printUsage(writer: *std.Io.Writer) !void {
         \\  --explain <rule>      Print documentation for a rule (e.g., Z024).
         \\  --list-rules          List all rules with their titles.
         \\  --only <rule>         Lint only this rule (e.g., Z001). Can be repeated.
+        \\                        Runs the rule even if the config disables it.
         \\  --ignore <rule>       Ignore a rule (e.g., Z001). Can be repeated.
+        \\  --fix                 Apply the fixes rules offer, then report what is left.
+        \\                        Only rewrites a file whose result still parses.
         \\  --zig-lib-path <path> Override the path to the Zig standard library.
         \\                        Auto-detected from 'zig env' if not specified.
         \\  --verbose             Show detailed timing and progress information.
@@ -605,6 +644,7 @@ test {
     _ = Linter;
     _ = ModuleGraph;
     _ = FileConfig;
+    _ = fixer;
     _ = @import("rules.zig");
     _ = @import("doc_comments.zig");
     _ = @import("TypeResolver.zig");
