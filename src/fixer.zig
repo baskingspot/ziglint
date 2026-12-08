@@ -7,6 +7,9 @@
 //! often leaves a shorter line that still exceeds the limit.
 
 const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const print = std.debug.print;
 const Ast = std.zig.Ast;
 const Config = @import("Config.zig");
 const Linter = @import("Linter.zig");
@@ -19,6 +22,7 @@ const max_passes = 8;
 /// Matches the read limit in main.zig. Files larger than this are not fixed.
 const max_file_bytes = 16 * 1024 * 1024;
 
+// ast-grep-ignore: public-struct-field-default -- an accumulator, started at zero
 pub const Stats = struct {
     /// Diagnostics whose edits were applied, summed over passes.
     fixes_applied: usize = 0,
@@ -30,6 +34,7 @@ pub const Stats = struct {
 
 /// Which diagnostics may be fixed. Mirrors the filter the reporter uses so
 /// that `--ignore` and the config file suppress edits, not just output.
+// ast-grep-ignore: public-struct-field-default -- an options bag; nothing ignored by default
 pub const Filter = struct {
     config: *const Config,
     ignored_rules: []const rules.Rule = &.{},
@@ -45,12 +50,12 @@ pub const Filter = struct {
 /// Fixes `path` in place. Returns stats; `changed` tells the caller whether
 /// the file was rewritten.
 pub fn fixFile(
-    allocator: std.mem.Allocator,
-    io: std.Io,
+    allocator: Allocator,
+    io: Io,
     path: []const u8,
     filter: Filter,
 ) !Stats {
-    const original = try std.Io.Dir.cwd().readFileAllocOptions(
+    const original = try Io.Dir.cwd().readFileAllocOptions(
         io,
         path,
         allocator,
@@ -64,7 +69,7 @@ pub fn fixFile(
     const fixed = try fixSource(allocator, original, filter, &stats) orelse return stats;
     defer allocator.free(fixed);
 
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = fixed });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = fixed });
     stats.changed = true;
     return stats;
 }
@@ -72,7 +77,7 @@ pub fn fixFile(
 /// Runs fix passes over an in-memory source and returns the new text, or null
 /// when nothing changed. The caller owns the result.
 pub fn fixSource(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     source: [:0]const u8,
     filter: Filter,
     stats: *Stats,
@@ -121,7 +126,7 @@ pub fn fixSource(
     return owned;
 }
 
-fn parseTree(allocator: std.mem.Allocator, source: [:0]const u8) !?Ast {
+fn parseTree(allocator: Allocator, source: [:0]const u8) !?Ast {
     var tree = Ast.parse(allocator, source, .{}) catch return null;
     if (tree.errors.len > 0) {
         tree.deinit(allocator);
@@ -132,11 +137,11 @@ fn parseTree(allocator: std.mem.Allocator, source: [:0]const u8) !?Ast {
 
 /// Formats with the std renderer, which is the same code `zig fmt` runs.
 /// Returns null when the source already renders to itself.
-fn formatSource(allocator: std.mem.Allocator, source: [:0]const u8) !?[:0]u8 {
+fn formatSource(allocator: Allocator, source: [:0]const u8) !?[:0]u8 {
     var tree = try parseTree(allocator, source) orelse return null;
     defer tree.deinit(allocator);
 
-    var aw: std.Io.Writer.Allocating = .init(allocator);
+    var aw: Io.Writer.Allocating = .init(allocator);
     defer aw.deinit();
     tree.render(allocator, &aw.writer, .{}) catch return null;
     if (std.mem.eql(u8, aw.written(), source)) return null;
@@ -160,7 +165,7 @@ const max_fallback_groups = 64;
 /// set: renaming `print` to `writeAll` without dropping the args tuple would
 /// leave a call that parses but is wrong.
 fn collectGroups(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     diagnostics: []const Linter.Diagnostic,
     filter: Filter,
 ) ![]Group {
@@ -238,7 +243,7 @@ fn groupFixCount(groups: []const Group) usize {
 /// Applies every group, then falls back to applying them one at a time when
 /// the combined result does not parse. Returns null when no combination of
 /// edits parses, which leaves the caller's source untouched.
-fn applyGroups(allocator: std.mem.Allocator, source: [:0]const u8, groups: []const Group) !?[:0]u8 {
+fn applyGroups(allocator: Allocator, source: [:0]const u8, groups: []const Group) !?[:0]u8 {
     var all: std.ArrayList(Linter.Fix) = .empty;
     defer all.deinit(allocator);
     for (groups) |group| try all.appendSlice(allocator, group);
@@ -289,7 +294,7 @@ fn groupsAreOrdered(groups: []const Group) bool {
     return true;
 }
 
-fn parses(allocator: std.mem.Allocator, source: [:0]const u8) !bool {
+fn parses(allocator: Allocator, source: [:0]const u8) !bool {
     var tree = try parseTree(allocator, source) orelse return false;
     tree.deinit(allocator);
     return true;
@@ -298,7 +303,7 @@ fn parses(allocator: std.mem.Allocator, source: [:0]const u8) !bool {
 /// Splices non-overlapping, sorted fixes into `source`. Offsets past the end
 /// of the source are clamped rather than trusted, so a stale fix cannot read
 /// out of bounds.
-fn applyFixes(allocator: std.mem.Allocator, source: []const u8, fixes: []const Linter.Fix) ![:0]u8 {
+fn applyFixes(allocator: Allocator, source: []const u8, fixes: []const Linter.Fix) ![:0]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.ensureTotalCapacity(allocator, source.len);

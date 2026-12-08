@@ -1,6 +1,11 @@
 //! Lint rule definitions with unique identifiers.
 
 const std = @import("std");
+const testing = std.testing;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+const print = std.debug.print;
 const rule_docs = @import("rule_docs.zig");
 
 pub const Rule = enum(u16) {
@@ -103,7 +108,7 @@ pub const Rule = enum(u16) {
     const dim = "\x1b[2m";
     const reset = "\x1b[0m";
 
-    pub fn writeMessage(self: Rule, writer: *std.Io.Writer, context: []const u8, use_color: bool) !void {
+    pub fn writeMessage(self: Rule, writer: *Io.Writer, context: []const u8, use_color: bool) !void {
         const b = if (use_color) blue else "";
         const y = if (use_color) yellow else "";
         const m = if (use_color) magenta else "";
@@ -288,6 +293,7 @@ pub const Rule = enum(u16) {
     }
 };
 
+// ast-grep-ignore: public-struct-field-default -- a comptime table; no caller constructs one
 pub const TestingExpectPattern = struct {
     id: []const u8,
     module: []const u8,
@@ -388,7 +394,7 @@ fn findTestingExpectPattern(id: []const u8) TestingExpectPattern {
 }
 
 fn writeTestingExpectMessage(
-    writer: *std.Io.Writer,
+    writer: *Io.Writer,
     context: []const u8,
     b: []const u8,
     y: []const u8,
@@ -413,7 +419,7 @@ fn writeTestingExpectMessage(
     try writer.print("{s}...)){s}", .{ d, r });
 }
 
-fn writeHighlightedStructInit(writer: *std.Io.Writer, code: []const u8, type_color: []const u8, dim: []const u8, reset: []const u8) !void {
+fn writeHighlightedStructInit(writer: *Io.Writer, code: []const u8, type_color: []const u8, dim: []const u8, reset: []const u8) !void {
     const yellow = "\x1b[33m";
     // Handle truncated case: "Type{" -> "Type{...}"
     const is_truncated = std.mem.endsWith(u8, code, "{");
@@ -508,103 +514,103 @@ fn RuleConfig(comptime Extra: type, comptime enabled_by_default: bool) type {
 }
 
 test "rule codes" {
-    try std.testing.expectEqualStrings("Z001", Rule.Z001.code());
+    try testing.expectEqualStrings("Z001", Rule.Z001.code());
 }
 
 test "Z017 recommends a coercion-preserving rewrite" {
-    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    var output: Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
 
     try Rule.Z017.writeMessage(&output.writer, "allocThing()", false);
 
-    try std.testing.expectEqualStrings(
+    try testing.expectEqualStrings(
         "avoid try in return; hoist it to preserve payload coercion: `const value = try allocThing(); return value;`",
         output.written(),
     );
 }
 
 test "Z002 recommends valid fixes for named discards" {
-    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    var output: Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
 
     try Rule.Z002.writeMessage(&output.writer, "_result", false);
 
-    try std.testing.expectEqualStrings(
+    try testing.expectEqualStrings(
         "initialized variable '_result' uses a named discard; rename it if used or write `_ = expression;` to discard the value",
         output.written(),
     );
 }
 
 test "Z003 includes the parser error" {
-    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    var output: Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
 
     try Rule.Z003.writeMessage(&output.writer, "expected expression", false);
 
-    try std.testing.expectEqualStrings("parse error: expected expression", output.written());
+    try testing.expectEqualStrings("parse error: expected expression", output.written());
 }
 
 test "Z004 recommends preserving the declaration" {
-    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    var output: Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
 
     try Rule.Z004.writeMessage(&output.writer, "point\x00Point", false);
 
-    try std.testing.expectEqualStrings(
+    try testing.expectEqualStrings(
         "prefer type annotation 'Point' with an anonymous initializer for 'point'; preserve the declaration kind, modifiers, and fields",
         output.written(),
     );
 }
 
 test "Z020 recommends the enclosing named struct" {
-    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    var output: Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
 
     try Rule.Z020.writeMessage(&output.writer, "Widget", false);
 
-    try std.testing.expectEqualStrings("inline @This() in named struct; use 'Widget' instead", output.written());
+    try testing.expectEqualStrings("inline @This() in named struct; use 'Widget' instead", output.written());
 }
 
 test "Z020 recommends Self for an anonymous struct" {
-    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    var output: Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
 
     try Rule.Z020.writeMessage(&output.writer, "", false);
 
-    try std.testing.expectEqualStrings("inline @This(); assign it to `const Self = @This();`", output.written());
+    try testing.expectEqualStrings("inline @This(); assign it to `const Self = @This();`", output.written());
 }
 
 test "Z021 includes both accepted aliases" {
-    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    var output: Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
 
     try Rule.Z021.writeMessage(&output.writer, "Wrong\x00Config", false);
 
-    try std.testing.expectEqualStrings(
+    try testing.expectEqualStrings(
         "@This() alias 'Wrong' should match filename 'Config' or be 'Self'",
         output.written(),
     );
 }
 
 test "Z030 uses the receiver name" {
-    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    var output: Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
 
     try Rule.Z030.writeMessage(&output.writer, "value\x00has early return before invalidation", false);
 
-    try std.testing.expectEqualStrings(
+    try testing.expectEqualStrings(
         "deinit should set value.* = undefined (has early return before invalidation)",
         output.written(),
     );
 }
 
 test "Z035 names the alias and the qualified path" {
-    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    var output: Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
 
     try Rule.Z035.writeMessage(&output.writer, "testing\x00std.testing", false);
 
-    try std.testing.expectEqualStrings("use alias 'testing' instead of 'std.testing'", output.written());
+    try testing.expectEqualStrings("use alias 'testing' instead of 'std.testing'", output.written());
 }
 
 test "every rule documents itself" {
@@ -613,21 +619,21 @@ test "every rule documents itself" {
         const rule: Rule = @fromBackingInt(value);
         const meta = rule_docs.parseFrontmatter(rule.documentation());
 
-        try std.testing.expectEqualStrings(name, meta.rule orelse "");
-        try std.testing.expect(meta.title.len > 0);
+        try testing.expectEqualStrings(name, meta.rule orelse "");
+        try testing.expect(meta.title.len > 0);
 
         const enabled = meta.enabled orelse return error.MissingEnabledInFrontmatter;
-        try std.testing.expectEqual(rule.defaultEnabled(), enabled);
+        try testing.expectEqual(rule.defaultEnabled(), enabled);
     }
 }
 
 test "Z034 recommends writeAll for literal prints" {
-    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    var output: Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
 
     try Rule.Z034.writeMessage(&output.writer, "", false);
 
-    try std.testing.expectEqualStrings(
+    try testing.expectEqualStrings(
         "print() has no format placeholders and empty args; use writeAll() instead",
         output.written(),
     );
@@ -666,9 +672,9 @@ test "Z036 formats each specific testing assertion" {
     };
 
     for (cases) |tc| {
-        var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        var output: Io.Writer.Allocating = .init(testing.allocator);
         defer output.deinit();
         try Rule.Z036.writeMessage(&output.writer, tc.context, false);
-        try std.testing.expectEqualStrings(tc.expected, output.written());
+        try testing.expectEqualStrings(tc.expected, output.written());
     }
 }

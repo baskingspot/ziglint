@@ -5,10 +5,19 @@
 default:
     @just --list
 
-[doc("Unit tests. `zig build test` also runs zig fmt and ziglint on this source")]
+[doc("Unit tests. `zig build test` also runs zig fmt and ziglint on this source. Arguments pass to the test runner: `just test --filter=Z024` or `just test --slowest=10`")]
 [group("test")]
-test:
-    zig build test --summary all
+test *ARGS:
+    zig build test --summary all -- {{ ARGS }}
+
+[doc("Unit tests (ReleaseSafe). The doc tests run the linter in both modes: lazy analysis hides code that only instantiates in one")]
+[group("test")]
+test-release-safe:
+    zig build test -Doptimize=ReleaseSafe --summary all
+
+[doc("The gate: the Debug and ReleaseSafe suites")]
+[group("ci")]
+check: test test-release-safe
 
 [doc("Build the Nix package in the sandbox with no network, and print its version. A Nix build has no .git, so the version comes from build.zig.zon")]
 [group("test")]
@@ -26,11 +35,13 @@ build-targets:
         zig build -Doptimize=ReleaseFast -Dtarget="${target}"
     done
 
-[doc("Lint Nix, Markdown, the workflows, and this justfile: nix fmt, oxfmt, actionlint, zizmor, and just --fmt. Zig is ziglint's own business: `zig build test` runs it on src. docs/releases is history and stays as written")]
+[doc("Lint the ast-grep rules, Zig, Nix, Markdown, the workflows, and this justfile: baskingspot-lint, zig fmt, nix fmt, oxfmt, actionlint, zizmor, and just --fmt. ziglint is its own business: `zig build test` runs it on src from source. docs/releases is history and stays as written")]
 [group("lint")]
 lint:
+    baskingspot-lint src
+    zig fmt --check src build.zig build.zig.zon site.zig
     nix fmt -- --ci
-    oxfmt --check README.md AGENTS.md CHANGELOG.md .github
+    oxfmt --check README.md AGENTS.md CHANGELOG.md docs/content docs/config.toml wrangler.jsonc .github .oxfmtrc.jsonc
     actionlint
     zizmor .
     just --fmt --check
@@ -38,9 +49,15 @@ lint:
 [doc("Format everything lint checks")]
 [group("lint")]
 fmt:
+    zig fmt src build.zig build.zig.zon site.zig
     nix fmt
-    oxfmt README.md AGENTS.md CHANGELOG.md .github
+    oxfmt README.md AGENTS.md CHANGELOG.md docs/content docs/config.toml wrangler.jsonc .github .oxfmtrc.jsonc
     just --fmt
+
+[doc("Regenerate build.zig.zon.nix, the package's Zig dependencies, after a dependency bump. Then reapply the two Zig 0.17 edits the file's header names")]
+[group("build")]
+zon2nix:
+    zon2nix --nix=build.zig.zon.nix build.zig.zon
 
 [doc("Regenerate docs/content/rules from src/docs/rules. The changelog page is the root CHANGELOG.md, which baskingspot-docs copies in")]
 [group("docs")]
@@ -79,6 +96,6 @@ release VERSION:
     git tag -s "v{{ VERSION }}" -m "v{{ VERSION }}"
     git push origin "v{{ VERSION }}"
 
-[doc("Everything CI runs: the tests, the Nix package, the cross-target compile, the lint, and the docs build")]
+[doc("Everything CI runs: the gate, the Nix package, the cross-target compile, the lint, and the docs build")]
 [group("ci")]
-ci: test package build-targets lint doc
+ci: check package build-targets lint doc

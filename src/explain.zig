@@ -5,6 +5,9 @@
 //! know: the rule's state and configuration for the project being linted.
 
 const std = @import("std");
+const testing = std.testing;
+const Io = std.Io;
+const print = std.debug.print;
 const rules = @import("rules.zig");
 const FileConfig = @import("Config.zig");
 const rule_docs = @import("rule_docs.zig");
@@ -14,7 +17,7 @@ const dim = "\x1b[2m";
 const reset = "\x1b[0m";
 
 /// One line per rule: code, title, and whether the default disables it.
-pub fn printIndex(writer: *std.Io.Writer, use_color: bool) !void {
+pub fn printIndex(writer: *Io.Writer, use_color: bool) !void {
     const y = if (use_color) yellow else "";
     const d = if (use_color) dim else "";
     const r = if (use_color) reset else "";
@@ -32,7 +35,7 @@ pub fn printIndex(writer: *std.Io.Writer, use_color: bool) !void {
 }
 
 /// Full documentation for one rule, with the effective configuration first.
-pub fn printRule(writer: *std.Io.Writer, rule: rules.Rule, config: *const FileConfig, use_color: bool) !void {
+pub fn printRule(writer: *Io.Writer, rule: rules.Rule, config: *const FileConfig, use_color: bool) !void {
     const y = if (use_color) yellow else "";
     const d = if (use_color) dim else "";
     const r = if (use_color) reset else "";
@@ -47,7 +50,7 @@ pub fn printRule(writer: *std.Io.Writer, rule: rules.Rule, config: *const FileCo
     try rule_docs.writeBody(writer, raw);
 }
 
-fn writeStatus(writer: *std.Io.Writer, rule: rules.Rule, config: *const FileConfig, d: []const u8, r: []const u8) !void {
+fn writeStatus(writer: *Io.Writer, rule: rules.Rule, config: *const FileConfig, d: []const u8, r: []const u8) !void {
     const enabled = config.isRuleEnabled(rule);
     const default_enabled = rule.defaultEnabled();
 
@@ -60,7 +63,7 @@ fn writeStatus(writer: *std.Io.Writer, rule: rules.Rule, config: *const FileConf
 
 /// Prints settings the project changed from the defaults. A rule with no
 /// overrides prints nothing, so the header stays out of the way.
-fn writeConfigOverrides(writer: *std.Io.Writer, rule: rules.Rule, config: *const FileConfig, d: []const u8, r: []const u8) !void {
+fn writeConfigOverrides(writer: *Io.Writer, rule: rules.Rule, config: *const FileConfig, d: []const u8, r: []const u8) !void {
     const rules_info = @typeInfo(rules.Rule).@"enum";
     inline for (rules_info.field_names, rules_info.field_values) |name, value| {
         if (value == @backingInt(rule)) {
@@ -83,42 +86,42 @@ test "printRule shows the title and the project override" {
     config.rules.Z024.max_length = 255;
 
     var buf: [4096]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buf);
+    var writer = Io.Writer.fixed(&buf);
     try printRule(&writer, .Z024, &config, false);
 
     const output = writer.buffered();
-    try std.testing.expectStringStartsWith(output, "Z024: Line exceeds maximum length\n");
-    try std.testing.expect(std.mem.find(u8, output, "max_length: 255 (default: 120)") != null);
-    try std.testing.expect(std.mem.find(u8, output, "## Examples") != null);
+    try testing.expectStringStartsWith(output, "Z024: Line exceeds maximum length\n");
+    try testing.expect(std.mem.find(u8, output, "max_length: 255 (default: 120)") != null);
+    try testing.expect(std.mem.find(u8, output, "## Examples") != null);
 }
 
 test "printRule omits overrides at their default" {
     const config: FileConfig = .{};
 
     var buf: [4096]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buf);
+    var writer = Io.Writer.fixed(&buf);
     try printRule(&writer, .Z024, &config, false);
 
-    try std.testing.expect(std.mem.find(u8, writer.buffered(), "max_length: ") == null);
+    try testing.expect(std.mem.find(u8, writer.buffered(), "max_length: ") == null);
 }
 
 test "printRule reports a disabled-by-default rule" {
     const config: FileConfig = .{};
 
     var buf: [4096]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buf);
+    var writer = Io.Writer.fixed(&buf);
     try printRule(&writer, .Z033, &config, false);
 
-    try std.testing.expect(std.mem.find(u8, writer.buffered(), "disabled by default") != null);
+    try testing.expect(std.mem.find(u8, writer.buffered(), "disabled by default") != null);
 }
 
 test "printIndex lists every rule" {
     var buf: [8192]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buf);
+    var writer = Io.Writer.fixed(&buf);
     try printIndex(&writer, false);
 
     const output = writer.buffered();
-    try std.testing.expect(std.mem.find(u8, output, "Z001  Function names should be camelCase") != null);
-    try std.testing.expect(std.mem.find(u8, output, "Z033") != null);
-    try std.testing.expect(std.mem.find(u8, output, "(disabled by default)") != null);
+    try testing.expect(std.mem.find(u8, output, "Z001  Function names should be camelCase") != null);
+    try testing.expect(std.mem.find(u8, output, "Z033") != null);
+    try testing.expect(std.mem.find(u8, output, "(disabled by default)") != null);
 }

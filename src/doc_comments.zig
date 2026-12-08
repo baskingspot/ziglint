@@ -3,13 +3,15 @@
 //! Extracts doc comments (///) from above function and method definitions.
 
 const std = @import("std");
+const testing = std.testing;
+const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const Token = std.zig.Token;
 
 /// Extracts the doc comment text for a given AST node.
 /// Returns null if no doc comment is present.
 /// The returned slice references memory owned by the allocator.
-pub fn getDocComment(allocator: std.mem.Allocator, tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
+pub fn getDocComment(allocator: Allocator, tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
     const first_token = tree.firstToken(node);
     if (first_token == 0) return null;
 
@@ -63,17 +65,17 @@ test "extract single line doc comment" {
         \\fn foo() void {}
     ;
 
-    var tree = try Ast.parse(std.testing.allocator, source, .{});
-    defer tree.deinit(std.testing.allocator);
+    var tree = try Ast.parse(testing.allocator, source, .{});
+    defer tree.deinit(testing.allocator);
 
     const root_decls = tree.rootDecls();
-    try std.testing.expect(root_decls.len > 0);
+    try testing.expect(root_decls.len > 0);
 
-    const doc = getDocComment(std.testing.allocator, &tree, root_decls[0]);
-    defer if (doc) |d| std.testing.allocator.free(d);
+    const doc = getDocComment(testing.allocator, &tree, root_decls[0]);
+    defer if (doc) |d| testing.allocator.free(d);
 
-    try std.testing.expect(doc != null);
-    try std.testing.expectEqualStrings("This is a doc comment", doc.?);
+    try testing.expect(doc != null);
+    try testing.expectEqualStrings("This is a doc comment", doc.?);
 }
 
 test "extract multi-line doc comment" {
@@ -84,27 +86,27 @@ test "extract multi-line doc comment" {
         \\fn foo() void {}
     ;
 
-    var tree = try Ast.parse(std.testing.allocator, source, .{});
-    defer tree.deinit(std.testing.allocator);
+    var tree = try Ast.parse(testing.allocator, source, .{});
+    defer tree.deinit(testing.allocator);
 
     const root_decls = tree.rootDecls();
-    const doc = getDocComment(std.testing.allocator, &tree, root_decls[0]);
-    defer if (doc) |d| std.testing.allocator.free(d);
+    const doc = getDocComment(testing.allocator, &tree, root_decls[0]);
+    defer if (doc) |d| testing.allocator.free(d);
 
-    try std.testing.expect(doc != null);
-    try std.testing.expectEqualStrings("First line\nSecond line\nThird line", doc.?);
+    try testing.expect(doc != null);
+    try testing.expectEqualStrings("First line\nSecond line\nThird line", doc.?);
 }
 
 test "no doc comment returns null" {
     const source = "fn foo() void {}";
 
-    var tree = try Ast.parse(std.testing.allocator, source, .{});
-    defer tree.deinit(std.testing.allocator);
+    var tree = try Ast.parse(testing.allocator, source, .{});
+    defer tree.deinit(testing.allocator);
 
     const root_decls = tree.rootDecls();
-    const doc = getDocComment(std.testing.allocator, &tree, root_decls[0]);
+    const doc = getDocComment(testing.allocator, &tree, root_decls[0]);
 
-    try std.testing.expect(doc == null);
+    try testing.expect(doc == null);
 }
 
 test "doc comment with pub function" {
@@ -113,15 +115,15 @@ test "doc comment with pub function" {
         \\pub fn foo() void {}
     ;
 
-    var tree = try Ast.parse(std.testing.allocator, source, .{});
-    defer tree.deinit(std.testing.allocator);
+    var tree = try Ast.parse(testing.allocator, source, .{});
+    defer tree.deinit(testing.allocator);
 
     const root_decls = tree.rootDecls();
-    const doc = getDocComment(std.testing.allocator, &tree, root_decls[0]);
-    defer if (doc) |d| std.testing.allocator.free(d);
+    const doc = getDocComment(testing.allocator, &tree, root_decls[0]);
+    defer if (doc) |d| testing.allocator.free(d);
 
-    try std.testing.expect(doc != null);
-    try std.testing.expectEqualStrings("Public function doc", doc.?);
+    try testing.expect(doc != null);
+    try testing.expectEqualStrings("Public function doc", doc.?);
 }
 
 test "doc comment without space after ///" {
@@ -130,13 +132,13 @@ test "doc comment without space after ///" {
         \\fn foo() void {}
     ;
 
-    var tree = try Ast.parse(std.testing.allocator, source, .{});
-    defer tree.deinit(std.testing.allocator);
+    var tree = try Ast.parse(testing.allocator, source, .{});
+    defer tree.deinit(testing.allocator);
 
     const root_decls = tree.rootDecls();
-    const doc = getDocComment(std.testing.allocator, &tree, root_decls[0]);
-    defer if (doc) |d| std.testing.allocator.free(d);
+    const doc = getDocComment(testing.allocator, &tree, root_decls[0]);
+    defer if (doc) |d| testing.allocator.free(d);
 
-    try std.testing.expect(doc != null);
-    try std.testing.expectEqualStrings("No space after slashes", doc.?);
+    try testing.expect(doc != null);
+    try testing.expectEqualStrings("No space after slashes", doc.?);
 }

@@ -8,11 +8,14 @@
 //! the `--explain` output read the same fields.
 
 const std = @import("std");
+const testing = std.testing;
+const Io = std.Io;
+const print = std.debug.print;
 
 pub const Frontmatter = struct {
-    rule: ?[]const u8 = null,
-    title: []const u8 = "",
-    enabled: ?bool = null,
+    rule: ?[]const u8,
+    title: []const u8,
+    enabled: ?bool,
 };
 
 /// Returns the embedded documentation for a rule code, e.g. `Z024`.
@@ -32,7 +35,7 @@ fn frontmatterBlock(raw: []const u8) ?[]const u8 {
 }
 
 pub fn parseFrontmatter(raw: []const u8) Frontmatter {
-    var meta: Frontmatter = .{};
+    var meta: Frontmatter = .{ .rule = null, .title = "", .enabled = null };
     const block = frontmatterBlock(raw) orelse return meta;
 
     var lines = std.mem.splitScalar(u8, block, '\n');
@@ -55,7 +58,7 @@ pub fn parseFrontmatter(raw: []const u8) Frontmatter {
 ///
 /// Drops the frontmatter, the leading title heading (the caller prints its own
 /// header), and `// expect:` annotations, which exist only for the doc tests.
-pub fn writeBody(writer: *std.Io.Writer, raw: []const u8) !void {
+pub fn writeBody(writer: *Io.Writer, raw: []const u8) !void {
     var body = raw;
     if (frontmatterBlock(raw)) |block| {
         // Skip "---\n", the frontmatter, and the closing "\n---".
@@ -90,14 +93,14 @@ test "parseFrontmatter reads rule, title, enabled" {
         \\
         \\# Z024
     );
-    try std.testing.expectEqualStrings("Z024", meta.rule.?);
-    try std.testing.expectEqualStrings("Line exceeds maximum length", meta.title);
-    try std.testing.expectEqual(false, meta.enabled.?);
+    try testing.expectEqualStrings("Z024", meta.rule.?);
+    try testing.expectEqualStrings("Line exceeds maximum length", meta.title);
+    try testing.expectEqual(false, meta.enabled.?);
 }
 
 test "writeBody drops frontmatter, heading, and expect annotations" {
     var buf: [512]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buf);
+    var writer = Io.Writer.fixed(&buf);
 
     try writeBody(&writer,
         \\---
@@ -116,7 +119,7 @@ test "writeBody drops frontmatter, heading, and expect annotations" {
         \\```
     );
 
-    try std.testing.expectEqualStrings(
+    try testing.expectEqualStrings(
         \\Detects long lines.
         \\
         \\```zig
