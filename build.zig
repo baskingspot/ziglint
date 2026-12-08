@@ -31,9 +31,7 @@ pub fn build(b: *std.Build) void {
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
 
     const run_step = b.step("run", "Run the application");
     run_step.dependOn(&run_cmd.step);
@@ -50,7 +48,10 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(exe_tests).step);
 
-    const fmt_check = b.addFmt(.{ .paths = &.{ "src", "build.zig", "build.zig.zon", "site.zig" } });
+    const fmt_check = b.addFmt(.{
+        .paths = b.pathList(&.{ "src", "build.zig", "build.zig.zon", "site.zig" }),
+        .check = true,
+    });
     test_step.dependOn(&fmt_check.step);
 
     const lint_step = addLint(b, exe, &.{ b.path("src"), b.path("build.zig"), b.path("site.zig") });
@@ -67,10 +68,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_gen_site = b.addRunArtifact(gen_site);
-    run_gen_site.addArgs(&.{
-        b.pathFromRoot("src/docs/rules"),
-        b.pathFromRoot("docs/content"),
-    });
+    run_gen_site.addDirectoryArg2(b.path("src/docs/rules"), .{});
+    run_gen_site.addDirectoryArg2(b.path("docs/content"), .{});
     const site_step = b.step("site", "Regenerate the site's rule pages under docs/content");
     site_step.dependOn(&run_gen_site.step);
 }
@@ -112,9 +111,12 @@ fn addPathInputs(b: *std.Build, run: *std.Build.Step.Run, lazy_path: std.Build.L
     };
 
     const io = src.owner.graph.io;
-    const stat = src.owner.build_root.handle.statFile(io, src.sub_path, .{}) catch return;
+    const stat = src.owner.root.statFile(io, src.sub_path) catch return;
     if (stat.kind == .directory) {
-        var dir = src.owner.build_root.handle.openDir(io, src.sub_path, .{ .iterate = true }) catch return;
+        // The walk below reads the tree during configuration, so the dependency
+        // is declared: without this, `--cache-poison=disallowed` rejects it.
+        b.dependOnDirectoryContents(lazy_path);
+        var dir = src.owner.root.openDir(io, src.sub_path, .{ .iterate = true }) catch return;
         defer dir.close(io);
         var walker = dir.walk(b.allocator) catch return;
         defer walker.deinit();
@@ -124,6 +126,7 @@ fn addPathInputs(b: *std.Build, run: *std.Build.Step.Run, lazy_path: std.Build.L
             }
         }
     } else if (stat.kind == .file) {
+        b.dependOnFileMetadata(lazy_path);
         run.addFileInput(lazy_path);
     }
 }
@@ -135,9 +138,12 @@ fn getVersion(b: *std.Build) []const u8 {
         return version;
     }
 
-    var code: u8 = undefined;
-    const git_describe = b.runAllowFail(&.{ "git", "describe", "--match", "v*.*.*", "--tags" }, &code, .ignore) catch {
-        return "unknown";
+    const git_describe = switch (b.runFallible(
+        &.{ "git", "describe", "--match", "v*.*.*", "--tags" },
+        .{ .stderr_behavior = .ignore },
+    )) {
+        .success => |stdout| stdout,
+        else => return "unknown",
     };
     const trimmed = std.mem.trim(u8, git_describe, " \n\r");
     const without_v = if (trimmed.len > 0 and trimmed[0] == 'v') trimmed[1..] else trimmed;

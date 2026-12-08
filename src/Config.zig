@@ -20,9 +20,10 @@ pub fn getLineLength(self: *const Config) u32 {
 
 /// Check if a rule is enabled (considering config).
 pub fn isRuleEnabled(self: *const Config, rule: Rule) bool {
-    inline for (@typeInfo(Rule).@"enum".fields) |field| {
-        if (field.value == @intFromEnum(rule)) {
-            return @field(self.rules, field.name).enabled;
+    const info = @typeInfo(Rule).@"enum";
+    inline for (info.field_names, info.field_values) |name, value| {
+        if (value == @backingInt(rule)) {
+            return @field(self.rules, name).enabled;
         }
     }
     return true;
@@ -30,9 +31,10 @@ pub fn isRuleEnabled(self: *const Config, rule: Rule) bool {
 
 /// Set whether a rule is enabled.
 pub fn setRuleEnabled(self: *Config, rule: Rule, enabled: bool) void {
-    inline for (@typeInfo(Rule).@"enum".fields) |field| {
-        if (field.value == @intFromEnum(rule)) {
-            @field(self.rules, field.name).enabled = enabled;
+    const info = @typeInfo(Rule).@"enum";
+    inline for (info.field_names, info.field_values) |name, value| {
+        if (value == @backingInt(rule)) {
+            @field(self.rules, name).enabled = enabled;
             return;
         }
     }
@@ -105,23 +107,37 @@ fn parseConfigFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !
 }
 
 fn parseConfigSource(allocator: std.mem.Allocator, source: [:0]const u8) !Config {
-    const zon_config = std.zon.parse.fromSliceAlloc(ZonConfig, allocator, source, null, .{}) catch {
-        return error.ParseError;
+    // The parse results live in an arena the caller owns, and here that is a
+    // scratch arena: only the strings survive, copied into `allocator`.
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const zon_config = std.zon.parse.fromSlice(ZonConfig, .{
+        .gpa = arena,
+        .arena = arena,
+        .source = source,
+        .diagnostics = &diagnostics,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ParseZon => return error.ParseError,
     };
-    defer std.zon.parse.free(allocator, zon_config);
 
     var config: Config = .{};
 
     if (zon_config.paths) |zon_paths| {
-        var paths_list: std.ArrayList([]const u8) = .empty;
+        const paths = try allocator.alloc([]const u8, zon_paths.len);
+        var filled: usize = 0;
         errdefer {
-            for (paths_list.items) |item| allocator.free(item);
-            paths_list.deinit(allocator);
+            for (paths[0..filled]) |p| allocator.free(p);
+            allocator.free(paths);
         }
-        for (zon_paths) |p| {
-            try paths_list.append(allocator, try allocator.dupe(u8, p));
+        for (zon_paths, 0..) |p, i| {
+            paths[i] = try allocator.dupe(u8, p);
+            filled = i + 1;
         }
-        config.paths = try paths_list.toOwnedSlice(allocator);
+        config.paths = paths;
     }
 
     if (zon_config.rules) |zon_rules| {

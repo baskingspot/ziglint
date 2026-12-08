@@ -160,7 +160,7 @@ fn runDocTest(allocator: std.mem.Allocator, doc_path: []const u8, doc_test: DocT
     }
 
     if (doc_test.compile_probe) |probe| {
-        const compile_source = try std.fmt.allocPrint(allocator,
+        const compile_source = try allocator.print(
             \\{s}
             \\
             \\comptime {{
@@ -204,15 +204,16 @@ pub fn runAllDocTests(allocator: std.mem.Allocator) !void {
 
     // Docs are embedded at compile time, so a rule without a doc file fails the
     // build and no doc can be skipped at test time.
-    inline for (std.meta.fields(rules.Rule)) |field| {
-        const doc = try parseMarkdown(allocator, rule_docs.get(field.name));
+    const info = @typeInfo(rules.Rule).@"enum";
+    inline for (info.field_names) |name| {
+        const doc = try parseMarkdown(allocator, rule_docs.get(name));
         defer {
             for (doc.tests) |t| allocator.free(t.expected_rules);
             allocator.free(doc.tests);
         }
 
         for (doc.tests) |doc_test| {
-            try runDocTest(allocator, rule_docs.path(field.name), doc_test, &tmp_dir);
+            try runDocTest(allocator, rule_docs.path(name), doc_test, &tmp_dir);
         }
     }
 }

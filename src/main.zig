@@ -214,9 +214,10 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8, writer: *st
 }
 
 fn parseRuleCode(code: []const u8) ?rules.Rule {
-    inline for (std.meta.fields(rules.Rule)) |field| {
-        if (std.mem.eql(u8, code, field.name)) {
-            return @enumFromInt(field.value);
+    const info = @typeInfo(rules.Rule).@"enum";
+    inline for (info.field_names, info.field_values) |name, value| {
+        if (std.mem.eql(u8, code, name)) {
+            return @fromBackingInt(value);
         }
     }
     return null;
@@ -225,8 +226,9 @@ fn parseRuleCode(code: []const u8) ?rules.Rule {
 fn applyOnlyRules(config: *Config) void {
     if (config.only_rules.len == 0) return;
 
-    inline for (std.meta.fields(rules.Rule)) |field| {
-        const rule: rules.Rule = @enumFromInt(field.value);
+    const info = @typeInfo(rules.Rule).@"enum";
+    inline for (info.field_values) |value| {
+        const rule: rules.Rule = @fromBackingInt(value);
         config.file_config.setRuleEnabled(rule, false);
     }
 

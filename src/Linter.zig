@@ -76,17 +76,18 @@ const max_rule_mask_bits = 64;
 /// Every rule's bit, for `ziglint-ignore: all`.
 const all_rules_mask: u64 = blk: {
     var mask: u64 = 0;
-    for (@typeInfo(rules.Rule).@"enum".fields) |field| {
-        if (field.value >= max_rule_mask_bits) {
+    const info = @typeInfo(rules.Rule).@"enum";
+    for (info.field_values) |value| {
+        if (value >= max_rule_mask_bits) {
             @compileError("rule code does not fit in an ignore mask");
         }
-        mask |= @as(u64, 1) << @intCast(field.value);
+        mask |= @as(u64, 1) << @intCast(value);
     }
     break :blk mask;
 };
 
 fn ruleMask(rule: rules.Rule) u64 {
-    return @as(u64, 1) << @intCast(@intFromEnum(rule));
+    return @as(u64, 1) << @intCast(@backingInt(rule));
 }
 
 /// One `ziglint-ignore-start` ... `ziglint-ignore-end` region. `end` is
@@ -171,7 +172,7 @@ pub fn init(allocator: std.mem.Allocator, source: [:0]const u8, path: []const u8
         .allocator = allocator,
         .source = source,
         .path = path,
-        .tree = Ast.parse(allocator, source, .zig) catch unreachable,
+        .tree = Ast.parse(allocator, source, .{}) catch unreachable,
         .diagnostics = .empty,
         .seen_imports = .empty,
         .config = config orelse &default_config,
@@ -190,7 +191,7 @@ pub fn initWithSemantics(
         .allocator = allocator,
         .source = source,
         .path = path,
-        .tree = Ast.parse(allocator, source, .zig) catch unreachable,
+        .tree = Ast.parse(allocator, source, .{}) catch unreachable,
         .diagnostics = .empty,
         .seen_imports = .empty,
         .type_resolver = type_resolver,
@@ -333,7 +334,7 @@ fn trackRuleTime(self: *Linter, rule: rules.Rule, time_ns: u64) void {
 
 fn collectAllIdentifiers(self: *Linter) void {
     for (0..self.tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @enumFromInt(i);
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         const tag = self.tree.nodeTag(node);
         switch (tag) {
             .identifier, .enum_literal => {
@@ -435,7 +436,7 @@ fn checkAliasUsage(self: *Linter) void {
     if (aliases.items.len == 0) return;
 
     for (0..self.tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @enumFromInt(i);
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         if (self.tree.nodeTag(node) != .field_access) continue;
         if (!isIdentifierPath(&self.tree, node)) continue;
 
@@ -449,7 +450,7 @@ fn checkAliasUsage(self: *Linter) void {
 
         // A longer path can match a more specific alias. Report the outermost
         // match so one expression does not produce two diagnostics.
-        if (self.parent_map[@intFromEnum(node)].unwrap()) |parent| {
+        if (self.parent_map[@backingInt(node)].unwrap()) |parent| {
             if (self.tree.nodeTag(parent) == .field_access and
                 self.findMatchingAlias(aliases.items, parent) != null)
             {
@@ -460,7 +461,7 @@ fn checkAliasUsage(self: *Linter) void {
         const root = identifierPathRoot(&self.tree, node);
         const loc = self.tree.tokenLocation(0, self.tree.nodeMainToken(root));
         const path = self.getNodeSource(node);
-        const context = std.fmt.allocPrint(self.allocator, "{s}\x00{s}", .{ alias.name, path }) catch continue;
+        const context = self.allocator.print("{s}\x00{s}", .{ alias.name, path }) catch continue;
         self.trackContext(context);
         self.report(loc, .Z035, context);
     }
@@ -501,7 +502,7 @@ fn isAliasComparison(self: *Linter, candidate: Ast.Node.Index, alias_name: []con
     const candidate_last = self.tree.lastToken(candidate);
 
     for (0..self.tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @enumFromInt(i);
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         switch (self.tree.nodeTag(node)) {
             .call_one, .call_one_comma, .call, .call_comma => {
                 const args = self.callArgsRange(node) orelse continue;
@@ -525,7 +526,7 @@ fn rangeMentionsAlias(self: *Linter, first: Ast.TokenIndex, last: Ast.TokenIndex
     const candidate_last = self.tree.lastToken(candidate);
 
     for (0..self.tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @enumFromInt(i);
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         if (self.tree.nodeTag(node) != .identifier) continue;
 
         const token = self.tree.nodeMainToken(node);
@@ -538,7 +539,7 @@ fn rangeMentionsAlias(self: *Linter, first: Ast.TokenIndex, last: Ast.TokenIndex
 
 fn collectAliases(self: *Linter, aliases: *std.ArrayList(Alias)) void {
     for (0..self.tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @enumFromInt(i);
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         const var_decl = self.tree.fullVarDecl(node) orelse continue;
         if (!std.mem.eql(u8, self.tree.tokenSlice(var_decl.ast.mut_token), "const")) continue;
 
@@ -618,7 +619,7 @@ fn buildParentMap(self: *Linter) void {
     @memset(self.parent_map, .none);
 
     for (0..self.tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @enumFromInt(i);
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
 
         // Handle nodes with potentially many children directly
         const tag = self.tree.nodeTag(node);
@@ -627,7 +628,7 @@ fn buildParentMap(self: *Linter) void {
                 var buf: [2]Ast.Node.Index = undefined;
                 const stmts = self.tree.blockStatements(&buf, node) orelse continue;
                 for (stmts) |stmt| {
-                    self.parent_map[@intFromEnum(stmt)] = node.toOptional();
+                    self.parent_map[@backingInt(stmt)] = node.toOptional();
                 }
                 continue;
             },
@@ -647,7 +648,7 @@ fn buildParentMap(self: *Linter) void {
                 var buf: [2]Ast.Node.Index = undefined;
                 const container = self.tree.fullContainerDecl(&buf, node) orelse continue;
                 for (container.ast.members) |member| {
-                    self.parent_map[@intFromEnum(member)] = node.toOptional();
+                    self.parent_map[@backingInt(member)] = node.toOptional();
                 }
                 continue;
             },
@@ -656,7 +657,7 @@ fn buildParentMap(self: *Linter) void {
                 // expression still belongs to the return. Rules ask for this
                 // parent to tell a returned value from a bound one.
                 if (self.tree.nodeData(node).opt_node.unwrap()) |expr| {
-                    self.parent_map[@intFromEnum(expr)] = node.toOptional();
+                    self.parent_map[@backingInt(expr)] = node.toOptional();
                 }
                 continue;
             },
@@ -666,7 +667,7 @@ fn buildParentMap(self: *Linter) void {
         // Use ChildList for nodes with bounded children
         const children = self.getNodeChildren(node);
         for (children.slice()) |child| {
-            self.parent_map[@intFromEnum(child)] = node.toOptional();
+            self.parent_map[@backingInt(child)] = node.toOptional();
         }
     }
 }
@@ -780,9 +781,10 @@ fn getNodeChildren(self: *Linter, node: Ast.Node.Index) ChildList {
             children.append(self.tree.nodeData(node).node);
         },
 
+        // errdefer: node = [expr]. Zig 0.17 dropped the `|err|` capture, so
+        // the payload is the expression alone.
         .@"errdefer" => {
-            const data = self.tree.nodeData(node).opt_token_and_node;
-            children.append(data[1]);
+            children.append(self.tree.nodeData(node).node);
         },
 
         // field_access: node_and_token = [lhs, field_token]
@@ -837,7 +839,6 @@ fn getNodeChildren(self: *Linter, node: Ast.Node.Index) ChildList {
         .bit_or,
         .div,
         .mod,
-        .array_mult,
         .mul_wrap,
         .mul_sat,
         .add,
@@ -867,7 +868,7 @@ fn getNodeChildren(self: *Linter, node: Ast.Node.Index) ChildList {
 
 fn checkThisBuiltin(self: *Linter) void {
     for (0..self.tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @enumFromInt(i);
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         const tag = self.tree.nodeTag(node);
 
         // Look for @This() calls
@@ -880,7 +881,7 @@ fn checkThisBuiltin(self: *Linter) void {
         const loc = self.tree.tokenLocation(0, main_token);
 
         // Check 1: Is it in the form `const X = @This();`?
-        const parent = self.parent_map[@intFromEnum(node)].unwrap() orelse {
+        const parent = self.parent_map[@backingInt(node)].unwrap() orelse {
             // Z020: inline @This()
             self.report(loc, .Z020, self.findEnclosingStructName(node) orelse "");
             continue;
@@ -958,7 +959,7 @@ fn checkInlineImports(self: *Linter) void {
     if (!self.config.isRuleEnabled(.Z028)) return;
 
     for (0..self.tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @enumFromInt(i);
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         const tag = self.tree.nodeTag(node);
 
         // Look for @import() calls
@@ -971,7 +972,7 @@ fn checkInlineImports(self: *Linter) void {
         // e.g., `const Rule = @import("rules.zig").Rule;`
         var current = node;
         while (true) {
-            const parent = self.parent_map[@intFromEnum(current)].unwrap() orelse {
+            const parent = self.parent_map[@backingInt(current)].unwrap() orelse {
                 const loc = self.tree.tokenLocation(0, main_token);
                 self.report(loc, .Z028, "");
                 break;
@@ -1069,7 +1070,7 @@ fn isAtFileLevel(self: *Linter, start_node: Ast.Node.Index) bool {
     var current = start_node;
 
     while (true) {
-        const parent_opt = self.parent_map[@intFromEnum(current)];
+        const parent_opt = self.parent_map[@backingInt(current)];
         const parent = parent_opt.unwrap() orelse return true; // No parent = root level
         const parent_tag = self.tree.nodeTag(parent);
 
@@ -1101,7 +1102,7 @@ fn isInTestBlock(self: *Linter, start_node: Ast.Node.Index) bool {
     var current = start_node;
 
     while (true) {
-        const parent_opt = self.parent_map[@intFromEnum(current)];
+        const parent_opt = self.parent_map[@backingInt(current)];
         const parent = parent_opt.unwrap() orelse return false;
         const parent_tag = self.tree.nodeTag(parent);
 
@@ -1118,7 +1119,7 @@ fn findEnclosingStructName(self: *Linter, start_node: Ast.Node.Index) ?[]const u
 
     // First pass: find the enclosing container
     while (true) {
-        const parent_opt = self.parent_map[@intFromEnum(current)];
+        const parent_opt = self.parent_map[@backingInt(current)];
         const parent = parent_opt.unwrap() orelse break;
         const parent_tag = self.tree.nodeTag(parent);
 
@@ -1153,7 +1154,7 @@ fn findEnclosingStructName(self: *Linter, start_node: Ast.Node.Index) ?[]const u
     // If so, the struct name isn't accessible from inside, so @This() is valid
     current = container;
     while (true) {
-        const parent_opt = self.parent_map[@intFromEnum(current)];
+        const parent_opt = self.parent_map[@backingInt(current)];
         const parent = parent_opt.unwrap() orelse break;
         const parent_tag = self.tree.nodeTag(parent);
 
@@ -1165,7 +1166,7 @@ fn findEnclosingStructName(self: *Linter, start_node: Ast.Node.Index) ?[]const u
     }
 
     // Container is at module level - check if it's named
-    const container_parent_opt = self.parent_map[@intFromEnum(container)];
+    const container_parent_opt = self.parent_map[@backingInt(container)];
     const container_parent = container_parent_opt.unwrap() orelse return null;
     const container_parent_tag = self.tree.nodeTag(container_parent);
 
@@ -1197,7 +1198,7 @@ fn findEnclosingContainer(self: *Linter, start_node: Ast.Node.Index) Ast.Node.Op
     var current = start_node;
 
     while (true) {
-        const parent_opt = self.parent_map[@intFromEnum(current)];
+        const parent_opt = self.parent_map[@backingInt(current)];
         const parent = parent_opt.unwrap() orelse return .none;
         const parent_tag = self.tree.nodeTag(parent);
 
@@ -1334,7 +1335,7 @@ fn isExportedDecl(self: *Linter, node: Ast.Node.Index) bool {
 }
 
 fn isContainerScopedDecl(self: *Linter, node: Ast.Node.Index) bool {
-    const parent = self.parent_map[@intFromEnum(node)].unwrap() orelse return true;
+    const parent = self.parent_map[@backingInt(node)].unwrap() orelse return true;
     return switch (self.tree.nodeTag(parent)) {
         .container_decl,
         .container_decl_trailing,
@@ -1581,7 +1582,7 @@ fn findTypeAliasInit(
     // Import classification runs before the parent map exists.
     if (self.parent_map.len > 0) {
         var current = use_site;
-        while (self.parent_map[@intFromEnum(current)].unwrap()) |parent| {
+        while (self.parent_map[@backingInt(current)].unwrap()) |parent| {
             switch (self.tree.nodeTag(parent)) {
                 .block, .block_semicolon, .block_two, .block_two_semicolon => {
                     const statements = self.getNodeChildren(parent);
@@ -1645,7 +1646,7 @@ fn isThisAliasInContainer(self: *Linter, name: []const u8, container: Ast.Node.I
 /// Name of the decl a container belongs to (`const Foo = struct {...}` → Foo),
 /// or null for anonymous containers.
 fn containerOwnName(self: *Linter, container: Ast.Node.Index) ?[]const u8 {
-    const parent = self.parent_map[@intFromEnum(container)].unwrap() orelse return null;
+    const parent = self.parent_map[@backingInt(container)].unwrap() orelse return null;
     const var_decl = self.tree.fullVarDecl(parent) orelse return null;
     const name_token = var_decl.ast.mut_token + 1;
     return self.tree.tokenSlice(name_token);
@@ -1798,7 +1799,7 @@ fn checkArgumentOrder(self: *Linter, node: Ast.Node.Index) void {
                 (if (param.type_expr) |te| self.tree.nodeMainToken(te) else continue);
             const loc = self.tree.tokenLocation(0, token);
 
-            const context = std.fmt.allocPrint(self.allocator, "{s}\x00{s}", .{
+            const context = self.allocator.print("{s}\x00{s}", .{
                 kind.name(),
                 max_kind.name(),
             }) catch continue;
@@ -2317,7 +2318,7 @@ fn checkDeinitUndefined(self: *Linter, node: Ast.Node.Index, fn_proto: Ast.full.
 }
 
 fn reportDeinitUndefined(self: *Linter, loc: Ast.Location, param_name: []const u8, reason: []const u8) void {
-    const context = std.fmt.allocPrint(self.allocator, "{s}\x00{s}", .{ param_name, reason }) catch return;
+    const context = self.allocator.print("{s}\x00{s}", .{ param_name, reason }) catch return;
     self.allocated_contexts.append(self.allocator, context) catch {
         self.allocator.free(context);
         return;
@@ -2546,7 +2547,7 @@ fn checkVarDecl(self: *Linter, node: Ast.Node.Index) void {
                 const struct_init = self.tree.fullStructInit(&buf, init_node) orelse return;
                 const type_node = struct_init.ast.type_expr.unwrap() orelse return;
                 const type_source = self.getNodeSource(type_node);
-                const context = std.fmt.allocPrint(self.allocator, "{s}\x00{s}", .{ name, type_source }) catch return;
+                const context = self.allocator.print("{s}\x00{s}", .{ name, type_source }) catch return;
                 self.allocated_contexts.append(self.allocator, context) catch {
                     self.allocator.free(context);
                     return;
@@ -2635,7 +2636,7 @@ fn trackContainerDecl(self: *Linter, node: Ast.Node.Index, name_token: Ast.Token
     if (!self.isContainerScopedDecl(node)) return;
 
     var current = node;
-    while (self.parent_map[@intFromEnum(current)].unwrap()) |parent| {
+    while (self.parent_map[@backingInt(current)].unwrap()) |parent| {
         if (self.tree.nodeTag(parent) == .test_decl) return;
         current = parent;
     }
@@ -2712,7 +2713,7 @@ fn checkReturnTry(self: *Linter, return_node: Ast.Node.Index, return_expr: Ast.N
 
 fn checkCatchReturnAll(self: *Linter) void {
     for (0..self.tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @enumFromInt(i);
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         if (self.tree.nodeTag(node) != .@"catch") continue;
 
         const data = self.tree.nodeData(node).node_and_node;
@@ -2750,7 +2751,7 @@ fn catchReturnFixes(self: *Linter, node: Ast.Node.Index, operand: Ast.Node.Index
     // try foo()` is exactly what Z017 asks to hoist. Leave the interaction to
     // the user instead of trading one diagnostic for another.
     if (self.parent_map.len > 0) {
-        if (self.parent_map[@intFromEnum(node)].unwrap()) |parent| {
+        if (self.parent_map[@backingInt(node)].unwrap()) |parent| {
             if (self.tree.nodeTag(parent) == .@"return") return &.{};
         }
     }
@@ -2795,7 +2796,7 @@ fn bindsTighterThanTry(tag: Ast.Node.Tag) bool {
 
 fn checkEmptyCatchAll(self: *Linter) void {
     for (0..self.tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @enumFromInt(i);
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         if (self.tree.nodeTag(node) != .@"catch") continue;
 
         const data = self.tree.nodeData(node).node_and_node;
@@ -2817,7 +2818,7 @@ fn checkInstanceDeclAccess(self: *Linter) void {
     const mod_path = self.module_path orelse return;
 
     for (0..self.tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @enumFromInt(i);
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         if (self.tree.nodeTag(node) != .field_access) continue;
 
         const data = self.tree.nodeData(node).node_and_token;
@@ -2836,7 +2837,7 @@ fn checkInstanceDeclAccess(self: *Linter) void {
         };
 
         const loc = self.tree.tokenLocation(0, field_token);
-        const context = std.fmt.allocPrint(self.allocator, "{s}\x00{s}", .{
+        const context = self.allocator.print("{s}\x00{s}", .{
             field_name, type_name,
         }) catch continue;
         self.trackContext(context);
@@ -2854,7 +2855,7 @@ fn checkPrintLiteralArgs(self: *Linter) void {
     if (!self.config.isRuleEnabled(.Z034)) return;
 
     for (0..self.tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @enumFromInt(i);
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         const tag = self.tree.nodeTag(node);
         if (tag != .call and tag != .call_comma) continue;
 
@@ -2993,7 +2994,7 @@ fn lookupScopedTypeNode(self: *Linter, use_site: Ast.Node.Index, name: []const u
     var current = use_site;
     var reached_fn = false;
     while (true) {
-        const parent = self.parent_map[@intFromEnum(current)].unwrap() orelse break;
+        const parent = self.parent_map[@backingInt(current)].unwrap() orelse break;
         switch (self.tree.nodeTag(parent)) {
             .block, .block_semicolon => {
                 var block_buf: [2]Ast.Node.Index = undefined;
@@ -3037,7 +3038,7 @@ fn findEnclosingFnByToken(self: *Linter, use_site: Ast.Node.Index) ?Ast.Node.Ind
     var best: ?Ast.Node.Index = null;
     var best_start: Ast.TokenIndex = 0;
     for (0..self.tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @enumFromInt(i);
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         if (self.tree.nodeTag(node) != .fn_decl) continue;
         const start = self.tree.firstToken(node);
         const end = self.tree.lastToken(node);
@@ -3059,7 +3060,7 @@ fn findLocalTypeNodeNear(self: *Linter, fn_decl: Ast.Node.Index, use_site: Ast.N
     var found: ?Ast.Node.Index = null;
     var found_token: Ast.TokenIndex = 0;
     for (0..self.tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @enumFromInt(i);
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         const var_decl = self.tree.fullVarDecl(node) orelse continue;
         const name_token = var_decl.ast.mut_token + 1;
         if (!std.mem.eql(u8, self.tree.tokenSlice(name_token), name)) continue;
@@ -3256,7 +3257,7 @@ fn checkTestingExpect(self: *Linter) void {
     if (!self.config.isRuleEnabled(.Z036)) return;
 
     for (0..self.tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @enumFromInt(i);
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         switch (self.tree.nodeTag(node)) {
             .call_one, .call_one_comma, .call, .call_comma => {},
             else => continue,
@@ -3360,7 +3361,7 @@ fn isUnderDefer(self: *Linter, node: Ast.Node.Index) bool {
     if (self.parent_map.len == 0) return false;
     var current = node;
     while (true) {
-        const parent_opt = self.parent_map[@intFromEnum(current)];
+        const parent_opt = self.parent_map[@backingInt(current)];
         const parent = parent_opt.unwrap() orelse return false;
         const tag = self.tree.nodeTag(parent);
         if (tag == .@"defer" or tag == .@"errdefer") return true;
@@ -3582,7 +3583,7 @@ fn resolveStructInitTypeName(self: *Linter, node: Ast.Node.Index, struct_init: A
 
     // Case 2: anonymous init — walk parent_map to find type context
     if (self.parent_map.len == 0) return null;
-    const parent = self.parent_map[@intFromEnum(node)].unwrap() orelse return null;
+    const parent = self.parent_map[@backingInt(node)].unwrap() orelse return null;
     const parent_tag = self.tree.nodeTag(parent);
     switch (parent_tag) {
         .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
@@ -3668,7 +3669,7 @@ fn checkDeprecatedCalls(self: *Linter) void {
     const start = if (self.rule_timer != null and self.io != null) timerRead(self.io.?, self.rule_timer.?) else 0;
 
     for (0..self.tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @enumFromInt(i);
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         switch (self.tree.nodeTag(node)) {
             .call_one, .call_one_comma, .call, .call_comma => self.checkDeprecatedCall(node),
             else => {},
@@ -3769,7 +3770,7 @@ fn receiverType(self: *Linter, receiver_node: Ast.Node.Index) ?TypeResolver.Type
     const name = self.tree.tokenSlice(self.tree.nodeMainToken(receiver_node));
     var current = receiver_node;
     while (true) {
-        const parent = self.parent_map[@intFromEnum(current)].unwrap() orelse return null;
+        const parent = self.parent_map[@backingInt(current)].unwrap() orelse return null;
         if (self.tree.nodeTag(parent) == .fn_decl) {
             const type_node = self.findParamTypeNode(parent, name) orelse return null;
             return resolver.typeOf(mod_path, type_node);
@@ -3808,7 +3809,7 @@ fn checkStdlibNamespaceDeprecation(self: *Linter, path: []const u8, name_token: 
         if (resolver.findStdlibDecl(parent, name)) |decl| {
             // Name the namespace (`std.fs.path`) in the message, not the
             // function that is not itself deprecated.
-            const namespace = std.fmt.allocPrint(self.allocator, "std.{s}", .{path[0..end]}) catch return;
+            const namespace = self.allocator.print("std.{s}", .{path[0..end]}) catch return;
             defer self.allocator.free(namespace);
             if (self.checkDefDeprecation(decl, name_token, namespace)) return;
         }
@@ -3831,7 +3832,7 @@ fn checkDefDeprecation(self: *Linter, def: TypeResolver.MethodDef, name_token: A
         defer self.allocator.free(doc);
 
         const loc = self.tree.tokenLocation(0, name_token);
-        const msg = std.fmt.allocPrint(self.allocator, "'{s}' is deprecated: {s}", .{ display_name, deprecationSummary(doc) }) catch return false;
+        const msg = self.allocator.print("'{s}' is deprecated: {s}", .{ display_name, deprecationSummary(doc) }) catch return false;
         self.allocated_contexts.append(self.allocator, msg) catch {
             self.allocator.free(msg);
             return false;
@@ -3855,7 +3856,7 @@ fn checkDefDeprecation(self: *Linter, def: TypeResolver.MethodDef, name_token: A
         self.deprecation_cache.put(self.allocator, cache_key, true) catch return true;
 
         const loc = self.tree.tokenLocation(0, name_token);
-        const msg = std.fmt.allocPrint(self.allocator, "'{s}' is deprecated: {s}", .{ display_name, deprecationSummary(doc) }) catch return false;
+        const msg = self.allocator.print("'{s}' is deprecated: {s}", .{ display_name, deprecationSummary(doc) }) catch return false;
         self.allocated_contexts.append(self.allocator, msg) catch {
             self.allocator.free(msg);
             return false;
@@ -3990,7 +3991,7 @@ fn checkRedundantType(self: *Linter, node: Ast.Node.Index, check_field_access: b
         const brace_start = std.mem.find(u8, full_expr, "{") orelse return;
         const fields_part = truncateExpr(full_expr[brace_start..]);
         const full_truncated = truncateExpr(full_expr);
-        const msg = std.fmt.allocPrint(self.allocator, ".{s}\x00{s}", .{ fields_part, full_truncated }) catch return;
+        const msg = self.allocator.print(".{s}\x00{s}", .{ fields_part, full_truncated }) catch return;
         self.allocated_contexts.append(self.allocator, msg) catch {
             self.allocator.free(msg);
             return;
@@ -4018,7 +4019,7 @@ fn checkRedundantType(self: *Linter, node: Ast.Node.Index, check_field_access: b
         const loc = self.tree.tokenLocation(0, self.tree.nodeMainToken(lhs));
         // Full expression is "Type.field"
         const full_expr = truncateExpr(self.getNodeSource(node));
-        const msg = std.fmt.allocPrint(self.allocator, ".{s}\x00{s}", .{ field_name, full_expr }) catch return;
+        const msg = self.allocator.print(".{s}\x00{s}", .{ field_name, full_expr }) catch return;
         self.allocated_contexts.append(self.allocator, msg) catch {
             self.allocator.free(msg);
             return;
@@ -4634,7 +4635,7 @@ fn checkOneLine(self: *Linter, line_num: usize, line_start: usize, line_end: usi
     if (line_len <= max_len) return;
 
     // Format: "actual_len\x00max_len" for the error message
-    const context = std.fmt.allocPrint(self.allocator, "{}\x00{}", .{ line_len, max_len }) catch return;
+    const context = self.allocator.print("{}\x00{}", .{ line_len, max_len }) catch return;
     self.allocated_contexts.append(self.allocator, context) catch {
         self.allocator.free(context);
         return;
@@ -5172,7 +5173,7 @@ test "Z012: member-of-module type alias is imported, not private" {
     var resolver: TypeResolver = .init(std.testing.allocator, &graph);
     defer resolver.deinit();
 
-    const source = try std.testing.allocator.dupeZ(u8, graph.getModule(path).?.source);
+    const source = try std.testing.allocator.dupeSentinel(u8, graph.getModule(path).?.source, 0);
     defer std.testing.allocator.free(source);
 
     var linter: Linter = .initWithSemantics(
@@ -5219,7 +5220,7 @@ test "Z012: bare module-name import falls back to syntax" {
     var resolver: TypeResolver = .init(std.testing.allocator, &graph);
     defer resolver.deinit();
 
-    const source = try std.testing.allocator.dupeZ(u8, graph.getModule(path).?.source);
+    const source = try std.testing.allocator.dupeSentinel(u8, graph.getModule(path).?.source, 0);
     defer std.testing.allocator.free(source);
 
     var linter: Linter = .initWithSemantics(
@@ -5268,7 +5269,7 @@ test "Z006: resolver sees camelCase type-fn call as type alias" {
     var resolver: TypeResolver = .init(std.testing.allocator, &graph);
     defer resolver.deinit();
 
-    const source = try std.testing.allocator.dupeZ(u8, graph.getModule(main_path).?.source);
+    const source = try std.testing.allocator.dupeSentinel(u8, graph.getModule(main_path).?.source, 0);
     defer std.testing.allocator.free(source);
 
     var linter: Linter = .initWithSemantics(
@@ -5806,7 +5807,7 @@ test "inline ignore: block accepts a rule list and all" {
 
 test "inline ignore: block ignores Z024" {
     const long_line = "const x = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\";";
-    const source = try std.fmt.allocPrintSentinel(std.testing.allocator, "// ziglint-ignore-start: Z024\n{s}\n// ziglint-ignore-end: Z024\n", .{long_line}, 0);
+    const source = try std.testing.allocator.printSentinel("// ziglint-ignore-start: Z024\n{s}\n// ziglint-ignore-end: Z024\n", .{long_line}, 0);
     defer std.testing.allocator.free(source);
 
     var linter: Linter = .init(std.testing.allocator, source, "test.zig", null);

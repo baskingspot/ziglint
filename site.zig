@@ -128,8 +128,7 @@ fn readRules(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) ![]const
 
 fn writePage(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8, title: []const u8, template: []const u8, body: []const u8) !void {
     const escaped = try escapeToml(allocator, title);
-    const page = try std.fmt.allocPrint(
-        allocator,
+    const page = try allocator.print(
         "+++\ntitle = \"{s}\"\ntemplate = \"{s}\"\n+++\n\n{s}\n",
         .{ escaped, template, std.mem.trim(u8, body, "\n") },
     );
@@ -174,12 +173,12 @@ fn writeRules(allocator: std.mem.Allocator, io: std.Io, content_dir: []const u8,
             allocator,
             io,
             dir,
-            try std.fmt.allocPrint(allocator, "{s}.md", .{slug}),
-            try std.fmt.allocPrint(allocator, "{s}: {s}", .{ rule.code, rule.title }),
+            try allocator.print("{s}.md", .{slug}),
+            try allocator.print("{s}: {s}", .{ rule.code, rule.title }),
             "page.html",
             try protectTera(allocator, try ruleLinks(allocator, rule.body)),
         );
-        try index.appendSlice(allocator, try std.fmt.allocPrint(allocator, "- [{s}: {s}]({s}/)\n", .{ rule.code, rule.title, slug }));
+        try index.appendSlice(allocator, try allocator.print("- [{s}: {s}]({s}/)\n", .{ rule.code, rule.title, slug }));
     }
     try writePage(allocator, io, dir, "_index.md", "Rules", "index.html", index.items);
 }
@@ -216,7 +215,7 @@ fn ruleLinks(allocator: std.mem.Allocator, body: []const u8) ![]const u8 {
 /// the alternative is a corrupt example.
 fn protectTera(allocator: std.mem.Allocator, body: []const u8) ![]const u8 {
     if (std.mem.find(u8, body, "{{") == null and std.mem.find(u8, body, "{%") == null) return body;
-    return std.fmt.allocPrint(allocator, "{{% raw %}}\n{s}\n{{% endraw %}}", .{body});
+    return allocator.print("{{% raw %}}\n{s}\n{{% endraw %}}", .{body});
 }
 
 fn lowercase(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {

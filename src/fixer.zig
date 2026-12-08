@@ -122,7 +122,7 @@ pub fn fixSource(
 }
 
 fn parseTree(allocator: std.mem.Allocator, source: [:0]const u8) !?Ast {
-    var tree = Ast.parse(allocator, source, .zig) catch return null;
+    var tree = Ast.parse(allocator, source, .{}) catch return null;
     if (tree.errors.len > 0) {
         tree.deinit(allocator);
         return null;
