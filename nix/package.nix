@@ -7,7 +7,7 @@
 {
   lib,
   stdenv,
-  zig_0_16,
+  zig_0_17,
 }:
 let
   version = lib.head (
@@ -29,7 +29,7 @@ stdenv.mkDerivation {
       ../src
     ];
   };
-  nativeBuildInputs = [ zig_0_16.hook ];
+  nativeBuildInputs = [ zig_0_17.hook ];
   zigBuildFlags = [ "-Dversion=${version}" ];
   meta = {
     description = "A linter for Zig, to keep an agent on the house style";

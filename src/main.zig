@@ -1,6 +1,7 @@
 //! ziglint - A linter for Zig source code
 
 const std = @import("std");
+const cli = @import("cli");
 const build_options = @import("build_options");
 pub const version = build_options.version;
 
@@ -39,9 +40,12 @@ pub fn main(init: std.process.Init) !u8 {
     const stderr = &stderr_writer.interface;
     defer stderr.flush() catch {};
 
-    const args = try init.minimal.args.toSlice(allocator);
+    // `initAllocator`, not `init`: this ships a Windows build, and the
+    // allocation-free POSIX constructor does not compile there.
+    var args = try cli.Args.initAllocator(init.minimal.args, allocator);
+    defer args.deinit();
 
-    var config = parseArgs(allocator, args, stderr) catch |err| switch (err) {
+    var config = parseArgs(allocator, &args, stderr) catch |err| switch (err) {
         error.HelpOrVersion => return 0,
         error.InvalidArgs => return 1,
         else => return err,
@@ -137,75 +141,67 @@ fn timerRead(io: std.Io, timer: std.Io.Clock.Timestamp) u64 {
     return @intCast(@max(elapsed_ns, 0));
 }
 
-fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8, writer: *std.Io.Writer) !Config {
+fn parseArgs(allocator: std.mem.Allocator, args: *cli.Args, writer: *std.Io.Writer) !Config {
     var config: Config = .{};
     var paths: std.ArrayList([]const u8) = .empty;
     var only_rules: std.ArrayList(rules.Rule) = .empty;
     var ignored_rules: std.ArrayList(rules.Rule) = .empty;
 
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (std.mem.eql(u8, arg, "--zig-lib-path")) {
-            i += 1;
-            if (i >= args.len) {
-                try writer.writeAll("error: --zig-lib-path requires a path argument\n");
-                return error.InvalidArgs;
-            }
-            config.zig_lib_path = args[i];
-        } else if (std.mem.eql(u8, arg, "--only")) {
-            i += 1;
-            if (i >= args.len) {
-                try writer.writeAll("error: --only requires a rule code (e.g., Z001)\n");
-                return error.InvalidArgs;
-            }
-            if (parseRuleCode(args[i])) |rule| {
+    while (args.next()) |tok| switch (tok) {
+        .positional => |path| try paths.append(allocator, path),
+        .option => |opt| {
+            if (opt.is("zig-lib-path", null)) {
+                config.zig_lib_path = args.takeValue(opt) orelse {
+                    try writer.writeAll("error: --zig-lib-path requires a path argument\n");
+                    return error.InvalidArgs;
+                };
+            } else if (opt.is("only", null)) {
+                const raw = args.takeValue(opt) orelse {
+                    try writer.writeAll("error: --only requires a rule code (e.g., Z001)\n");
+                    return error.InvalidArgs;
+                };
+                const rule = parseRuleCode(raw) orelse {
+                    try writer.print("error: unknown rule code '{s}'\n", .{raw});
+                    return error.InvalidArgs;
+                };
                 try only_rules.append(allocator, rule);
-            } else {
-                try writer.print("error: unknown rule code '{s}'\n", .{args[i]});
-                return error.InvalidArgs;
-            }
-        } else if (std.mem.eql(u8, arg, "--ignore")) {
-            i += 1;
-            if (i >= args.len) {
-                try writer.writeAll("error: --ignore requires a rule code (e.g., Z001)\n");
-                return error.InvalidArgs;
-            }
-            if (parseRuleCode(args[i])) |rule| {
+            } else if (opt.is("ignore", null)) {
+                const raw = args.takeValue(opt) orelse {
+                    try writer.writeAll("error: --ignore requires a rule code (e.g., Z001)\n");
+                    return error.InvalidArgs;
+                };
+                const rule = parseRuleCode(raw) orelse {
+                    try writer.print("error: unknown rule code '{s}'\n", .{raw});
+                    return error.InvalidArgs;
+                };
                 try ignored_rules.append(allocator, rule);
+            } else if (opt.is("explain", null)) {
+                const raw = args.takeValue(opt) orelse {
+                    try writer.writeAll("error: --explain requires a rule code (e.g., Z024)\n");
+                    return error.InvalidArgs;
+                };
+                config.explain_rule = parseRuleCode(raw) orelse {
+                    try writer.print("error: unknown rule code '{s}'\n", .{raw});
+                    return error.InvalidArgs;
+                };
+            } else if (opt.isSwitch("list-rules", null)) {
+                config.list_rules = true;
+            } else if (opt.isSwitch("verbose", null)) {
+                config.verbose = true;
+            } else if (opt.isSwitch("fix", null)) {
+                config.fix = true;
+            } else if (opt.isSwitch("help", 'h')) {
+                try printUsage(writer);
+                return error.HelpOrVersion;
+            } else if (opt.isSwitch("version", 'v')) {
+                try printVersion(writer);
+                return error.HelpOrVersion;
             } else {
-                try writer.print("error: unknown rule code '{s}'\n", .{args[i]});
+                try writer.print("error: unknown option '{f}'\n", .{opt});
                 return error.InvalidArgs;
             }
-        } else if (std.mem.eql(u8, arg, "--explain")) {
-            i += 1;
-            if (i >= args.len) {
-                try writer.writeAll("error: --explain requires a rule code (e.g., Z024)\n");
-                return error.InvalidArgs;
-            }
-            config.explain_rule = parseRuleCode(args[i]) orelse {
-                try writer.print("error: unknown rule code '{s}'\n", .{args[i]});
-                return error.InvalidArgs;
-            };
-        } else if (std.mem.eql(u8, arg, "--list-rules")) {
-            config.list_rules = true;
-        } else if (std.mem.eql(u8, arg, "--verbose")) {
-            config.verbose = true;
-        } else if (std.mem.eql(u8, arg, "--fix")) {
-            config.fix = true;
-        } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            try printUsage(writer);
-            return error.HelpOrVersion;
-        } else if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-v")) {
-            try printVersion(writer);
-            return error.HelpOrVersion;
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            try writer.print("error: unknown option '{s}'\n", .{arg});
-            return error.InvalidArgs;
-        } else {
-            try paths.append(allocator, arg);
-        }
-    }
+        },
+    };
 
     config.paths = paths.items;
     config.only_rules = only_rules.items;
@@ -676,7 +672,8 @@ test "parseLibDirFromZigEnv: missing field" {
 test "--explain parses a rule code" {
     var buf: [256]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
-    const config = try parseArgs(std.testing.allocator, &.{ "ziglint", "--explain", "Z024" }, &writer);
+    var args = cli.Args.fromSlice(&.{ "--explain", "Z024" });
+    const config = try parseArgs(std.testing.allocator, &args, &writer);
 
     try std.testing.expectEqual(rules.Rule.Z024, config.explain_rule.?);
     try std.testing.expect(!config.list_rules);
@@ -688,7 +685,10 @@ test "--explain without a code is an argument error" {
 
     try std.testing.expectError(
         error.InvalidArgs,
-        parseArgs(std.testing.allocator, &.{ "ziglint", "--explain" }, &writer),
+        blk: {
+            var args = cli.Args.fromSlice(&.{"--explain"});
+            break :blk parseArgs(std.testing.allocator, &args, &writer);
+        },
     );
 }
 
@@ -698,14 +698,18 @@ test "--explain rejects an unknown rule code" {
 
     try std.testing.expectError(
         error.InvalidArgs,
-        parseArgs(std.testing.allocator, &.{ "ziglint", "--explain", "Z999" }, &writer),
+        blk: {
+            var args = cli.Args.fromSlice(&.{ "--explain", "Z999" });
+            break :blk parseArgs(std.testing.allocator, &args, &writer);
+        },
     );
 }
 
 test "--list-rules sets the flag" {
     var buf: [256]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
-    const config = try parseArgs(std.testing.allocator, &.{ "ziglint", "--list-rules" }, &writer);
+    var args = cli.Args.fromSlice(&.{"--list-rules"});
+    const config = try parseArgs(std.testing.allocator, &args, &writer);
 
     try std.testing.expect(config.list_rules);
     try std.testing.expectEqual(null, config.explain_rule);

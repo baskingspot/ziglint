@@ -11,11 +11,20 @@ pub fn build(b: *std.Build) void {
     // mtime, and the linker writes it into the binary.
     const strip = b.option(bool, "strip", "Omit debug info (the release build)");
 
+    // Two imports, both the org's: `cli` is the argv cursor, and `stdx` holds
+    // the primitives ziglint reaches for instead of writing its own.
+    const stdx = b.dependency("stdx", .{ .target = target, .optimize = optimize });
+    const cli = b.dependency("cli", .{ .target = target, .optimize = optimize });
+
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
+        .imports = &.{
+            .{ .name = "stdx", .module = stdx.module("stdx") },
+            .{ .name = "cli", .module = cli.module("cli") },
+        },
     });
 
     const options = b.addOptions();
@@ -36,17 +45,32 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the application");
     run_step.dependOn(&run_cmd.step);
 
+    // testingx is lazy: only this build uses the runner, so a consumer that
+    // calls `addLint` never fetches it. The first configure pass runs before
+    // the fetch, `dependencyLazy` returns null, and the runner fetches it and
+    // reruns this script.
     const test_step = b.step("test", "Run unit tests");
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "stdx", .module = stdx.module("stdx") },
+            .{ .name = "cli", .module = cli.module("cli") },
+        },
     });
     test_mod.addOptions("build_options", options);
+    const testingx_dep = b.dependencyLazy("testingx", .{ .target = target }) catch null;
     const exe_tests = b.addTest(.{
         .root_module = test_mod,
+        .test_runner = if (testingx_dep) |dep|
+            .{ .path = dep.path("src/runner.zig"), .mode = .simple }
+        else
+            null,
     });
-    test_step.dependOn(&b.addRunArtifact(exe_tests).step);
+    const run_tests = b.addRunArtifact(exe_tests);
+    run_tests.addPassthruArgs();
+    test_step.dependOn(&run_tests.step);
 
     const fmt_check = b.addFmt(.{
         .paths = b.pathList(&.{ "src", "build.zig", "build.zig.zon", "site.zig" }),

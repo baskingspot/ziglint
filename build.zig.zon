@@ -3,9 +3,32 @@
     .version = "0.9.0",
     .fingerprint = 0x4b7deecc2ff046b7,
     .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        // The argv cursor, the std extensions, and the test runner. All three
+        // are the org's own: ziglint runs on the same primitives it asks other
+        // repos to use.
+        .cli = .{
+            .url = "https://baskingspot.dev/cli/v0.4.0.tar.gz",
+            .hash = "cli-0.4.0-nGM5m7AQAQCI1x9m-vfTPk0vwfkSxK2Es2NdViVU0wFS",
+        },
+        .stdx = .{
+            .url = "https://baskingspot.dev/stdx/v0.7.0.tar.gz",
+            .hash = "stdx-0.7.0-CcWegjd2EwBXWoLyHcyJ4DDyeDccHhV4B6IDieleNaUw",
+        },
+        // Lazy: only this repo's own `zig build test` uses it, so a consumer
+        // that runs `ziglint.addLint` never fetches the runner.
+        .testingx = .{
+            .url = "https://baskingspot.dev/testingx/v0.6.0.tar.gz",
+            .hash = "testingx-0.6.0-ib95-yaGAwC1_nvSTOk8ktbCgVfBtDAVTCjNKgXRxBeo",
+            .lazy = true,
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "src",
+        "LICENSE",
+        "README.md",
+        "CHANGELOG.md",
     },
 }

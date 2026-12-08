@@ -661,6 +661,17 @@ fn buildParentMap(self: *Linter) void {
                 }
                 continue;
             },
+            // A call carries one child per argument, and the count is the
+            // source's, not ours. It is handled here so nothing truncates.
+            .call, .call_comma => {
+                var buf: [1]Ast.Node.Index = undefined;
+                const call = self.tree.fullCall(&buf, node) orelse continue;
+                self.parent_map[@backingInt(call.ast.fn_expr)] = node.toOptional();
+                for (call.ast.params) |param| {
+                    self.parent_map[@backingInt(param)] = node.toOptional();
+                }
+                continue;
+            },
             else => {},
         }
 
@@ -672,15 +683,19 @@ fn buildParentMap(self: *Linter) void {
     }
 }
 
+/// Children of one node, for the tags whose count comes from the grammar and
+/// not from the source. Every tag left in `getNodeChildren` has eight or fewer,
+/// so the overflow is an assertion: a tag with an unbounded count handled here
+/// would drop children without saying so, and the parent map and the walk would
+/// both lose them.
 const ChildList = struct {
     items: [8]Ast.Node.Index = undefined,
     len: usize = 0,
 
     fn append(self: *ChildList, item: Ast.Node.Index) void {
-        if (self.len < 8) {
-            self.items[self.len] = item;
-            self.len += 1;
-        }
+        std.debug.assert(self.len < self.items.len);
+        self.items[self.len] = item;
+        self.len += 1;
     }
 
     fn slice(self: *const ChildList) []const Ast.Node.Index {
@@ -720,33 +735,9 @@ fn getNodeChildren(self: *Linter, node: Ast.Node.Index) ChildList {
             if (data[1].unwrap()) |n| children.append(n);
         },
 
-        // Container declarations (structs, enums, unions) - use fullContainerDecl for safe access
-        .container_decl,
-        .container_decl_trailing,
-        .container_decl_two,
-        .container_decl_two_trailing,
-        .container_decl_arg,
-        .container_decl_arg_trailing,
-        .tagged_union,
-        .tagged_union_trailing,
-        .tagged_union_two,
-        .tagged_union_two_trailing,
-        .tagged_union_enum_tag,
-        .tagged_union_enum_tag_trailing,
-        => {
-            var buf: [2]Ast.Node.Index = undefined;
-            const container = self.tree.fullContainerDecl(&buf, node) orelse return children;
-            for (container.ast.members) |member| {
-                children.append(member);
-            }
-        },
-
-        // Block - use blockStatements for safe access
-        .block, .block_semicolon => {
-            var buf: [2]Ast.Node.Index = undefined;
-            const stmts = self.tree.blockStatements(&buf, node) orelse return children;
-            for (stmts) |stmt| children.append(stmt);
-        },
+        // Blocks, containers, and calls have one child per statement, member,
+        // or argument, and that count is the source's. The callers below reach
+        // their children directly instead of through this eight-slot list.
 
         .block_two, .block_two_semicolon => {
             const data = self.tree.nodeData(node).opt_node_and_opt_node;
@@ -805,14 +796,6 @@ fn getNodeChildren(self: *Linter, node: Ast.Node.Index) ChildList {
             const data = self.tree.nodeData(node).node_and_opt_node;
             children.append(data[0]);
             if (data[1].unwrap()) |arg| children.append(arg);
-        },
-
-        // call: sub_range = [callee, args...]
-        .call, .call_comma => {
-            var buf: [1]Ast.Node.Index = undefined;
-            const full_call = self.tree.fullCall(&buf, node) orelse return children;
-            children.append(full_call.ast.fn_expr);
-            for (full_call.ast.params) |param| children.append(param);
         },
 
         // try: node = [inner_expr]
@@ -1584,13 +1567,19 @@ fn findTypeAliasInit(
         var current = use_site;
         while (self.parent_map[@backingInt(current)].unwrap()) |parent| {
             switch (self.tree.nodeTag(parent)) {
-                .block, .block_semicolon, .block_two, .block_two_semicolon => {
-                    const statements = self.getNodeChildren(parent);
-                    for (statements.slice()) |stmt| {
-                        const var_decl = self.tree.fullVarDecl(stmt) orelse continue;
-                        if (!std.mem.eql(u8, self.tree.tokenSlice(var_decl.ast.mut_token + 1), name)) continue;
-                        if (self.tree.nodeMainToken(stmt) > self.tree.nodeMainToken(use_site)) continue;
-                        return var_decl.ast.init_node.unwrap();
+                // Read the block's statements directly: a block has one child
+                // per statement, so a fixed-size child list would stop finding
+                // an alias past the eighth one.
+                .block, .block_semicolon => {
+                    var block_buf: [2]Ast.Node.Index = undefined;
+                    const stmts = self.tree.blockStatements(&block_buf, parent) orelse continue;
+                    if (self.findAliasIn(name, use_site, stmts)) |decl| return decl;
+                },
+                .block_two, .block_two_semicolon => {
+                    const data = self.tree.nodeData(parent).opt_node_and_opt_node;
+                    for ([_]?Ast.Node.Index{ data[0].unwrap(), data[1].unwrap() }) |maybe_stmt| {
+                        const stmt = maybe_stmt orelse continue;
+                        if (self.findAliasIn(name, use_site, &.{stmt})) |decl| return decl;
                     }
                 },
                 .fn_decl => {
@@ -1617,6 +1606,23 @@ fn findTypeAliasInit(
     }
     const var_decl = self.findTopLevelVarDecl(name) orelse return null;
     return var_decl.ast.init_node.unwrap();
+}
+
+/// The alias `name` in `statements` whose declaration precedes `use_site`.
+/// Hoisting does not apply: a local alias is visible only after its line.
+fn findAliasIn(
+    self: *Linter,
+    name: []const u8,
+    use_site: Ast.Node.Index,
+    statements: []const Ast.Node.Index,
+) ?Ast.Node.Index {
+    for (statements) |stmt| {
+        const var_decl = self.tree.fullVarDecl(stmt) orelse continue;
+        if (!std.mem.eql(u8, self.tree.tokenSlice(var_decl.ast.mut_token + 1), name)) continue;
+        if (self.tree.nodeMainToken(stmt) > self.tree.nodeMainToken(use_site)) continue;
+        return var_decl.ast.init_node.unwrap();
+    }
+    return null;
 }
 
 /// True when `name` is declared in `container` as `const name = @This()` —
@@ -2175,6 +2181,13 @@ fn visitChildren(self: *Linter, node: Ast.Node.Index) void {
             // Visit type annotation (e.g., for `var x: std.ArrayListUnmanaged(u8)` to catch deprecated calls)
             if (var_decl.ast.type_node.unwrap()) |type_node| self.visitNode(type_node);
             if (var_decl.ast.init_node.unwrap()) |init_node| self.visitNode(init_node);
+        },
+        // Calls carry one child per argument, so the walk visits them here.
+        .call, .call_comma => {
+            var buf: [1]Ast.Node.Index = undefined;
+            const call = self.tree.fullCall(&buf, node) orelse return;
+            self.visitNode(call.ast.fn_expr);
+            for (call.ast.params) |param| self.visitNode(param);
         },
         // Container declarations (structs, enums, unions) - visit members
         .container_decl,
@@ -8773,6 +8786,36 @@ test "Z026: allow catch in defer" {
     }
 }
 
+test "parent map: every argument of a wide call has the call as its parent" {
+    var linter: Linter = .init(std.testing.allocator,
+        \\fn f() void {
+        \\    g(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+
+    var call: ?Ast.Node.Index = null;
+    for (0..linter.tree.nodes.len) |i| {
+        const candidate: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        switch (linter.tree.nodeTag(candidate)) {
+            .call, .call_comma => call = candidate,
+            else => {},
+        }
+    }
+    const call_node = call orelse return error.NoCallInSource;
+
+    var buf: [1]Ast.Node.Index = undefined;
+    const full = linter.tree.fullCall(&buf, call_node).?;
+    try std.testing.expectEqual(@as(usize, 10), full.ast.params.len);
+
+    // The ninth and tenth arguments used to be dropped: ChildList held eight
+    // and refused the rest without saying so.
+    for (full.ast.params) |param| {
+        try std.testing.expectEqual(call_node, linter.parent_map[@backingInt(param)].unwrap().?);
+    }
+}
+
 test "Z026: allow catch in errdefer" {
     var linter: Linter = .init(std.testing.allocator,
         \\fn foo() void {
@@ -10129,6 +10172,31 @@ test "Z034: detect local writer alias" {
     var linter: Linter = .init(std.testing.allocator,
         \\const std = @import("std");
         \\fn render() !void {
+        \\    const Writer = std.Io.Writer;
+        \\    var writer: *Writer = undefined;
+        \\    try writer.print("hello", .{});
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try std.testing.expectEqual(1, linter.diagnosticCount(.Z034));
+}
+
+test "Z034: alias declared past the eighth statement still resolves" {
+    // The block walk used to read its statements through an eight-slot child
+    // list, so the alias below was invisible and the rule went quiet.
+    var linter: Linter = .init(std.testing.allocator,
+        \\const std = @import("std");
+        \\fn render() !void {
+        \\    const a0 = 0;
+        \\    const a1 = 1;
+        \\    const a2 = 2;
+        \\    const a3 = 3;
+        \\    const a4 = 4;
+        \\    const a5 = 5;
+        \\    const a6 = 6;
+        \\    const a7 = 7;
+        \\    const a8 = 8;
         \\    const Writer = std.Io.Writer;
         \\    var writer: *Writer = undefined;
         \\    try writer.print("hello", .{});
