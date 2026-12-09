@@ -150,7 +150,7 @@ pub const TypeInfo = union(enum) {
                 std.mem.eql(u8, u.module_path, other.user_type.module_path),
             .type_type => true,
             .function => true,
-            .pointer, .optional, .error_union, .slice, .array => true,
+            .pointer, .optional, .error_union, .slice, .array, .error_set => true,
             .unknown => true,
         };
     }
@@ -1233,6 +1233,15 @@ fn findFnInType(self: *TypeResolver, tree: *const Ast, type_name: []const u8, fn
 
 fn resolveReturnType(self: *TypeResolver, tree: *const Ast, fn_proto: Ast.full.FnProto, module_path: []const u8) TypeInfo {
     const ret_node = fn_proto.ast.return_type.unwrap() orelse return .unknown;
+
+    // The parser eats the `!` before a fallible return type and does not
+    // record it in the AST, so `fn f() !Foo` reaches here as the node for
+    // `Foo`. The token before the return type is the only trace of it.
+    const first = tree.firstToken(ret_node);
+    if (first > 0 and tree.tokenTag(first - 1) == .bang) {
+        return .{ .error_union = .{ .payload = self.ownType(self.resolveNodeType(tree, ret_node, module_path)) } };
+    }
+
     return self.resolveNodeType(tree, ret_node, module_path);
 }
 

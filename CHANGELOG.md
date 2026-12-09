@@ -14,6 +14,9 @@ points it at another.
 
 ### Added
 
+- Z038 reports `const x = T.method(...)` when the method returns `T`; write
+  `const x: T = .method(...)`. A method that returns another type, a call on a
+  value, and a fallible constructor are left alone.
 - Z037 reports unreferenced container-scoped constants, variables, and functions.
   Public, exported, and test declarations are excluded.
 - `--name=value` works for every option, and short options cluster: `-vv`,

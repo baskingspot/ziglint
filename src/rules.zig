@@ -45,6 +45,7 @@ pub const Rule = enum(u16) {
     Z035 = 35,
     Z036 = 36,
     Z037 = 37,
+    Z038 = 38,
 
     /// Returns the config struct type for this rule.
     /// All config types have `enabled: bool` (default varies per rule).
@@ -289,6 +290,15 @@ pub const Rule = enum(u16) {
             },
             .Z036 => try writeTestingExpectMessage(writer, context, b, y, m, d, r),
             .Z037 => try writer.print("unused container declaration {s}'{s}'{s}", .{ y, context, r }),
+            // context is "name\x00type" format
+            .Z038 => {
+                const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
+                const name = context[0..sep];
+                const type_name = if (sep < context.len) context[sep + 1 ..] else "the receiver type";
+                try writer.print("prefer type annotation {s}'{s}'{s} with an anonymous method call for {s}'{s}'{s}", .{
+                    m, type_name, r, y, name, r,
+                });
+            },
         }
     }
 };
@@ -635,6 +645,18 @@ test "Z034 recommends writeAll for literal prints" {
 
     try testing.expectEqualStrings(
         "print() has no format placeholders and empty args; use writeAll() instead",
+        output.written(),
+    );
+}
+
+test "Z038 recommends the explicit type" {
+    var output: Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+
+    try Rule.Z038.writeMessage(&output.writer, "foo\x00Foo", false);
+
+    try testing.expectEqualStrings(
+        "prefer type annotation 'Foo' with an anonymous method call for 'foo'",
         output.written(),
     );
 }
