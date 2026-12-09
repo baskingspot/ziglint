@@ -274,7 +274,7 @@ fn parseLibDirFromZigEnv(allocator: Allocator, output: []const u8) ?[]const u8 {
 fn lintPath(allocator: Allocator, io: Io, path: []const u8, zig_lib_path: ?[]const u8, config: *const Config, use_color: bool, project_root: ?[]const u8, writer: *Io.Writer) !usize {
     const stat = Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
         try writer.print("error: cannot access '{s}': {}\n", .{ path, err });
-        return 0;
+        return 1;
     };
 
     if (stat.kind == .directory) {
@@ -287,7 +287,7 @@ fn lintPath(allocator: Allocator, io: Io, path: []const u8, zig_lib_path: ?[]con
 fn lintDirectory(allocator: Allocator, io: Io, path: []const u8, zig_lib_path: ?[]const u8, config: *const Config, use_color: bool, project_root: ?[]const u8, writer: *Io.Writer) !usize {
     var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| {
         try writer.print("error: cannot open directory '{s}': {}\n", .{ path, err });
-        return 0;
+        return 1;
     };
     defer dir.close(io);
 
@@ -303,11 +303,17 @@ fn lintDirectory(allocator: Allocator, io: Io, path: []const u8, zig_lib_path: ?
 
     var walker = dir.walk(allocator) catch |err| {
         try writer.print("error: cannot walk directory '{s}': {}\n", .{ path, err });
-        return 0;
+        return 1;
     };
     defer walker.deinit();
 
-    while (walker.next(io) catch null) |entry| {
+    while (true) {
+        // A failed `next` used to end the walk silently, which reports success
+        // for the files it never reached.
+        const entry = walker.next(io) catch |err| {
+            try writer.print("error: cannot walk directory '{s}': {}\n", .{ path, err });
+            return 1;
+        } orelse break;
         if (shouldSkip(entry.path, gitignore)) continue;
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.basename, ".zig")) continue;
@@ -486,7 +492,7 @@ fn lintFileSimple(allocator: Allocator, io: Io, path: []const u8, config: *const
         0,
     ) catch |err| {
         try writer.print("error: cannot read '{s}': {}\n", .{ path, err });
-        return 0;
+        return 1;
     };
     defer allocator.free(source);
 
@@ -654,6 +660,29 @@ test {
     _ = @import("doc_tests.zig");
     _ = explain;
     _ = rule_docs;
+}
+
+test "inaccessible source path counts as a failure" {
+    var buffer: [256]u8 = undefined;
+    var writer = Io.Writer.fixed(&buffer);
+    const issues = try lintPath(testing.allocator, testing.io, "/dev/null/missing.zig", null, &.{}, false, null, &writer);
+    try testing.expectEqual(@as(usize, 1), issues);
+}
+
+test "unreadable file counts as a failure" {
+    var buffer: [256]u8 = undefined;
+    var writer = Io.Writer.fixed(&buffer);
+    // `/dev/null` is a character device, so nothing can exist below it: the
+    // read fails after a path lookup that would otherwise look fine.
+    const issues = try lintFileSimple(testing.allocator, testing.io, "/dev/null/missing.zig", &.{}, false, null, &writer);
+    try testing.expectEqual(@as(usize, 1), issues);
+}
+
+test "directory that cannot be opened counts as a failure" {
+    var buffer: [256]u8 = undefined;
+    var writer = Io.Writer.fixed(&buffer);
+    const issues = try lintDirectory(testing.allocator, testing.io, "/dev/null/missing", null, &.{}, false, null, &writer);
+    try testing.expectEqual(@as(usize, 1), issues);
 }
 
 test "parseLibDirFromZigEnv" {
