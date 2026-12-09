@@ -22,6 +22,8 @@ points it at another.
 
 ### Fixes
 
+- Z023 allows a format string after the allocator, as in
+  `ArrayList.print(self, gpa, comptime fmt, args)`. `comptime T: type` there is still flagged.
 - Z034, Z035, and Z036 resolve aliases through enclosing blocks and containers.
   Local aliases work, and shadowed names no longer resolve to file-scope declarations.
 - An eighth argument hid the rest: the parent map held eight children per node,
