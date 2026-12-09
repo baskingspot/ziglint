@@ -66,8 +66,8 @@ Z024: src/Linter.zig:31: line exceeds 120 bytes (252 bytes)
 ```
 
 One line per finding on stderr, `CODE: path: line: what it saw`. The exit
-status is 1 when a finding exists and 0 when it does not, so a CI job is one
-line. Pass paths to override the config:
+status is 1 when a finding exists or when an input cannot be examined, and 0
+otherwise, so a CI job is one line. Pass paths to override the config:
 
 ```sh
 ziglint src build.zig
