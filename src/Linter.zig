@@ -8595,7 +8595,7 @@ test "Z023: comptime value after allocator is bad" {
 }
 
 test "Z023: format string after allocator is ok" {
-    var linter: Linter = .init(std.testing.allocator,
+    var linter: Linter = .init(testing.allocator,
         \\const std = @import("std");
         \\fn print(gpa: std.mem.Allocator, comptime fmt: []const u8, args: anytype) void {
         \\    _ = .{ gpa, fmt, args };
@@ -8603,11 +8603,11 @@ test "Z023: format string after allocator is ok" {
     , "test.zig", null);
     defer linter.deinit();
     linter.lint();
-    try std.testing.expectEqual(0, linter.diagnosticCount(.Z023));
+    try testing.expectEqual(0, linter.diagnosticCount(.Z023));
 }
 
 test "Z023: comptime string after allocator without args is bad" {
-    var linter: Linter = .init(std.testing.allocator,
+    var linter: Linter = .init(testing.allocator,
         \\const std = @import("std");
         \\fn bad(gpa: std.mem.Allocator, comptime name: []const u8) void {
         \\    _ = .{ gpa, name };
@@ -8615,11 +8615,11 @@ test "Z023: comptime string after allocator without args is bad" {
     , "test.zig", null);
     defer linter.deinit();
     linter.lint();
-    try std.testing.expectEqual(1, linter.diagnosticCount(.Z023));
+    try testing.expectEqual(1, linter.diagnosticCount(.Z023));
 }
 
 test "Z023: type param after allocator before format string is bad" {
-    var linter: Linter = .init(std.testing.allocator,
+    var linter: Linter = .init(testing.allocator,
         \\const std = @import("std");
         \\fn bad(gpa: std.mem.Allocator, comptime T: type, comptime fmt: []const u8, args: anytype) T {
         \\    _ = .{ gpa, fmt, args };
@@ -8627,7 +8627,7 @@ test "Z023: type param after allocator before format string is bad" {
     , "test.zig", null);
     defer linter.deinit();
     linter.lint();
-    try std.testing.expectEqual(1, linter.diagnosticCount(.Z023));
+    try testing.expectEqual(1, linter.diagnosticCount(.Z023));
 }
 
 test "Z023: comptime value before allocator is ok" {
