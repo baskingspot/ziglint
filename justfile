@@ -10,14 +10,14 @@ default:
 test *ARGS:
     zig build test --summary all -- {{ ARGS }}
 
-[doc("Unit tests (ReleaseSafe). The doc tests run the linter in both modes: lazy analysis hides code that only instantiates in one")]
+[doc("Unit tests (safe). The doc tests run the linter in both modes: lazy analysis hides code that only instantiates in one")]
 [group("test")]
-test-release-safe:
-    zig build test -Doptimize=ReleaseSafe --summary all
+test-safe:
+    zig build test -Doptimize=safe --summary all
 
-[doc("The gate: the Debug and ReleaseSafe suites")]
+[doc("The gate: the debug and safe suites")]
 [group("ci")]
-check: test test-release-safe
+check: test test-safe
 
 [doc("Run this tree's ziglint. Arguments pass through: `just ziglint --explain Z024`, `just ziglint src`")]
 [group("dev")]
@@ -37,7 +37,7 @@ build-targets:
     set -euo pipefail
     for target in aarch64-macos aarch64-linux x86_64-linux x86_64-windows; do
         echo "building ${target}"
-        zig build -Doptimize=ReleaseFast -Dtarget="${target}"
+        zig build -Doptimize=fast -Dtarget="${target}"
     done
 
 [doc("Lint the ast-grep rules, Zig, Nix, Markdown, the workflows, and this justfile: baskingspot-lint, zig fmt, nix fmt, oxfmt, actionlint, zizmor, and just --fmt. ziglint is its own business: `zig build test` runs it on src from source. docs/releases is history and stays as written")]
@@ -87,7 +87,7 @@ doc-deploy: doc
 [doc("Build one release target into the prefix DIR, so the program lands in DIR/bin. The shared release workflow bundles it: the archive name and layout are the org's, not this repo's")]
 [group("release")]
 release-build TARGET DIR:
-    zig build -Doptimize=ReleaseFast -Dstrip -Dtarget={{ TARGET }} --prefix {{ DIR }}
+    zig build -Doptimize=fast -Dstrip -Dtarget={{ TARGET }} --prefix {{ DIR }}
 
 [doc("Tag a release and push the tag, which starts the release workflow. Checks first: a clean tree on main, level with origin")]
 [group("release")]

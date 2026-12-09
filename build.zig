@@ -88,7 +88,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("site.zig"),
             .target = target,
-            .optimize = .ReleaseFast,
+            .optimize = .fast,
         }),
     });
     const run_gen_site = b.addRunArtifact(gen_site);
@@ -99,10 +99,10 @@ pub fn build(b: *std.Build) void {
 }
 
 /// Add a ziglint step to your build. Use as a dependency to run linting.
-/// The ziglint executable is always built with ReleaseFast for speed.
+/// The ziglint executable is always built in fast mode for speed.
 /// Example usage in a downstream project:
 /// ```zig
-/// const ziglint_dep = b.dependency("ziglint", .{ .optimize = .ReleaseFast });
+/// const ziglint_dep = b.dependency("ziglint", .{ .optimize = .fast });
 /// const lint_step = ziglint.addLint(b, ziglint_dep, &.{ b.path("src"), b.path("build.zig") });
 /// b.step("lint", "Run ziglint").dependOn(lint_step);
 /// ```

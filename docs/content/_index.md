@@ -52,7 +52,7 @@ gh attestation verify FILE -R baskingspot/ziglint --signer-repo baskingspot/gh-a
 From source:
 
 ```sh
-zig build install -Doptimize=ReleaseFast --prefix $HOME/.local
+zig build install -Doptimize=fast --prefix $HOME/.local
 ```
 
 ## Run it

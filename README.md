@@ -50,7 +50,7 @@ Each [release](https://github.com/baskingspot/ziglint/releases) has a tarball fo
 From source:
 
 ```sh
-zig build install -Doptimize=ReleaseFast --prefix $HOME/.local
+zig build install -Doptimize=fast --prefix $HOME/.local
 ```
 
 ## Documentation
