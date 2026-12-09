@@ -1,4 +1,4 @@
-# ziglint: opinionated linting, in 36 rules. `just --list` shows the recipes.
+# ziglint: opinionated linting, in 37 rules. `just --list` shows the recipes.
 # AGENTS.md holds the working conventions.
 
 [private]

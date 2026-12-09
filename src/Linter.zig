@@ -2613,6 +2613,7 @@ fn checkVarDecl(self: *Linter, node: Ast.Node.Index) void {
                 const loc = self.tree.tokenLocation(0, var_decl.ast.mut_token);
                 self.report(loc, .Z004, context);
             }
+            self.checkAnonymousMethodCall(name, var_decl, init_node);
         }
     }
 
@@ -2648,6 +2649,37 @@ fn checkVarDecl(self: *Linter, node: Ast.Node.Index) void {
 
     self.checkDupeImport(var_decl, name_token, node);
     self.checkRedundantAsInVarDecl(var_decl);
+}
+
+/// Z038: `const x = Foo.init(...)` when `Foo.init` returns `Foo`. The
+/// annotation moves the type to the declaration and the call becomes
+/// `.init(...)`. Both halves are proven by the resolver: a value receiver
+/// (`x.init()`) and a method that returns another type are not reported.
+fn checkAnonymousMethodCall(self: *Linter, name: []const u8, var_decl: Ast.full.VarDecl, init_node: Ast.Node.Index) void {
+    if (!self.config.isRuleEnabled(.Z038)) return;
+    if (std.mem.eql(u8, name, "_")) return;
+    const resolver = self.type_resolver orelse return;
+    const mod_path = self.module_path orelse return;
+
+    var buf: [1]Ast.Node.Index = undefined;
+    const call = self.tree.fullCall(&buf, init_node) orelse return;
+    const fn_expr = call.ast.fn_expr;
+    if (self.tree.nodeTag(fn_expr) != .field_access) return;
+
+    const receiver_node = self.tree.nodeData(fn_expr).node_and_token[0];
+    if (!resolver.isTypeRef(mod_path, receiver_node)) return;
+
+    const receiver_type = resolver.typeOf(mod_path, receiver_node);
+    if (receiver_type == .unknown) return;
+    const return_type = resolver.typeOf(mod_path, init_node);
+    if (return_type == .unknown) return;
+    if (!receiver_type.eql(return_type)) return;
+
+    const type_source = self.getNodeSource(receiver_node);
+    const context = self.allocator.print("{s}\x00{s}", .{ name, type_source }) catch return;
+    self.trackContext(context);
+    const loc = self.tree.tokenLocation(0, var_decl.ast.mut_token);
+    self.report(loc, .Z038, context);
 }
 
 fn checkRedundantAsInVarDecl(self: *Linter, var_decl: Ast.full.VarDecl) void {
@@ -3881,7 +3913,7 @@ fn checkDefDeprecation(self: *Linter, def: TypeResolver.MethodDef, name_token: A
     const mod = resolver.graph.getModule(def.module_path) orelse return false;
 
     // Check cache first
-    const cache_key = DeprecationKey.init(def.module_path, def.node);
+    const cache_key: DeprecationKey = .init(def.module_path, def.node);
     if (self.deprecation_cache.get(cache_key)) |is_deprecated| {
         if (!is_deprecated) return false;
 
@@ -10655,4 +10687,98 @@ test "Z037: equal names in different containers are separate declarations" {
     defer linter.deinit();
     linter.lint();
     try testing.expectEqual(2, linter.diagnosticCount(.Z037));
+}
+
+test "Z038: detect a constructor that returns the receiver type" {
+    try testing.expectEqual(1, try lintWithSemantics(.Z038,
+        \\const Foo = struct {
+        \\    pub fn init() Foo { return .{}; }
+        \\};
+        \\fn make() void {
+        \\    const foo = Foo.init();
+        \\    _ = foo;
+        \\}
+    ));
+}
+
+test "Z038: diagnostic names the variable and the explicit type" {
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const source =
+        \\const Foo = struct {
+        \\    pub fn init() Foo { return .{}; }
+        \\};
+        \\fn make() void {
+        \\    const foo = Foo.init();
+        \\    _ = foo;
+        \\}
+    ;
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+
+    var linter: Linter = .initWithSemantics(testing.allocator, source, path, &resolver, path, null);
+    defer linter.deinit();
+    linter.lint();
+
+    for (linter.diagnostics.items) |diagnostic| {
+        if (diagnostic.rule == .Z038) {
+            try testing.expectEqualStrings("foo\x00Foo", diagnostic.context);
+            return;
+        }
+    }
+    return error.MissingDiagnostic;
+}
+
+test "Z038: allow a method whose return type differs" {
+    try testing.expectEqual(0, try lintWithSemantics(.Z038,
+        \\const Foo = struct {
+        \\    pub fn count() u32 { return 0; }
+        \\};
+        \\fn make() void {
+        \\    const n = Foo.count();
+        \\    _ = n;
+        \\}
+    ));
+}
+
+test "Z038: allow a call on a value rather than a type" {
+    try testing.expectEqual(0, try lintWithSemantics(.Z038,
+        \\const Foo = struct {
+        \\    pub fn clone(self: Foo) Foo { return self; }
+        \\};
+        \\fn make(foo: Foo) void {
+        \\    const copy = foo.clone();
+        \\    _ = copy;
+        \\}
+    ));
+}
+
+test "Z038: allow a constructor returning an error union" {
+    try testing.expectEqual(0, try lintWithSemantics(.Z038,
+        \\const Foo = struct {
+        \\    pub fn init() !Foo { return .{}; }
+        \\};
+        \\fn make() void {
+        \\    const foo = Foo.init();
+        \\    _ = foo;
+        \\}
+    ));
+}
+
+test "Z038: allow a discarded result" {
+    try testing.expectEqual(0, try lintWithSemantics(.Z038,
+        \\const Foo = struct {
+        \\    pub fn init() Foo { return .{}; }
+        \\};
+        \\fn make() void {
+        \\    const _ = Foo.init();
+        \\}
+    ));
 }
