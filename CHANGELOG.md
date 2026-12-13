@@ -5,13 +5,6 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
-### Zig 0.17
-
-ziglint now builds with Zig 0.17. It parses the source it is given, so a tree
-on an older release still lints. The standard library that the deprecation
-checks read is the one that ships with the toolchain, and `--zig-lib-path`
-points it at another.
-
 ### Added
 
 - Z038 reports `const x = T.method(...)` when the method returns `T`; write
@@ -23,7 +16,14 @@ points it at another.
   `-h`. The same cursor handles `--`, so a path that starts with a dash is a
   path.
 
-### Fixes
+### Changed
+
+- ziglint now builds with Zig 0.17. It parses the source it is given, so a tree
+  on an older release still lints. The standard library that the deprecation
+  checks read is the one that ships with the toolchain, and `--zig-lib-path`
+  points it at another.
+
+### Fixed
 
 - Z023 allows a format string after the allocator, as in
   `ArrayList.print(self, gpa, comptime fmt, args)`. `comptime T: type` there is still flagged.
@@ -39,14 +39,11 @@ points it at another.
 
 ## [0.9.0] - 2026-11-24
 
-### Any rule's note, in the terminal
-
-`ziglint --explain Z024` prints what a rule does, what it saw, and how to fix
-it, without leaving the terminal. `ziglint --list-rules` prints the index, so a
-code in a finding is one command away from its note.
-
 ### Added
 
+- `ziglint --explain Z024` prints what a rule does, what it saw, and how to fix
+  it, without leaving the terminal. `ziglint --list-rules` prints the index, so a
+  code in a finding is one command away from its note.
 - `--explain RULE` prints the rule's note, with the settings your `.ziglint.zon`
   overrides first: `max_length: 80 (default: 120)`.
 - `--list-rules` prints every code and title, and marks the rules that are off
@@ -59,20 +56,18 @@ code in a finding is one command away from its note.
 
 ## [0.8.3] - 2026-11-13
 
-### Z011 Finds Deprecations Behind `orelse` and Binary Operators
+### Fixed
 
-0.8.2 taught Z011 to resolve a method receiver that is a function parameter,
-which is what `b.lazyDependency(...)` in a `build.zig` needs. It did not
-cover the shape those calls usually take:
+- 0.8.2 taught Z011 to resolve a method receiver that is a function parameter,
+  which is what `b.lazyDependency(...)` in a `build.zig` needs. It did not
+  cover the shape those calls usually take:
 
-```zig
-const testingx_dep = b.lazyDependency("testingx", .{ .target = target }) orelse
-    return;
-```
+  ```zig
+  const testingx_dep = b.lazyDependency("testingx", .{ .target = target }) orelse
+      return;
+  ```
 
-The receiver resolved to nothing, so the call went unreported.
-
-### Fixes
+  The receiver resolved to nothing, so the call went unreported.
 
 - **Parent map (missing edges)**: the map that connects a node to its parent
   covered only a subset of node tags. `orelse` and every binary operator were
@@ -89,8 +84,6 @@ The receiver resolved to nothing, so the call went unreported.
   assertions written inside `orelse` blocks and binary expressions, not
   false positives.
 
-### Verification
-
 - `b.lazyDependency(...) orelse return` is reported; a plain
   `const x = b.lazyDependency(...)` was already reported in 0.8.2.
 - New tests cover a deprecated method behind `orelse` and behind a boolean
@@ -100,13 +93,11 @@ The receiver resolved to nothing, so the call went unreported.
 
 ## [0.8.2] - 2026-11-13
 
-### Z012 Sees Through Aliases, Z011 Finds Build-File Deprecations
+### Fixed
 
-This release fixes a class of Z012 false positives on type aliases, the
-false negatives that hid behind them on qualified paths, and the Z011 gap
-that kept `b.lazyDependency(...)` in a `build.zig` from being reported.
-
-### Fixes
+- This release fixes a class of Z012 false positives on type aliases, the
+  false negatives that hid behind them on qualified paths, and the Z011 gap
+  that kept `b.lazyDependency(...)` in a `build.zig` from being reported.
 
 - **Z012 (aliases are transparent)**: `pub const Code = u40` was reported as
   a private type. The builtin table listed only the common integer widths, so
@@ -137,26 +128,21 @@ that kept `b.lazyDependency(...)` in a `build.zig` from being reported.
   output line. The message now carries the deprecation line only.
 - **Duplicate diagnostics**: a signature that names the same private type
   twice (`f(a: Hidden, b: Hidden)`) reported the function twice.
-
-### Verification
-
-One diagnostic per report site is now enforced, and the Z012 and Z011 changes
-were diffed against the whole Zig 0.16 tree before release: 17 new reports,
-all confirmed as genuine findings, and 2 Z012 false positives removed. No
-other rule's output changed.
+- One diagnostic per report site is now enforced, and the Z012 and Z011 changes
+  were diffed against the whole Zig 0.16 tree before release: 17 new reports,
+  all confirmed as genuine findings, and 2 Z012 false positives removed. No
+  other rule's output changed.
 
 ## [0.8.1] - 2026-11-07
 
-### Fixes a Crash Resolving Methods on Nested Stdlib Types
+### Fixed
 
-ziglint 0.8.0 could segfault, or report the wrong thing, on a call to a method
-of a stdlib type that is declared inside a module std.zig imports, such as
-`std.zig.Color.settingFromEnvironment(...)` or
-`std.zig.EnvVar.ZIG_LOCAL_CACHE_DIR.get(...)`. Whether it crashed depended on
-memory layout, so the same tree could pass on one run and crash on the next,
-and passing `--zig-lib-path` only moved the crash around.
-
-### Fixes
+- ziglint 0.8.0 could segfault, or report the wrong thing, on a call to a method
+  of a stdlib type that is declared inside a module std.zig imports, such as
+  `std.zig.Color.settingFromEnvironment(...)` or
+  `std.zig.EnvVar.ZIG_LOCAL_CACHE_DIR.get(...)`. Whether it crashed depended on
+  memory layout, so the same tree could pass on one run and crash on the next,
+  and passing `--zig-lib-path` only moved the crash around.
 
 - **Resolver (use-after-free)**: the stdlib lookup follows imports through
   paths it owns and frees them when it returns. For a type declared inside an
@@ -169,7 +155,7 @@ and passing `--zig-lib-path` only moved the crash around.
 
 ## [0.8.0] - 2026-10-30
 
-### What's New
+### Added
 
 #### Z035: Use an alias instead of the qualified path
 
@@ -199,14 +185,12 @@ in 34 files.
 
 ## [0.7.1] - 2026-10-25
 
-### Fixes Z011 Coverage in Type Positions and Stdlib Aliases
+### Fixed
 
-Z011 reported deprecated calls reached by the recursive AST walk, but that walk
-stops at function signatures, container fields, and type wrappers. A
-`std.meta.Int()` call in a return type or struct field passed without a
-warning, while the same call in a function body was reported.
-
-### Fixes
+- Z011 reported deprecated calls reached by the recursive AST walk, but that walk
+  stops at function signatures, container fields, and type wrappers. A
+  `std.meta.Int()` call in a return type or struct field passed without a
+  warning, while the same call in a function body was reported.
 
 - **Z011 (type positions)**: the rule now sweeps the node table for call
   nodes, so every call is checked exactly once regardless of position. This
@@ -227,12 +211,10 @@ The wider sweep found 21 calls to the deprecated `std.mem.indexOf`,
 
 ## [0.7.0] - 2026-10-20
 
-### New Rule and a Z011 Detection Fix
+### Added
 
-This release adds Z034 and fixes Z011 so that deprecations on whole stdlib
-modules are detected, not just deprecations on the called declaration.
-
-### What's New
+- This release adds Z034 and fixes Z011 so that deprecations on whole stdlib
+  modules are detected, not just deprecations on the called declaration.
 
 #### Z034: Use `writeAll` for literal prints on `Io.Writer`
 
@@ -248,7 +230,7 @@ explicitly typed locals, top-level declarations, and fields of same-file
 types are checked. Alias chains such as `const Io = std.Io;` and
 `const Writer = std.Io.Writer;` resolve.
 
-### Fixes
+### Fixed
 
 #### Z011: Detect deprecated stdlib modules
 
@@ -270,17 +252,15 @@ ziglint's own `std.fs.path` calls moved to `std.Io.Dir.path`.
 
 ## [0.6.2] - 2026-10-13
 
-### Fixes Z006 False Positives on 0.16 Type-Constructor Builtins
+### Fixed
 
-Z006 flagged every PascalCase alias built with a 0.16 type-constructor builtin
-(`@Int`, `@Pointer`, `@Struct`, `@Enum`, `@Union`, `@Tuple`, `@Fn`,
-`@FieldType`, `@EnumLiteral`). The builtin recognition list predated 0.16:
-`@Type` was removed and replaced by these fine-grained constructors, and the
-list was never updated for its replacements. Against the 0.16 standard
-library, this release removes 24 Z006 false positives (5970 → 5946 reports)
-and adds none.
-
-### Fixes
+- Z006 flagged every PascalCase alias built with a 0.16 type-constructor builtin
+  (`@Int`, `@Pointer`, `@Struct`, `@Enum`, `@Union`, `@Tuple`, `@Fn`,
+  `@FieldType`, `@EnumLiteral`). The builtin recognition list predated 0.16:
+  `@Type` was removed and replaced by these fine-grained constructors, and the
+  list was never updated for its replacements. Against the 0.16 standard
+  library, this release removes 24 Z006 false positives (5970 → 5946 reports)
+  and adds none.
 
 - **Z006 (missing type-constructor builtins)**: the type-returning builtin
   list recognized 7 of 14 builtins. It existed in three stale copies — the
@@ -297,14 +277,12 @@ and adds none.
 
 ## [0.6.1] - 2026-10-07
 
-### Fixes a 0.6.0 Regression: Member-of-Module Type Aliases Read as Private
+### Fixed
 
-0.6.0's resolver work introduced two stacked bugs that made Z012 flag
-every `const X = @import("...").X;` file-local alias to a type that is
-pub at its definition — up to 115 false positives in a single project
-migration. Both are fixed and covered by regression tests.
-
-### Fixes
+- 0.6.0's resolver work introduced two stacked bugs that made Z012 flag
+  every `const X = @import("...").X;` file-local alias to a type that is
+  pub at its definition — up to 115 false positives in a single project
+  migration. Both are fixed and covered by regression tests.
 
 - **Z012 (bare module imports)**: `isImportedType` treated an unresolved
   resolver answer as an authoritative "not imported" and never reached its
@@ -319,14 +297,12 @@ migration. Both are fixed and covered by regression tests.
 
 ## [0.6.0] - 2026-10-07
 
-### False-Positive Fixes Across the Core Rules
+### Fixed
 
-This release clears the false-positive families that forced `ziglint-ignore`
-comments across real codebases. Five rule families were misfiring on
-idiomatic Zig; each fix was driven by a live corpus of ignores and is
-covered by regression tests.
-
-### Highlights
+- This release clears the false-positive families that forced `ziglint-ignore`
+  comments across real codebases. Five rule families were misfiring on
+  idiomatic Zig; each fix was driven by a live corpus of ignores and is
+  covered by regression tests.
 
 - **Z028**: `const log = @import("log.zig").scoped(.mod);` — chained calls on
   imports are allowed when the result lands in a top-level const. The
@@ -362,21 +338,19 @@ covered by regression tests.
   documented — a `std.debug.print`-style void wrapper that swallows the
   error once, so call sites never need a catch.
 
-### Breaking Changes
+### Changed
 
-None in the library API. Diagnostic output changes in both directions:
-Z023 is relaxed (fewer diagnostics), and Z012 pointer traversal means
-genuine exposures through `*T`, `[]T`, and `[N]T` now newly flag.
+- Breaking changes: None in the library API. Diagnostic output changes in both
+  directions: Z023 is relaxed (fewer diagnostics), and Z012 pointer traversal
+  means genuine exposures through `*T`, `[]T`, and `[N]T` now newly flag.
 
 ## [0.5.3] - 2026-07-20
 
-### Safer, More Accurate Lint Fixes
+### Changed
 
-This release focuses on making ziglint diagnostics safe to follow. Suggested
-changes now better preserve Zig semantics, avoid false positives, and provide
-enough context to produce compiling fixes.
-
-### Highlights
+- This release focuses on making ziglint diagnostics safe to follow. Suggested
+  changes now better preserve Zig semantics, avoid false positives, and provide
+  enough context to produce compiling fixes.
 
 - Z017 now consistently flags `return try expression` and recommends hoisting
   `try` into a local. This preserves payload coercions such as `!Thing` to
@@ -400,19 +374,15 @@ enough context to produce compiling fixes.
   that explicitly invalidate it.
 - Z033 now applies its vague-name policy only to type names, not ordinary
   functions such as `processData`.
-
-Additional corrections clarify deprecation markers, private error-set API
-impact, accepted `@This()` aliases, and Z024's byte-based line-length limit.
-
-### Test Coverage
-
-Documentation examples can now include compiler probes. Important suggested
-rewrites are checked with `zig test` as well as ziglint, including the nullable
-error-union coercion that motivated the Z017 change.
+- Additional corrections clarify deprecation markers, private error-set API
+  impact, accepted `@This()` aliases, and Z024's byte-based line-length limit.
+- Documentation examples can now include compiler probes. Important suggested
+  rewrites are checked with `zig test` as well as ziglint, including the nullable
+  error-union coercion that motivated the Z017 change.
 
 ## [0.5.2] - 2026-02-08
 
-### Performance Improvements
+### Changed
 
 #### Module graph construction is now 3000x faster! 🚀
 
@@ -441,8 +411,6 @@ After:  Dramatically faster startup and analysis
 
 These optimizations can be easily reverted if control flow analysis is implemented in the future (see well-documented code comments in `src/ModuleGraph.zig`).
 
-### Technical Details
-
 - ZIR generation infrastructure remains in place and can be re-enabled by uncommenting documented code sections
 - Module graph now loads only user code + top-level std.zig instead of recursively parsing the entire standard library
 - All tests pass; linter functionality unchanged
@@ -450,7 +418,7 @@ These optimizations can be easily reverted if control flow analysis is implement
 
 ## [0.5.1] - 2026-02-08
 
-### Bug Fixes
+### Fixed
 
 #### Z011: Fixed deprecation detection in nested contexts
 
@@ -484,61 +452,50 @@ pub fn main() !void {
 - Fixed Z011 violation in ziglint's own codebase: replaced deprecated `std.mem.trimLeft` with `std.mem.trimStart`
 - Fixed Z007 violations: eliminated 20 duplicate `ModuleGraph` imports across test functions
 - Added test cases for deprecated functions we don't yet detect (marked as skipped for future work)
+- Detection still requires improvement for:
+  - Deprecated methods on local variables (requires flow analysis)
+  - Deprecated const values that aren't function calls
 
-### Improvements
+### Added
 
 - Added `--verbose` flag with timing information for performance analysis
 - Added per-rule timing breakdown to verbose output
 - Improved verbose output with colors and rule summary
 - Better directory linting with verbose logging
 
-### Known Limitations
-
-Detection still requires improvement for:
-
-- Deprecated methods on local variables (requires flow analysis)
-- Deprecated const values that aren't function calls
-
 ## [0.5.0] - 2026-02-01
 
-### What's New
+### Added
 
 Three new naming convention rules based on the official Zig Style Guide:
 
 - **Z031**: Avoid underscore prefix in identifiers - detects `_like_this` naming pattern
 - **Z032**: Acronyms should use standard casing - detects `XMLParser` (should be `XmlParser`)
 - **Z033**: Avoid redundant words in identifiers - detects "Value", "Data", "Context", "Manager", "State", "utils", "misc" (disabled by default)
+- Z033 is disabled by default as it can be controversial. Enable it in `.ziglint.zon`:
 
-### Configuration
-
-Z033 is disabled by default as it can be controversial. Enable it in `.ziglint.zon`:
-
-```zig
-.{
-    .rules = .{
-        .Z033 = .{ .enabled = true },
-    },
-}
-```
+  ```zig
+  .{
+      .rules = .{
+          .Z033 = .{ .enabled = true },
+      },
+  }
+  ```
 
 ## [0.4.1] - 2026-01-31
 
-### What's New
-
-#### Bug Fixes
+### Fixed
 
 - **Z020**: No longer flags `@This()` when passed as a function argument (e.g., `testing.refAllDecls(@This())`)
 
 ## [0.4.0] - 2026-01-31
 
-### What's New
-
-#### New Rules
+### Added
 
 - **Z028**: Inline `@import` should be assigned to a top-level `const`
 - **Z030**: `deinit` functions should set `self.* = undefined`
 
-#### Bug Fixes
+### Fixed
 
 - **Z012**: No longer flags pub types within the same enclosing struct as private
 - **Z006**: Allows camelCase function aliases (e.g., `const foo = @import("std").debug.print`)
@@ -546,7 +503,7 @@ Z033 is disabled by default as it can be controversial. Enable it in `.ziglint.z
 
 ## [0.3.0] - 2026-01-30
 
-### What's New
+### Added
 
 #### New Lint Rules
 
@@ -576,24 +533,25 @@ Z033 is disabled by default as it can be controversial. Enable it in `.ziglint.z
 
 ## [0.2.2] - 2026-01-25
 
-### What's New
+### Changed
 
 - Z006: recognize primitive types as valid type aliases
+
+### Fixed
+
 - Fix Z019 false positive for local structs in large functions
 - Fix Z019 false positive for structs in if/while/for bodies
 
 ## [0.2.1] - 2026-01-24
 
-### What's New
+### Changed
 
 - Build system now caches the lint step properly, skipping re-runs when source files are unchanged
 - Diagnostics output to stderr for proper build system integration
 
 ## [0.2.0] - 2026-01-24
 
-### What's New
-
-#### New Rules
+### Added
 
 - **Z017**: Flag redundant `try` in return statements (`return try expr` → `return expr`)
 - **Z018**: Flag redundant `@as` when type is already known from context
@@ -602,20 +560,20 @@ Z033 is disabled by default as it can be controversial. Enable it in `.ziglint.z
 - **Z021**: File-struct `@This()` alias should match filename
 - **Z022**: `@This()` alias in anonymous/local struct should be `Self`
 
-#### Improvements
+### Changed
 
 - Z006: Treat error set merges as type aliases
 - TypeResolver: Support aliased std imports
 - Fix Z017 message dim color leak
 - Fix addLint caching by using LazyPath
 
-#### Removed Rules
+### Removed
 
 - Z008: Comment divider line rule (removed)
 
 ## [0.1.0] - 2026-01-22
 
-### What's New
+### Added
 
 - Initial release of ziglint
 - Zig linting and style checks
