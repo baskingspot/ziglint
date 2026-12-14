@@ -11,6 +11,11 @@
 //! direct and member imports as parents with their aliases attached, and a
 //! case-insensitive natural key on the resolved import path. Z039 never adds or
 //! removes an import; Z007 and Z013 own duplicates and unused bindings.
+//!
+//! A top-level declaration that appears before the import block is normal
+//! code, not an import. It stays below the block after the block moves above
+//! it, and import aliases move with the block. A `const Name = @This();`
+//! alias is the same normal declaration.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -139,17 +144,35 @@ pub fn analyze(arena: Allocator, tree: *const Ast, source: [:0]const u8) !?Plan 
     for (resolved_candidates.items) |resolved| {
         try resolved_set.put(arena, resolved.candidate.node, {});
     }
+    var first_import_order: ?usize = null;
+    for (resolved_candidates.items) |resolved| {
+        const order = resolved.candidate.order;
+        if (first_import_order == null or order < first_import_order.?) first_import_order = order;
+    }
+
     var first_non_entry: ?struct { node: Ast.Node.Index, order: usize } = null;
+    var first_code_boundary: ?struct { node: Ast.Node.Index, order: usize } = null;
     for (tree.rootDecls(), 0..) |node, order| {
         if (resolved_set.contains(node)) continue;
-        first_non_entry = .{ .node = node, .order = order };
+        if (first_non_entry == null) first_non_entry = .{ .node = node, .order = order };
+        // A declaration before the import block is normal code, not an
+        // import. It stays below the block after the block moves above it.
+        // Do not let it filter import aliases out: direct imports would move
+        // above it while aliases stayed below.
+        if (first_import_order) |import_order| {
+            if (order < import_order) continue;
+        }
+        // A file-as-struct `const Name = @This();` is the same normal
+        // declaration even when it appears after imports.
+        if (isThisAlias(tree, node)) continue;
+        first_code_boundary = .{ .node = node, .order = order };
         break;
     }
 
     var entries: std.ArrayList(Entry) = .empty;
     for (resolved_candidates.items) |resolved| {
         if (resolved.resolved.is_alias) {
-            if (first_non_entry) |boundary| {
+            if (first_code_boundary) |boundary| {
                 if (resolved.candidate.order > boundary.order) continue;
             }
         }
@@ -330,7 +353,6 @@ pub fn analyze(arena: Allocator, tree: *const Ast, source: [:0]const u8) !?Plan 
     var deletions: std.ArrayList(Deletion) = .empty;
     if (first_non_entry) |boundary| {
         for (source_order) |entry| {
-            if (entry.is_alias) continue;
             if (entry.order <= boundary.order) continue;
             const start = deletionStart(source, entry.line_start, block_end);
             try deletions.append(arena, .{ .start = @intCast(start), .end = @intCast(entry.line_end) });
@@ -345,6 +367,19 @@ pub fn analyze(arena: Allocator, tree: *const Ast, source: [:0]const u8) !?Plan 
         .deletions = deletions.items,
         .fixable = fixable,
     };
+}
+
+/// True for a top-level `const Name = @This();` alias. It is a normal
+/// declaration and stays below imports, but it must not split the import
+/// aliases from their parents.
+fn isThisAlias(tree: *const Ast, node: Ast.Node.Index) bool {
+    if (tree.nodeTag(node) != .simple_var_decl) return false;
+    const var_decl = tree.fullVarDecl(node) orelse return false;
+    if (!std.mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token), "const")) return false;
+    const init = var_decl.ast.init_node.unwrap() orelse return false;
+    const tag = tree.nodeTag(init);
+    if (tag != .builtin_call_two and tag != .builtin_call_two_comma) return false;
+    return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(init)), "@This");
 }
 
 fn resolveExpr(
@@ -913,6 +948,68 @@ test "aliases sort by fully resolved path" {
             "const testing = std.testing;\n",
         plan.block_text,
     );
+}
+
+test "a top-level @This alias does not split import aliases" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const plan = (try analyzeSource(arena,
+        \\
+        \\const Thing = @This();
+        \\const std = @import("std");
+        \\const math = std.math;
+        \\const testing = std.testing;
+    )).?;
+
+    try testing.expectEqualStrings(
+        "const std = @import(\"std\");\n" ++
+            "const math = std.math;\n" ++
+            "const testing = std.testing;\n\n",
+        plan.block_text,
+    );
+    try testing.expectEqual(@as(usize, 3), plan.deletions.len);
+}
+
+test "a top-level @This alias after imports is transparent" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const plan = (try analyzeSource(arena,
+        \\
+        \\const std = @import("std");
+        \\const Thing = @This();
+        \\const math = std.math;
+    )).?;
+
+    try testing.expectEqualStrings(
+        "const std = @import(\"std\");\n" ++
+            "const math = std.math;\n\n",
+        plan.block_text,
+    );
+    try testing.expectEqual(@as(usize, 1), plan.deletions.len);
+}
+
+test "a declaration before the import block stays below it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const plan = (try analyzeSource(arena,
+        \\
+        \\const Thing = 1;
+        \\const std = @import("std");
+        \\const math = std.math;
+    )).?;
+
+    try testing.expectEqualStrings(
+        "const std = @import(\"std\");\n" ++
+            "const math = std.math;\n\n",
+        plan.block_text,
+    );
+    try testing.expectEqual(@as(usize, 2), plan.deletions.len);
 }
 
 test "aliases below code stay put" {
