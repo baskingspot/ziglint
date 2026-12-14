@@ -5,6 +5,13 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+### Fixed
+
+- Z035 no longer reports the left side of an assignment as a qualified path
+  to replace with an alias. `node.entry.value = value` with
+  `const old = node.entry.value` was reported as "use alias 'old'", which
+  would have changed the program.
+
 ## [0.10.0] - 2026-12-14
 
 ### Changed

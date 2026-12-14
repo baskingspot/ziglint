@@ -490,6 +490,19 @@ fn checkUnusedDecls(self: *Linter) void {
     }
 }
 
+/// True when `node` is on the left side of an assignment.
+fn isAssignmentTarget(self: *Linter, node: Ast.Node.Index) bool {
+    var child = node;
+    while (self.parent_map[@backingInt(child)].unwrap()) |parent| {
+        if (self.tree.nodeTag(parent) == .assign) {
+            const data = self.tree.nodeData(parent).node_and_node;
+            return data[0] == child;
+        }
+        child = parent;
+    }
+    return false;
+}
+
 const Alias = struct {
     name: []const u8,
     rhs_node: Ast.Node.Index,
@@ -513,6 +526,10 @@ fn checkAliasUsage(self: *Linter) void {
 
         const alias = self.findMatchingAlias(aliases.items, node) orelse continue;
         if (node == alias.rhs_node) continue;
+
+        // The left side of an assignment is written, not read. Replacing it
+        // with an alias of the old value would change the program.
+        if (self.isAssignmentTarget(node)) continue;
 
         // Tests often compare an alias to its source, e.g.
         // `expectEqual(alias, path)`. Replacing the path there would make the
@@ -7821,6 +7838,36 @@ test "Z035: flag qualified use when alias is used elsewhere" {
         try testing.expectEqualStrings("testing\x00std.testing", diag.context);
     }
     try testing.expect(found);
+}
+
+test "Z035: assignment target is not reported" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn Cache(comptime K: type, comptime V: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Entry = struct { value: V };
+        \\        const Node = struct { entry: Entry };
+        \\
+        \\        fn get(self: *Self, key: K) *Node {
+        \\            _ = self;
+        \\            _ = key;
+        \\            unreachable;
+        \\        }
+        \\
+        \\        pub fn put(self: *Self, key: K, value: V) V {
+        \\            const node = self.get(key);
+        \\            const old = node.entry.value;
+        \\            node.entry.value = value;
+        \\            _ = key;
+        \\            return old;
+        \\        }
+        \\    };
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+
+    try testing.expectEqual(0, linter.diagnosticCount(.Z035));
 }
 
 test "Z035: alias declaration is not reported" {
