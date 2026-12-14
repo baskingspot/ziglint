@@ -83,9 +83,9 @@ format generated or vendored files without linting them.
 }
 ```
 
-In a baskingspot devshell, the pinned binary is `ziglint-0-17`. Do not put
-generic `source.organizeImports` in `code_actions_on_format`; zls's order
-differs. The language server exposes `source.organizeImports.ziglint` for that.
+Do not put generic `source.organizeImports` in `code_actions_on_format`;
+zls's order differs. The language server exposes
+`source.organizeImports.ziglint` for that.
 
 ## Language server (experimental)
 
