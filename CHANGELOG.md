@@ -5,6 +5,8 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-14
+
 ### Fixed
 
 - Z039 keeps a top-level declaration that appears before the import block
