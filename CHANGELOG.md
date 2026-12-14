@@ -7,10 +7,12 @@ Changes a user of ziglint notices, newest first, in the
 
 ### Fixed
 
-- Z035 no longer reports the left side of an assignment as a qualified path
-  to replace with an alias. `node.entry.value = value` with
-  `const old = node.entry.value` was reported as "use alias 'old'", which
-  would have changed the program.
+- Z035 no longer reports the left side of an assignment, or an alias of a
+  runtime value, as a qualified path to replace. `node.entry.value = value`
+  with `const old = node.entry.value`, and a later `list.items.len` with
+  `const start_len = list.items.len`, were reported as "use alias", which
+  would have changed the program. Only alias chains rooted at an import
+  participate now.
 
 ## [0.10.0] - 2026-12-14
 

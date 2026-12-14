@@ -640,6 +640,38 @@ fn collectAliases(self: *Linter, aliases: *std.ArrayList(Alias)) void {
 
         aliases.append(self.allocator, .{ .name = name, .rhs_node = init_node }) catch return;
     }
+
+    // Only aliases rooted at an import can stand in for a qualified use.
+    // `const testing = std.testing;` is one; `const start_len = list.items.len;`
+    // is a snapshot of a runtime value, and replacing a later `list.items.len`
+    // with it would silently change the program.
+    var rooted: std.StringHashMapUnmanaged(void) = .empty;
+    defer rooted.deinit(self.allocator);
+    var roots = self.import_bindings.keyIterator();
+    while (roots.next()) |name| {
+        rooted.put(self.allocator, name.*, {}) catch return;
+    }
+
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (aliases.items) |alias| {
+            if (rooted.contains(alias.name)) continue;
+            const root = identifierPathRoot(&self.tree, alias.rhs_node);
+            const root_name = self.tree.tokenSlice(self.tree.nodeMainToken(root));
+            if (!rooted.contains(root_name)) continue;
+            rooted.put(self.allocator, alias.name, {}) catch return;
+            changed = true;
+        }
+    }
+
+    var keep: usize = 0;
+    for (aliases.items) |alias| {
+        if (!rooted.contains(alias.name)) continue;
+        aliases.items[keep] = alias;
+        keep += 1;
+    }
+    aliases.items.len = keep;
 }
 
 fn findMatchingAlias(self: *Linter, aliases: []const Alias, node: Ast.Node.Index) ?Alias {
@@ -7838,6 +7870,22 @@ test "Z035: flag qualified use when alias is used elsewhere" {
         try testing.expectEqualStrings("testing\x00std.testing", diag.context);
     }
     try testing.expect(found);
+}
+
+test "Z035: runtime aliases are not collected" {
+    var linter: Linter = .init(testing.allocator,
+        \\const List = struct { items: []const u8 };
+        \\
+        \\fn grow(list: *List, other: []const u8) usize {
+        \\    const start_len = list.items.len;
+        \\    list.items = other;
+        \\    return list.items.len - start_len;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+
+    try testing.expectEqual(0, linter.diagnosticCount(.Z035));
 }
 
 test "Z035: assignment target is not reported" {
