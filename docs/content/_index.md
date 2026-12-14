@@ -7,14 +7,15 @@ Opinionated linting to keep your agent in check.
 A compiler does not care that a function is named `MyBadName`, that an import
 is unused, or that a materialized type hides a private one. An agent learns
 the same way, from the error it gets, and it cannot get one that does not
-exist. ziglint is the second reader: 37 rules over the AST, each with a test,
+exist. ziglint is the second reader: 38 rules over the AST, each with a test,
 and each with a note that says why the rule exists.
 
-- [Rules](#rules): what the 37 checks cover, and how to turn one off. The [rule reference](rules/) has the note for each.
+- [Rules](#rules): what the 38 checks cover, and how to turn one off. The [rule reference](rules/) has the note for each.
 - [Inline ignores](#inline-ignores): one comment silences one rule on one line, so a deliberate exception costs one line of prose.
 - [Reading a rule](#reading-a-rule): `ziglint --explain Z024` prints the note in the terminal, and `--list-rules` prints every code and title.
 - [Fix it](#fix-it): `--fix` applies the mechanical edits and re-checks what is left.
-- [Limits](#limits): a fix for some rules and not others, no formatting, and nothing a parse cannot see.
+- [Formatter](#formatter): `ziglint fmt --stdin` sorts imports and then runs `zig fmt`, for editor save.
+- [Limits](#limits): a fix for some rules and not others, and nothing a parse cannot see.
 
 # Getting started
 
@@ -84,8 +85,8 @@ ziglint --fix
 ziglint --fix --only Z024 src
 ```
 
-The rules with a fix are Z007, Z013, Z018, Z024, Z025, Z029, and Z034. A rule
-without one keeps reporting.
+The rules with a fix are Z007, Z013, Z018, Z024, Z025, Z029, Z034, and Z039. A
+rule without one keeps reporting.
 
 ## Configure it
 
@@ -104,6 +105,39 @@ without one keeps reporting.
 A rule with settings takes its own fields; `ziglint --explain RULE` prints the
 ones that rule has and the values your file overrides. A rule without a
 `config` line in the note takes only `.enabled`.
+
+## Formatter
+
+`ziglint fmt` applies Z039, then runs the project's `zig fmt` for `.zig` and
+`.zon`. With no paths it uses the paths in `.ziglint.zon`, or the current
+directory when there is no config. Z039 applies only to the lint paths; pass
+paths to format files outside that set without sorting them.
+`ziglint fmt --check` lists the files that would change and exits 1.
+`ziglint fmt --stdin` is the editor form: it reads the buffer and writes the
+result. It never adds or removes an import.
+
+In a repo, `just fmt` is `ziglint fmt`, and `just lint` is `ziglint` plus
+`ziglint fmt --check`. The 1.0 config adds a separate format scope so a repo can
+format generated or vendored files without linting them.
+
+Use `ziglint fmt --stdin` for save:
+
+```json
+{
+  "languages": {
+    "Zig": {
+      "formatter": {
+        "external": { "command": "ziglint", "arguments": ["fmt", "--stdin"] }
+      },
+      "format_on_save": "on"
+    }
+  }
+}
+```
+
+In a baskingspot devshell the pinned binary is `ziglint-0-17`. Do not put
+`source.organizeImports` in `code_actions_on_format`; zls's order differs, and
+the two would fight.
 
 # Rules
 
@@ -167,6 +201,6 @@ terminal and on the [rule reference](rules/).
 # Limits
 
 - Not every rule has a fix. A finding always names the line and the rule.
-- No formatting. `zig fmt` owns layout, and ziglint does not run it.
+- Layout is `zig fmt`'s. `ziglint fmt` sorts imports and then runs `zig fmt`, so it cannot disagree with the formatter.
 - A rule reads what a parse can see. A name built at comptime, a type that only exists after instantiation, and a generated file are out of reach.
 - The rules are opinions. A project that disagrees turns one off in `.ziglint.zon` and says why in the commit that does it.

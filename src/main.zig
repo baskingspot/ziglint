@@ -1,22 +1,25 @@
 //! ziglint - A linter for Zig source code
 
 const std = @import("std");
-const testing = std.testing;
+const print = std.debug.print;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const print = std.debug.print;
-const cli = @import("cli");
+const testing = std.testing;
+const builtin = @import("builtin");
 const build_options = @import("build_options");
-pub const version = build_options.version;
+
+const cli = @import("cli");
 
 const FileConfig = @import("Config.zig");
-const Linter = @import("Linter.zig");
-const ModuleGraph = @import("ModuleGraph.zig");
 const explain = @import("explain.zig");
 const fixer = @import("fixer.zig");
+const Linter = @import("Linter.zig");
+const ModuleGraph = @import("ModuleGraph.zig");
 const rule_docs = @import("rule_docs.zig");
 const rules = @import("rules.zig");
 const TypeResolver = @import("TypeResolver.zig");
+
+pub const version = build_options.version;
 
 // ast-grep-ignore: public-struct-field-default -- an options bag; the default is no flags
 pub const Config = struct {
@@ -29,6 +32,12 @@ pub const Config = struct {
     /// Apply rule fixes in place before reporting. Files are only rewritten
     /// when a rule actually produced an edit and the result parses.
     fix: bool = false,
+    /// `ziglint fmt`: sort imports and run `zig fmt`. With `stdin`, the buffer
+    /// comes from stdin and the result goes to stdout.
+    format: bool = false,
+    stdin: bool = false,
+    /// With `fmt`, list files that would change; do not write.
+    check: bool = false,
     explain_rule: ?rules.Rule = null,
     list_rules: bool = false,
 };
@@ -60,20 +69,23 @@ pub fn main(init: std.process.Init) !u8 {
     const start_path = if (config.paths.len > 0) config.paths[0] else null;
     config.file_config = FileConfig.load(allocator, io, start_path) catch .{};
 
+    if (config.format) {
+        if (!config.stdin) resolvePaths(&config);
+        return runFormat(allocator, io, &config);
+    }
+    if (config.stdin or config.check) {
+        if (config.stdin) print("error: --stdin requires the fmt command\n", .{});
+        if (config.check) print("error: --check requires the fmt command\n", .{});
+        return 1;
+    }
+
     if (config.explain_rule != null or config.list_rules) {
         return printRuleHelp(io, &config, init.environ_map);
     }
 
     applyOnlyRules(&config);
 
-    // Use CLI paths, then config file paths, then default to "."
-    if (config.paths.len == 0) {
-        if (config.file_config.paths.len > 0) {
-            config.paths = config.file_config.paths;
-        } else {
-            config.paths = &.{"."};
-        }
-    }
+    resolvePaths(&config);
 
     const zig_lib_path = config.zig_lib_path orelse detectZigLibPath(allocator, io, stderr) catch null;
 
@@ -95,6 +107,16 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     return if (total_issues > 0) 1 else 0;
+}
+
+/// Use CLI paths, then config file paths, then the current directory.
+fn resolvePaths(config: *Config) void {
+    if (config.paths.len != 0) return;
+    if (config.file_config.paths.len > 0) {
+        config.paths = config.file_config.paths;
+    } else {
+        config.paths = &.{"."};
+    }
 }
 
 fn detectColorSupport(io: Io, file: Io.File, environ_map: *const std.process.Environ.Map) bool {
@@ -151,9 +173,17 @@ fn parseArgs(allocator: Allocator, args: *cli.Args, writer: *Io.Writer) !Config 
     var paths: std.ArrayList([]const u8) = .empty;
     var only_rules: std.ArrayList(rules.Rule) = .empty;
     var ignored_rules: std.ArrayList(rules.Rule) = .empty;
+    var seen_fmt = false;
 
     while (args.next()) |tok| switch (tok) {
-        .positional => |path| try paths.append(allocator, path),
+        .positional => |path| {
+            if (!seen_fmt and !config.format and std.mem.eql(u8, path, "fmt")) {
+                config.format = true;
+                seen_fmt = true;
+            } else {
+                try paths.append(allocator, path);
+            }
+        },
         .option => |opt| {
             if (opt.is("zig-lib-path", null)) {
                 config.zig_lib_path = args.takeValue(opt) orelse {
@@ -195,6 +225,10 @@ fn parseArgs(allocator: Allocator, args: *cli.Args, writer: *Io.Writer) !Config 
                 config.verbose = true;
             } else if (opt.isSwitch("fix", null)) {
                 config.fix = true;
+            } else if (opt.isSwitch("stdin", null)) {
+                config.stdin = true;
+            } else if (opt.isSwitch("check", null)) {
+                config.check = true;
             } else if (opt.isSwitch("help", 'h')) {
                 try printUsage(writer);
                 return error.HelpOrVersion;
@@ -620,11 +654,505 @@ fn printRuleHelp(io: Io, config: *const Config, environ_map: *const std.process.
     return 0;
 }
 
+fn formatBuffer(
+    allocator: Allocator,
+    io: Io,
+    source: [:0]const u8,
+    file_config: *const FileConfig,
+    ignored_rules: []const rules.Rule,
+    sort_imports: bool,
+) ![]u8 {
+    var input: []const u8 = source;
+    var sorted: ?[:0]u8 = null;
+    defer if (sorted) |text| allocator.free(text);
+
+    if (sort_imports) {
+        var rule_config = FileConfig.onlyRule(.Z039);
+        if (!file_config.isRuleEnabled(.Z039)) rule_config.setRuleEnabled(.Z039, false);
+
+        var stats: fixer.Stats = .{};
+        const filter: fixer.Filter = .{
+            .config = &rule_config,
+            .ignored_rules = ignored_rules,
+        };
+        sorted = fixer.fixSource(allocator, source, filter, &stats) catch null;
+        if (sorted) |text| input = text;
+    }
+
+    return runZigFmt(allocator, io, input, false);
+}
+
+fn runFormat(allocator: Allocator, io: Io, config: *const Config) !u8 {
+    if (config.stdin) {
+        if (config.check) {
+            print("error: --check does not apply to --stdin\n", .{});
+            return 1;
+        }
+        if (config.paths.len != 0) {
+            print("error: --stdin does not take paths\n", .{});
+            return 1;
+        }
+        return runFormatStdin(allocator, io, config);
+    }
+    return runFormatPaths(allocator, io, config);
+}
+
+fn runFormatPaths(allocator: Allocator, io: Io, config: *const Config) !u8 {
+    var failures: usize = 0;
+    for (config.paths) |path| {
+        failures += try formatPath(allocator, io, path, config);
+    }
+    return if (failures > 0) 1 else 0;
+}
+
+fn formatPath(allocator: Allocator, io: Io, path: []const u8, config: *const Config) !usize {
+    const stat = Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
+        print("error: cannot access '{s}': {}\n", .{ path, err });
+        return 1;
+    };
+    if (stat.kind == .directory) return formatDirectory(allocator, io, path, config);
+    return formatFile(allocator, io, path, config);
+}
+
+fn formatDirectory(allocator: Allocator, io: Io, path: []const u8, config: *const Config) !usize {
+    var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| {
+        print("error: cannot open directory '{s}': {}\n", .{ path, err });
+        return 1;
+    };
+    defer dir.close(io);
+
+    const gitignore = loadGitignore(allocator, io, dir);
+    defer if (gitignore) |g| allocator.free(g);
+
+    var files: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (files.items) |file| allocator.free(file);
+        files.deinit(allocator);
+    }
+
+    var walker = dir.walk(allocator) catch |err| {
+        print("error: cannot walk directory '{s}': {}\n", .{ path, err });
+        return 1;
+    };
+    defer walker.deinit();
+
+    while (true) {
+        const entry = walker.next(io) catch |err| {
+            print("error: cannot walk directory '{s}': {}\n", .{ path, err });
+            return 1;
+        } orelse break;
+        if (shouldSkip(entry.path, gitignore)) continue;
+        if (entry.kind != .file) continue;
+        if (!isZigOrZon(entry.basename)) continue;
+
+        const full_path = Io.Dir.path.join(allocator, &.{ path, entry.path }) catch continue;
+        files.append(allocator, full_path) catch {
+            allocator.free(full_path);
+            continue;
+        };
+    }
+
+    std.mem.sort([]const u8, files.items, {}, lessThanPath);
+    var failures: usize = 0;
+    for (files.items) |file_path| {
+        failures += try formatFile(allocator, io, file_path, config);
+    }
+    return failures;
+}
+
+fn formatFile(allocator: Allocator, io: Io, path: []const u8, config: *const Config) !usize {
+    const is_zon = std.mem.endsWith(u8, path, ".zon");
+    if (!std.mem.endsWith(u8, path, ".zig") and !is_zon) {
+        print("error: not a Zig or ZON file: '{s}'\n", .{path});
+        return 1;
+    }
+
+    const max_bytes = 16 * 1024 * 1024;
+    const source = Io.Dir.cwd().readFileAllocOptions(io, path, allocator, .limited(max_bytes), .@"1", 0) catch |err| {
+        print("error: cannot read '{s}': {}\n", .{ path, err });
+        return 1;
+    };
+    defer allocator.free(source);
+
+    const sort_imports = inLintScope(allocator, io, path, config.file_config.paths);
+    const formatted = if (is_zon)
+        runZigFmt(allocator, io, source, true) catch |err| {
+            print("error: cannot format '{s}': {}\n", .{ path, err });
+            return 1;
+        }
+    else
+        formatBuffer(allocator, io, source, &config.file_config, config.ignored_rules, sort_imports) catch |err| {
+            print("error: cannot format '{s}': {}\n", .{ path, err });
+            return 1;
+        };
+    defer allocator.free(formatted);
+
+    if (std.mem.eql(u8, formatted, source)) return 0;
+
+    if (config.check) {
+        print("would format: {s}\n", .{path});
+        return 1;
+    }
+
+    Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = formatted }) catch |err| {
+        print("error: cannot write '{s}': {}\n", .{ path, err });
+        return 1;
+    };
+    print("formatted: {s}\n", .{path});
+    return 0;
+}
+
+fn inLintScope(allocator: Allocator, io: Io, path: []const u8, scopes: []const []const u8) bool {
+    if (scopes.len == 0) return true;
+
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const absolute = Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch path;
+    for (scopes) |scope| {
+        const absolute_scope = Io.Dir.cwd().realPathFileAlloc(io, scope, arena) catch scope;
+
+        if (std.mem.eql(u8, absolute, absolute_scope)) return true;
+        if (absolute.len > absolute_scope.len and
+            std.mem.startsWith(u8, absolute, absolute_scope) and
+            absolute[absolute_scope.len] == Io.Dir.path.sep) return true;
+    }
+    return false;
+}
+
+fn isZigOrZon(basename: []const u8) bool {
+    return std.mem.endsWith(u8, basename, ".zig") or std.mem.endsWith(u8, basename, ".zon");
+}
+
+fn lessThanPath(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
+/// `ziglint fmt --stdin`: apply only Z039, then let the project's `zig fmt`
+/// own the layout. Diagnostics never touch stdout; a parse error or a missing
+/// `zig` passes the original buffer through unchanged.
+fn runFormatStdin(allocator: Allocator, io: Io, config: *const Config) !u8 {
+    var stdout_buf: [64 * 1024]u8 = undefined;
+    var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
+    const stdout = &stdout_writer.interface;
+    defer stdout.flush() catch {};
+
+    const max_bytes = 16 * 1024 * 1024;
+    var stdin_buf: [64 * 1024]u8 = undefined;
+    var stdin_reader = Io.File.stdin().reader(io, &stdin_buf);
+    const raw = stdin_reader.interface.allocRemaining(allocator, .limited(max_bytes)) catch |err| {
+        print("ziglint fmt: cannot read stdin: {}\n", .{err});
+        return 1;
+    };
+    defer allocator.free(raw);
+    const source = allocator.dupeSentinel(u8, raw, 0) catch return 1;
+    defer allocator.free(source);
+
+    const formatted = formatBuffer(allocator, io, source, &config.file_config, config.ignored_rules, true) catch |err| {
+        print("ziglint fmt: zig fmt failed: {}\n", .{err});
+        try stdout.writeAll(source);
+        return 0;
+    };
+    defer allocator.free(formatted);
+
+    try stdout.writeAll(formatted);
+    return 0;
+}
+
+fn runZigFmt(allocator: Allocator, io: Io, input: []const u8, zon: bool) ![]u8 {
+    const zig_exe = if (builtin.os.tag == .windows) "zig.exe" else "zig";
+    const argv: []const []const u8 = if (zon)
+        &.{ zig_exe, "fmt", "--zon", "--stdin" }
+    else
+        &.{ zig_exe, "fmt", "--stdin" };
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer child.kill(io);
+    defer if (child.stdin) |file| file.close(io);
+    defer if (child.stdout) |file| file.close(io);
+    defer if (child.stderr) |file| file.close(io);
+
+    {
+        var buffer: [4096]u8 = undefined;
+        var writer = child.stdin.?.writer(io, &buffer);
+        try writer.interface.writeAll(input);
+        try writer.interface.flush();
+        child.stdin.?.close(io);
+        child.stdin = null;
+    }
+
+    const max_bytes = 16 * 1024 * 1024;
+    var out_buf: [64 * 1024]u8 = undefined;
+    var out_reader = child.stdout.?.reader(io, &out_buf);
+    const out = try out_reader.interface.allocRemaining(allocator, .limited(max_bytes));
+    child.stdout.?.close(io);
+    child.stdout = null;
+
+    var err_buf: [4096]u8 = undefined;
+    var err_reader = child.stderr.?.reader(io, &err_buf);
+    const child_err = err_reader.interface.allocRemaining(allocator, .limited(64 * 1024)) catch try allocator.dupe(u8, "");
+    defer allocator.free(child_err);
+    child.stderr.?.close(io);
+    child.stderr = null;
+
+    const term = try child.wait(io);
+    const ok = switch (term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok) {
+        if (child_err.len > 0) print("{s}", .{child_err});
+        allocator.free(out);
+        return error.ZigFmtFailed;
+    }
+    return out;
+}
+
+test "fmt --stdin parses" {
+    var buf: [256]u8 = undefined;
+    var writer = Io.Writer.fixed(&buf);
+    var args = cli.Args.fromSlice(&.{ "fmt", "--stdin" });
+    const config = try parseArgs(testing.allocator, &args, &writer);
+
+    try testing.expect(config.format);
+    try testing.expect(config.stdin);
+    try testing.expectEqual(0, config.paths.len);
+}
+
+test "fmt keeps a path after the command" {
+    var buf: [256]u8 = undefined;
+    var writer = Io.Writer.fixed(&buf);
+    var args = cli.Args.fromSlice(&.{ "fmt", "src" });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const config = try parseArgs(arena_state.allocator(), &args, &writer);
+
+    try testing.expect(config.format);
+    try testing.expectEqual(1, config.paths.len);
+    try testing.expectEqualStrings("src", config.paths[0]);
+}
+
+test "formatBuffer sorts imports and delegates layout" {
+    const source = try testing.allocator.dupeSentinel(u8, "const zzz = @import(\"zzz.zig\");\nconst std = @import(\"std\");\n", 0);
+    defer testing.allocator.free(source);
+    const file_config: FileConfig = .{};
+
+    const formatted = try formatBuffer(testing.allocator, testing.io, source, &file_config, &.{}, true);
+    defer testing.allocator.free(formatted);
+
+    try testing.expectEqualStrings(
+        "const std = @import(\"std\");\n\nconst zzz = @import(\"zzz.zig\");\n",
+        formatted,
+    );
+
+    const again_source = try testing.allocator.dupeSentinel(u8, formatted, 0);
+    defer testing.allocator.free(again_source);
+    const again = try formatBuffer(testing.allocator, testing.io, again_source, &file_config, &.{}, true);
+    defer testing.allocator.free(again);
+    try testing.expectEqualStrings(formatted, again);
+}
+
+test "formatBuffer sorts aliases by resolved path" {
+    const source = try testing.allocator.dupeSentinel(
+        u8,
+        "const std = @import(\"std\");\nconst Allocator = std.mem.Allocator;\nconst print = std.debug.print;\n",
+        0,
+    );
+    defer testing.allocator.free(source);
+    const file_config: FileConfig = .{};
+
+    const formatted = try formatBuffer(testing.allocator, testing.io, source, &file_config, &.{}, true);
+    defer testing.allocator.free(formatted);
+
+    try testing.expectEqualStrings(
+        "const std = @import(\"std\");\nconst print = std.debug.print;\nconst Allocator = std.mem.Allocator;\n",
+        formatted,
+    );
+}
+
+test "formatBuffer separates public re-exports" {
+    const source = try testing.allocator.dupeSentinel(
+        u8,
+        "const std = @import(\"std\");\npub const Config = @import(\"Config.zig\");\n",
+        0,
+    );
+    defer testing.allocator.free(source);
+    const file_config: FileConfig = .{};
+
+    const formatted = try formatBuffer(testing.allocator, testing.io, source, &file_config, &.{}, true);
+    defer testing.allocator.free(formatted);
+
+    try testing.expectEqualStrings(
+        "const std = @import(\"std\");\n\npub const Config = @import(\"Config.zig\");\n",
+        formatted,
+    );
+}
+
+test "formatBuffer keeps an alias with its parent" {
+    const source = try testing.allocator.dupeSentinel(
+        u8,
+        "const stdx = @import(\"stdx\");\nconst testingx = @import(\"testingx\");\nconst net = stdx.net;\n",
+        0,
+    );
+    defer testing.allocator.free(source);
+    const file_config: FileConfig = .{};
+
+    const formatted = try formatBuffer(testing.allocator, testing.io, source, &file_config, &.{}, true);
+    defer testing.allocator.free(formatted);
+
+    try testing.expectEqualStrings(
+        "const stdx = @import(\"stdx\");\nconst net = stdx.net;\nconst testingx = @import(\"testingx\");\n",
+        formatted,
+    );
+}
+
+test "formatBuffer leaves an alias below code" {
+    const source = try testing.allocator.dupeSentinel(
+        u8,
+        "const std = @import(\"std\");\nconst Io = std.Io;\n\npub fn main() void {}\n\nconst net = Io.net;\n",
+        0,
+    );
+    defer testing.allocator.free(source);
+    const file_config: FileConfig = .{};
+
+    const formatted = try formatBuffer(testing.allocator, testing.io, source, &file_config, &.{}, true);
+    defer testing.allocator.free(formatted);
+
+    try testing.expectEqualStrings(
+        "const std = @import(\"std\");\nconst Io = std.Io;\n\npub fn main() void {}\n\nconst net = Io.net;\n",
+        formatted,
+    );
+}
+
+test "formatBuffer respects an ignored Z039" {
+    const source = try testing.allocator.dupeSentinel(u8, "const zzz = @import(\"zzz.zig\");\nconst std = @import(\"std\");\n", 0);
+    defer testing.allocator.free(source);
+    const file_config: FileConfig = .{};
+
+    const formatted = try formatBuffer(testing.allocator, testing.io, source, &file_config, &.{.Z039}, true);
+    defer testing.allocator.free(formatted);
+
+    try testing.expectEqualStrings(
+        "const zzz = @import(\"zzz.zig\");\nconst std = @import(\"std\");\n",
+        formatted,
+    );
+}
+
+test "fmt --check parses" {
+    var buf: [256]u8 = undefined;
+    var writer = Io.Writer.fixed(&buf);
+    var args = cli.Args.fromSlice(&.{ "fmt", "--check" });
+    const config = try parseArgs(testing.allocator, &args, &writer);
+
+    try testing.expect(config.format);
+    try testing.expect(config.check);
+    try testing.expect(!config.stdin);
+    try testing.expectEqual(0, config.paths.len);
+}
+
+test "formatFile sorts only the lint paths by default" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.createDirPath(testing.io, "other");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "src/a.zig",
+        .data = "const zzz = @import(\"zzz.zig\");\nconst std = @import(\"std\");\n",
+    });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "other/b.zig",
+        .data = "const zzz = @import(\"zzz.zig\");\nconst std = @import(\"std\");\n",
+    });
+    const src_path = try tmp.dir.realPathFileAlloc(testing.io, "src", testing.allocator);
+    defer testing.allocator.free(src_path);
+    const a_path = try tmp.dir.realPathFileAlloc(testing.io, "src/a.zig", testing.allocator);
+    defer testing.allocator.free(a_path);
+    const b_path = try tmp.dir.realPathFileAlloc(testing.io, "other/b.zig", testing.allocator);
+    defer testing.allocator.free(b_path);
+    const scopes = [_][]const u8{src_path};
+    const config: Config = .{ .file_config = .{ .paths = &scopes } };
+
+    try testing.expectEqual(@as(usize, 0), try formatFile(testing.allocator, testing.io, a_path, &config));
+    try testing.expectEqual(@as(usize, 0), try formatFile(testing.allocator, testing.io, b_path, &config));
+
+    const a = try tmp.dir.readFileAlloc(testing.io, "src/a.zig", testing.allocator, .limited(4096));
+    defer testing.allocator.free(a);
+    try testing.expectEqualStrings("const std = @import(\"std\");\n\nconst zzz = @import(\"zzz.zig\");\n", a);
+
+    const b = try tmp.dir.readFileAlloc(testing.io, "other/b.zig", testing.allocator, .limited(4096));
+    defer testing.allocator.free(b);
+    try testing.expectEqualStrings("const zzz = @import(\"zzz.zig\");\nconst std = @import(\"std\");\n", b);
+}
+
+test "formatFile sorts a .zig path" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "a.zig",
+        .data = "const zzz = @import(\"zzz.zig\");\nconst std = @import(\"std\");\n",
+    });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "a.zig", testing.allocator);
+    defer testing.allocator.free(path);
+    const config: Config = .{};
+
+    try testing.expectEqual(@as(usize, 0), try formatFile(testing.allocator, testing.io, path, &config));
+
+    const result = try tmp.dir.readFileAlloc(testing.io, "a.zig", testing.allocator, .limited(4096));
+    defer testing.allocator.free(result);
+    try testing.expectEqualStrings("const std = @import(\"std\");\n\nconst zzz = @import(\"zzz.zig\");\n", result);
+}
+
+test "formatFile --check does not write" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "a.zig",
+        .data = "const zzz = @import(\"zzz.zig\");\nconst std = @import(\"std\");\n",
+    });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "a.zig", testing.allocator);
+    defer testing.allocator.free(path);
+    const config: Config = .{ .check = true };
+
+    try testing.expectEqual(@as(usize, 1), try formatFile(testing.allocator, testing.io, path, &config));
+
+    const result = try tmp.dir.readFileAlloc(testing.io, "a.zig", testing.allocator, .limited(4096));
+    defer testing.allocator.free(result);
+    try testing.expectEqualStrings("const zzz = @import(\"zzz.zig\");\nconst std = @import(\"std\");\n", result);
+}
+
+test "formatFile formats a .zon path" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "build.zig.zon",
+        .data = ".{  .name = .fmttest,   .paths = .{\"\"} }\n",
+    });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "build.zig.zon", testing.allocator);
+    defer testing.allocator.free(path);
+    const config: Config = .{};
+
+    try testing.expectEqual(@as(usize, 0), try formatFile(testing.allocator, testing.io, path, &config));
+
+    const result = try tmp.dir.readFileAlloc(testing.io, "build.zig.zon", testing.allocator, .limited(4096));
+    defer testing.allocator.free(result);
+    try testing.expectEqualStrings(".{ .name = .fmttest, .paths = .{\"\"} }\n", result);
+}
+
 fn printUsage(writer: *Io.Writer) !void {
     try writer.writeAll(
         \\Usage: ziglint [options] <paths...>
+        \\       ziglint fmt [--check] [paths...]
+        \\       ziglint fmt --stdin
         \\
         \\Lint Zig source files for style and correctness issues.
+        \\
+        \\Commands:
+        \\  fmt                   Format imports and layout. Paths default like lint.
         \\
         \\Options:
         \\  --explain <rule>      Print documentation for a rule (e.g., Z024).
@@ -634,13 +1162,15 @@ fn printUsage(writer: *Io.Writer) !void {
         \\  --ignore <rule>       Ignore a rule (e.g., Z001). Can be repeated.
         \\  --fix                 Apply the fixes rules offer, then report what is left.
         \\                        Only rewrites a file whose result still parses.
+        \\  --stdin               With `fmt`, read the buffer from stdin and write stdout.
+        \\  --check               With `fmt`, list files that would change; do not write.
         \\  --zig-lib-path <path> Override the path to the Zig standard library.
         \\                        Auto-detected from 'zig env' if not specified.
         \\  --verbose             Show detailed timing and progress information.
         \\  -h, --help            Show this help message.
         \\  -v, --version         Show version.
         \\
-        \\Directories are scanned recursively for .zig files.
+        \\Directories are scanned recursively for .zig files; `fmt` also handles .zon.
         \\
     );
 }

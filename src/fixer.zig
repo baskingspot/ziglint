@@ -7,10 +7,12 @@
 //! often leaves a shorter line that still exceeds the limit.
 
 const std = @import("std");
+const print = std.debug.print;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const print = std.debug.print;
+const testing = std.testing;
 const Ast = std.zig.Ast;
+
 const Config = @import("Config.zig");
 const Linter = @import("Linter.zig");
 const rules = @import("rules.zig");
@@ -321,8 +323,6 @@ fn applyFixes(allocator: Allocator, source: []const u8, fixes: []const Linter.Fi
     return out.toOwnedSliceSentinel(allocator, 0);
 }
 
-const testing = std.testing;
-
 fn fixWith(config: Config, source: [:0]const u8) !?[:0]u8 {
     var stats: Stats = .{};
     const filter: Filter = .{ .config = &config };
@@ -616,6 +616,7 @@ test "fixSource: deletes an unused import" {
     const source =
         \\const std = @import("std");
         \\const unused = @import("unused.zig");
+        \\
         \\pub fn main() void {
         \\    std.debug.print("hi", .{});
         \\}
@@ -628,6 +629,7 @@ test "fixSource: deletes an unused import" {
 
     try testing.expectEqualStrings(
         \\const std = @import("std");
+        \\
         \\pub fn main() void {
         \\    std.debug.print("hi", .{});
         \\}
@@ -640,6 +642,7 @@ test "fixSource: deletes an unused duplicate import" {
     const source =
         \\const std = @import("std");
         \\const std2 = @import("std");
+        \\
         \\pub fn main() void {
         \\    std.debug.print("hi", .{});
         \\}
@@ -652,6 +655,7 @@ test "fixSource: deletes an unused duplicate import" {
 
     try testing.expectEqualStrings(
         \\const std = @import("std");
+        \\
         \\pub fn main() void {
         \\    std.debug.print("hi", .{});
         \\}
@@ -664,6 +668,7 @@ test "fixSource: keeps a duplicate import whose name is used" {
     const source =
         \\const std = @import("std");
         \\const std2 = @import("std");
+        \\
         \\pub fn main() void {
         \\    std.debug.print("hi", .{});
         \\    std2.debug.print("hi", .{});
@@ -684,6 +689,7 @@ test "fixSource: print with a literal rewrites to writeAll" {
     const config: Config = .{};
     const source =
         \\const std = @import("std");
+        \\
         \\fn render(writer: *std.Io.Writer) !void {
         \\    try writer.print("hello\n", .{});
         \\}
@@ -702,6 +708,7 @@ test "fixSource: a multi-line print collapses to one writeAll call" {
     const config: Config = .{};
     const source =
         \\const std = @import("std");
+        \\
         \\fn render(writer: *std.Io.Writer) !void {
         \\    try writer.print(
         \\        "hello",
@@ -722,6 +729,7 @@ test "fixSource: print with placeholders is untouched" {
     const config: Config = .{};
     const source =
         \\const std = @import("std");
+        \\
         \\fn render(writer: *std.Io.Writer) !void {
         \\    try writer.print("{s}", .{"x"});
         \\}
@@ -849,6 +857,7 @@ test "fixSource: escaped braces are not rewritten to writeAll" {
     const config: Config = .{};
     const source =
         \\const std = @import("std");
+        \\
         \\fn render(writer: *std.Io.Writer) !void {
         \\    try writer.print("{{}}", .{});
         \\}

@@ -4,12 +4,12 @@
 //! building a graph that maps import paths to parsed ASTs and ZIR.
 
 const std = @import("std");
-const testing = std.testing;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
 const Ast = std.zig.Ast;
-const Zir = std.zig.Zir;
 const AstGen = std.zig.AstGen;
+const Zir = std.zig.Zir;
 
 const ModuleGraph = @This();
 

@@ -2,10 +2,10 @@
 //! Supports .ziglint.zon config files with rule-specific settings.
 
 const std = @import("std");
-const testing = std.testing;
+const print = std.debug.print;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const print = std.debug.print;
+const testing = std.testing;
 
 const Rule = @import("rules.zig").Rule;
 
@@ -44,6 +44,18 @@ pub fn setRuleEnabled(self: *Config, rule: Rule, enabled: bool) void {
             return;
         }
     }
+}
+
+/// A config with every rule disabled except `rule`. The formatter uses this so
+/// a save only sorts imports; it never applies a deletion fix.
+pub fn onlyRule(comptime rule: Rule) Config {
+    var config: Config = .{};
+    const info = @typeInfo(Rule).@"enum";
+    inline for (info.field_names) |name| {
+        @field(config.rules, name).enabled = false;
+    }
+    @field(config.rules, @tagName(rule)).enabled = true;
+    return config;
 }
 
 /// Load config from .ziglint.zon file, searching from start_path up to root.
@@ -204,6 +216,13 @@ test "set rule enabled" {
     try testing.expect(config.isRuleEnabled(.Z001));
     config.setRuleEnabled(.Z001, false);
     try testing.expect(!config.isRuleEnabled(.Z001));
+}
+
+test "onlyRule enables one rule" {
+    const config = Config.onlyRule(.Z039);
+    try testing.expect(config.isRuleEnabled(.Z039));
+    try testing.expect(!config.isRuleEnabled(.Z001));
+    try testing.expect(!config.isRuleEnabled(.Z033));
 }
 
 test "parse paths config" {

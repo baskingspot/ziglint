@@ -3,8 +3,8 @@
 //! Extracts doc comments (///) from above function and method definitions.
 
 const std = @import("std");
-const testing = std.testing;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
 const Ast = std.zig.Ast;
 const Token = std.zig.Token;
 

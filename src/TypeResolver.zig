@@ -5,12 +5,13 @@
 //! function return types.
 
 const std = @import("std");
-const testing = std.testing;
+const print = std.debug.print;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const print = std.debug.print;
+const testing = std.testing;
 const Ast = std.zig.Ast;
 const Zir = std.zig.Zir;
+
 const ModuleGraph = @import("ModuleGraph.zig");
 
 const TypeResolver = @This();

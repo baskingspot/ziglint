@@ -8,9 +8,9 @@
 //! the `--explain` output read the same fields.
 
 const std = @import("std");
-const testing = std.testing;
-const Io = std.Io;
 const print = std.debug.print;
+const Io = std.Io;
+const testing = std.testing;
 
 pub const Frontmatter = struct {
     rule: ?[]const u8,

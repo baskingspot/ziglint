@@ -10,9 +10,9 @@
 //! into the site and anchors its headings, so the history is written once.
 
 const std = @import("std");
+const print = std.debug.print;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const print = std.debug.print;
 
 const Rule = struct {
     code: []const u8,

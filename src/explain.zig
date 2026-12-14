@@ -5,12 +5,13 @@
 //! know: the rule's state and configuration for the project being linted.
 
 const std = @import("std");
-const testing = std.testing;
-const Io = std.Io;
 const print = std.debug.print;
-const rules = @import("rules.zig");
+const Io = std.Io;
+const testing = std.testing;
+
 const FileConfig = @import("Config.zig");
 const rule_docs = @import("rule_docs.zig");
+const rules = @import("rules.zig");
 
 const yellow = "\x1b[33m";
 const dim = "\x1b[2m";

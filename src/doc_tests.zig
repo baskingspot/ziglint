@@ -7,15 +7,17 @@
 //! Code blocks without expect comments should produce no diagnostics.
 
 const std = @import("std");
-const testing = std.testing;
-const Allocator = std.mem.Allocator;
 const print = std.debug.print;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
 const stdx = @import("stdx");
+
 const Linter = @import("Linter.zig");
 const ModuleGraph = @import("ModuleGraph.zig");
-const TypeResolver = @import("TypeResolver.zig");
-const rules = @import("rules.zig");
 const rule_docs = @import("rule_docs.zig");
+const rules = @import("rules.zig");
+const TypeResolver = @import("TypeResolver.zig");
 
 const DocTest = struct {
     code: []const u8,

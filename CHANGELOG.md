@@ -5,8 +5,33 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** Z039 is on by default. A tree upgrading to 0.10 reports
+  unsorted import blocks until it runs `ziglint --fix` or `ziglint fmt`. The
+  first run can be a large diff: the order now has a private block, a public
+  re-export block, parent groups for aliases, and no blank lines inside a
+  section. The rule note has the layout and examples.
+- **Breaking:** building from source now needs Zig 0.17. The released binaries
+  are static, and ziglint parses the source it is given, so a tree on an older
+  release still lints. The standard library that the deprecation checks read is
+  the one that ships with the toolchain; `--zig-lib-path` points it at another.
+- `ziglint fmt` uses the paths in `.ziglint.zon` by default; Z039 applies only
+  there. Explicit paths are layout-only for files outside the lint set. The 1.0
+  config will split the lint and format scopes
+  ([#45](https://github.com/baskingspot/ziglint/issues/45)).
+
 ### Added
 
+- Z039 keeps import-derived declarations in two blocks at the top of the file:
+  private imports, then public re-exports, with compiler/std, modules, and
+  files sections in each. Direct and member imports are parents; their aliases
+  follow, sorted by resolved path. `ziglint --fix` rewrites the blocks; Z007
+  and Z013 still own duplicates and unused imports.
+- `ziglint fmt` formats paths or the configured paths: it applies Z039 only,
+  then runs the project's `zig fmt` over `.zig` and `.zon`. `--check` lists the
+  files that would change; `--stdin` is the editor form. It replaces the direct
+  `zig fmt` call in a repo's `just fmt` and `just lint`.
 - Z038 reports `const x = T.method(...)` when the method returns `T`; write
   `const x: T = .method(...)`. A method that returns another type, a call on a
   value, and a fallible constructor are left alone.
@@ -15,13 +40,6 @@ Changes a user of ziglint notices, newest first, in the
 - `--name=value` works for every option, and short options cluster: `-vv`,
   `-h`. The same cursor handles `--`, so a path that starts with a dash is a
   path.
-
-### Changed
-
-- ziglint now builds with Zig 0.17. It parses the source it is given, so a tree
-  on an older release still lints. The standard library that the deprecation
-  checks read is the one that ships with the toolchain, and `--zig-lib-path`
-  points it at another.
 
 ### Fixed
 

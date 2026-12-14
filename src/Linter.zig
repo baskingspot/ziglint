@@ -1,18 +1,21 @@
 //! Core linter that parses Zig source and runs lint rules.
 
 const std = @import("std");
-const Io = std.Io;
-const testing = std.testing;
 const assert = std.debug.assert;
-const Allocator = std.mem.Allocator;
 const print = std.debug.print;
-const stdx = @import("stdx");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
 const Ast = std.zig.Ast;
+
+const stdx = @import("stdx");
+
+const Config = @import("Config.zig");
+const doc_comments = @import("doc_comments.zig");
+const import_order = @import("import_order.zig");
+const ModuleGraph = @import("ModuleGraph.zig");
 const rules = @import("rules.zig");
 const TypeResolver = @import("TypeResolver.zig");
-const doc_comments = @import("doc_comments.zig");
-const Config = @import("Config.zig");
-const ModuleGraph = @import("ModuleGraph.zig");
 
 pub const DeprecationKey = struct {
     module_path_hash: u64,
@@ -309,6 +312,7 @@ pub fn lint(self: *Linter) void {
     self.checkInstanceDeclAccess();
     self.checkPrintLiteralArgs();
     self.checkTestingExpect();
+    self.checkImportOrder();
 
     if (self.verbose and timer != null) {
         const elapsed = timerRead(self.io.?, timer.?) - checks_start;
@@ -432,6 +436,43 @@ fn checkUnusedImports(self: *Linter) void {
             self.reportWithFixes(loc, .Z013, name, self.declarationDeletionFixes(info.node));
         }
     }
+}
+
+/// Z039: private and public import blocks at the top, three sections each,
+/// parent imports with their aliases attached, case-insensitive natural order.
+/// The analysis and the fix live in `import_order.zig`; this function only
+/// reports and owns the edits.
+fn checkImportOrder(self: *Linter) void {
+    if (!self.config.isRuleEnabled(.Z039)) return;
+
+    var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const plan = (import_order.analyze(arena, &self.tree, self.source) catch return) orelse return;
+
+    if (!plan.fixable) {
+        self.report(plan.location, .Z039, "");
+        return;
+    }
+
+    const text = self.allocator.dupe(u8, plan.block_text) catch return;
+    self.trackContext(text);
+
+    const fixes = self.allocator.alloc(Fix, 1 + plan.deletions.len) catch {
+        self.allocator.free(text);
+        return;
+    };
+    fixes[0] = .{ .start = plan.block_start, .end = plan.block_end, .replacement = text };
+    for (plan.deletions, 1..) |deletion, i| {
+        fixes[i] = .{ .start = deletion.start, .end = deletion.end, .replacement = "" };
+    }
+    self.allocated_fixes.append(self.allocator, fixes) catch {
+        self.allocator.free(fixes);
+        return;
+    };
+
+    self.reportWithFixes(plan.location, .Z039, "", fixes);
 }
 
 fn checkUnusedDecls(self: *Linter) void {

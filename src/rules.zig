@@ -1,11 +1,12 @@
 //! Lint rule definitions with unique identifiers.
 
 const std = @import("std");
-const testing = std.testing;
-const Io = std.Io;
-const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const print = std.debug.print;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
 const rule_docs = @import("rule_docs.zig");
 
 pub const Rule = enum(u16) {
@@ -46,6 +47,7 @@ pub const Rule = enum(u16) {
     Z036 = 36,
     Z037 = 37,
     Z038 = 38,
+    Z039 = 39,
 
     /// Returns the config struct type for this rule.
     /// All config types have `enabled: bool` (default varies per rule).
@@ -299,6 +301,7 @@ pub const Rule = enum(u16) {
                     m, type_name, r, y, name, r,
                 });
             },
+            .Z039 => try writer.writeAll("import block is not sorted"),
         }
     }
 };
