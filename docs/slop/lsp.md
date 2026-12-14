@@ -20,11 +20,14 @@ only configures servers that a built-in adapter or an extension has registered,
 and `language_servers` only orders or disables those registered servers. A
 config-only `lsp.ziglint` is rejected.
 
-The test extension lives at `~/code/baskingspot/ziglint-zed-dev`. It registers
-`ziglint` for the existing Zig language, alongside the official Zig extension.
-It launches `/Users/matt/code/baskingspot/ziglint/zig-out/bin/ziglint lsp`.
-Install it in Zed with `zed: install dev extension` and select that directory.
-The compiled `extension.wasm` is already at the extension root.
+The extension source is bundled at `editors/zed`. It registers `ziglint` for
+the existing Zig language, alongside the official Zig extension. Build it with
+`just zed-build`; that writes `editors/zed/extension.wasm`. Install it in Zed
+with `zed: install dev extension` and select `editors/zed`.
+
+The extension launches `ziglint lsp` from `PATH`. For the branch binary, set
+`lsp.ziglint.binary.path` to the local `zig-out/bin/ziglint`; after a release,
+the cask binary is on `PATH`.
 
 Settings after the extension is installed:
 
@@ -42,18 +45,9 @@ Settings after the extension is installed:
 }
 ```
 
-No `lsp.ziglint` block is needed; the extension launches the branch binary.
-If the binary path changes, edit `src/lib.rs` in the extension and rebuild:
-
-```sh
-nix shell nixpkgs#rustup -c sh -c '
-  export RUSTUP_HOME=/tmp/ziglint-rustup
-  export CARGO_HOME=/tmp/ziglint-cargo
-  rustup target add --toolchain stable wasm32-wasip1
-  rustup run stable cargo build --release --target wasm32-wasip1
-'
-cp target/wasm32-wasip1/release/ziglint_zed.wasm extension.wasm
-```
+The source is experimental and the extension is not in the Zed registry. The
+bundled subdirectory installs as a dev extension; publishing may need a root
+extension repository later.
 
 The `.ziglint` action kinds let on-save formatting select ziglint's actions
 without also selecting zls's generic `source.organizeImports`. The server also

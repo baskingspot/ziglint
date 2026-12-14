@@ -139,3 +139,9 @@ A rule's note is `src/docs/rules/<CODE>.md`, and `ziglint --explain` prints it a
 `CHANGELOG.md` is the history: one `## [X.Y.Z] - DATE` section per release, and the site's changelog page is that file with anchored headings. Write a user-visible change once, under `## [Unreleased]`. `just release-prep VERSION` from `~/code/baskingspot/.github` moves that section into the version, writes `docs/releases/vX.Y.Z.md` from it for the release body, and sets `.version` in `build.zig.zon`. Then `just release VERSION` tags and pushes; never upload release assets by hand.
 
 Commit messages are one line, `area: summary`, and every commit is signed. The logos in `docs/static/` are baskingspot marks and are not covered by the MIT license.
+
+## Language server
+
+`ziglint lsp` is experimental. The server is `src/lsp.zig`; it uses `ModuleGraph`, `TypeResolver`, and `zig_env.zig` so diagnostics and `.ziglint.zon` scope match the CLI. It does not format, complete, or navigate: zls keeps those jobs. `just lsp-smoke` speaks the protocol over stdio and covers diagnostics, code actions, `.zon`, and out-of-scope files; it runs in `just ci`.
+
+The Zed extension is bundled at `editors/zed`. It registers `ziglint` for Zig beside the official Zig extension. Build the WASM with `just zed-build`, then install the directory as a Zed dev extension. The extension launches `ziglint lsp` from `PATH`; use `lsp.ziglint.binary.path` for a local build. The guide has the Zed and Neovim settings. The extension is experimental and is not in the Zed registry; publishing may need a root extension repository. Its Rust toolchain is a temporary rustup install in `zed-build`, not a flake dependency; wire rustfmt, clippy, and a WASM build into CI before calling the extension load-bearing.

@@ -5,6 +5,12 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+### Added
+
+- Experimental `ziglint lsp`: a language server over stdio for editors. It
+  publishes ziglint diagnostics, quick fixes, fix-all, and organize imports,
+  and runs beside zls. The Zed extension source is in `editors/zed`.
+
 ## [0.10.2] - 2026-12-14
 
 ### Fixed

@@ -1,6 +1,6 @@
 # LSP support: scope and proposal
 
-Status: proposal only. Nothing is implemented. Date: 2026-12-14.
+Status: originally a proposal; implemented experimentally as `ziglint lsp` and being readied for a release. This sheet remains the design rationale. Date: 2026-12-14.
 
 ## The question
 

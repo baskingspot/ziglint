@@ -33,7 +33,7 @@ const Document = struct {
     config: Config,
     in_scope: bool,
 
-    fn init(allocator: Allocator, io: Io, uri: []const u8, text: []const u8, version_number: i32, path: []const u8) !*Document {
+    fn init(allocator: Allocator, io: Io, uri: []const u8, text: []const u8, version_number: i32, path: []const u8, root_path: ?[]const u8) !*Document {
         const self = try allocator.create(Document);
         errdefer allocator.destroy(self);
 
@@ -62,7 +62,7 @@ const Document = struct {
             .version = version_number,
             .config_arena = config_arena,
             .config = config,
-            .in_scope = isZigFile(path) and inLintScope(allocator, io, path, config.paths),
+            .in_scope = isZigFile(path) and inLintScope(allocator, io, root_path, path, config.paths),
         };
         return self;
     }
@@ -90,6 +90,7 @@ pub const Handler = struct {
     documents: std.StringHashMapUnmanaged(*Document),
     offset_encoding: protocol.offsets.Encoding,
     zig_lib_path: ?[]const u8,
+    root_path: ?[]const u8,
 
     pub fn init(allocator: Allocator, io: Io, transport: *protocol.Transport, zig_lib_path: ?[]const u8) Handler {
         return .{
@@ -99,6 +100,7 @@ pub const Handler = struct {
             .documents = .empty,
             .offset_encoding = .@"utf-16",
             .zig_lib_path = zig_lib_path,
+            .root_path = null,
         };
     }
 
@@ -107,6 +109,7 @@ pub const Handler = struct {
         while (it.next()) |entry| entry.value_ptr.*.deinit();
         self.documents.deinit(self.allocator);
         if (self.zig_lib_path) |path| self.allocator.free(path);
+        if (self.root_path) |path| self.allocator.free(path);
         self.* = undefined;
     }
 
@@ -127,6 +130,21 @@ pub const Handler = struct {
                     break;
                 }
             }
+        }
+
+        const root_uri: ?[]const u8 = params.rootUri orelse blk: {
+            const folders = params.workspaceFolders orelse break :blk null;
+            if (folders.len == 0) break :blk null;
+            break :blk folders[0].uri;
+        };
+        if (root_uri) |uri| {
+            if (uriToPath(self.allocator, uri) catch null) |root| {
+                if (self.root_path) |old| self.allocator.free(old);
+                self.root_path = root;
+            }
+        } else if (params.rootPath) |root| {
+            if (self.root_path) |old| self.allocator.free(old);
+            self.root_path = self.allocator.dupe(u8, root) catch null;
         }
 
         const capabilities: protocol.types.ServerCapabilities = .{
@@ -201,7 +219,7 @@ pub const Handler = struct {
         const item = params.textDocument;
         const path = try uriToPath(arena, item.uri) orelse "";
 
-        const document = try Document.init(self.allocator, self.io, item.uri, item.text, item.version, path);
+        const document = try Document.init(self.allocator, self.io, item.uri, item.text, item.version, path, self.root_path);
         errdefer document.deinit();
 
         if (self.documents.fetchRemove(item.uri)) |old| {
@@ -499,18 +517,24 @@ fn isZigFile(path: []const u8) bool {
     return std.mem.endsWith(u8, path, ".zig");
 }
 
-/// Mirrors the CLI's scope check. Config paths are relative to the process
-/// working directory, which Zed sets to the worktree root.
-fn inLintScope(allocator: Allocator, io: Io, path: []const u8, scopes: []const []const u8) bool {
+/// Mirrors the CLI's scope check. Config paths are relative to the workspace
+/// root from `initialize`, so an editor that starts the server in another
+/// directory still gets the project's lint scope.
+fn inLintScope(allocator: Allocator, io: Io, root_path: ?[]const u8, path: []const u8, scopes: []const []const u8) bool {
     if (scopes.len == 0) return true;
 
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    const root = root_path orelse ".";
     const absolute = Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch path;
     for (scopes) |scope| {
-        const absolute_scope = Io.Dir.cwd().realPathFileAlloc(io, scope, arena) catch scope;
+        const resolved = if (Io.Dir.path.isAbsolute(scope))
+            scope
+        else
+            Io.Dir.path.join(arena, &.{ root, scope }) catch scope;
+        const absolute_scope = Io.Dir.cwd().realPathFileAlloc(io, resolved, arena) catch resolved;
 
         if (std.mem.eql(u8, absolute, absolute_scope)) return true;
         if (absolute.len > absolute_scope.len and
