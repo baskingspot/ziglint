@@ -70,17 +70,17 @@ imports when the editor asks for the ziglint action.
 - `initialize`, `initialized`, `shutdown`, and `exit`.
 - Full-text `didOpen` and `didChange`, plus incremental partial changes.
 - Push diagnostics with rule code, rule-page link, source, and UTF-16 ranges.
+- Semantic diagnostics use the module graph and type resolver, with the same
+  `zig env` library path as the CLI.
+- Only `.zig` files inside the `.ziglint.zon` paths are linted. `.zon` files
+  and files outside the configured paths get no diagnostics.
 - Quick fixes for every diagnostic that carries a fix.
 - `source.fixAll.ziglint` for all fixable rules except Z039.
 - `source.organizeImports.ziglint` for Z039 only.
 - `.ziglint.zon` is loaded per document. Disabled rules are filtered.
-- A file outside the configured paths is not filtered yet; the scope check is
-  still to come.
 
 ## Limits
 
-- Diagnostics use the local linter, not the CLI's module graph and type
-  resolver. Rules that need semantics, such as Z011 and Z035, can be missing.
 - There is no debounce or cancellation. Every change lints immediately.
 - Config changes are not watched. Reopen the document to reload
   `.ziglint.zon`.
@@ -96,8 +96,7 @@ imports when the editor asks for the ziglint action.
 1. Test the server in Zed with zls running beside it.
 2. If the editor loop is comfortable, decide whether the dev extension becomes
    its own `zed-ziglint` repo or joins the official Zig extension.
-3. Add the module graph and type resolver once the editor loop is comfortable.
-4. Implement Z040 and expose its fix through the same actions.
-5. Add a debounce if a large file makes typing visible.
-6. Decide whether the server should filter by `.ziglint.zon` paths or let the
-   editor open whatever it wants.
+3. Implement Z040 and expose its fix through the same actions.
+4. Add a debounce if a large file makes typing visible.
+5. Decide whether the server should watch `.ziglint.zon` instead of loading it
+   only when a document opens.

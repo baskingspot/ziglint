@@ -19,6 +19,9 @@ const protocol = @import("lsp");
 const Config = @import("Config.zig");
 const fixer = @import("fixer.zig");
 const Linter = @import("Linter.zig");
+const ModuleGraph = @import("ModuleGraph.zig");
+const TypeResolver = @import("TypeResolver.zig");
+const zig_env = @import("zig_env.zig");
 
 const Document = struct {
     allocator: Allocator,
@@ -28,6 +31,7 @@ const Document = struct {
     version: i32,
     config_arena: std.heap.ArenaAllocator,
     config: Config,
+    in_scope: bool,
 
     fn init(allocator: Allocator, io: Io, uri: []const u8, text: []const u8, version_number: i32, path: []const u8) !*Document {
         const self = try allocator.create(Document);
@@ -58,6 +62,7 @@ const Document = struct {
             .version = version_number,
             .config_arena = config_arena,
             .config = config,
+            .in_scope = isZigFile(path) and inLintScope(allocator, io, path, config.paths),
         };
         return self;
     }
@@ -84,14 +89,16 @@ pub const Handler = struct {
     transport: *protocol.Transport,
     documents: std.StringHashMapUnmanaged(*Document),
     offset_encoding: protocol.offsets.Encoding,
+    zig_lib_path: ?[]const u8,
 
-    pub fn init(allocator: Allocator, io: Io, transport: *protocol.Transport) Handler {
+    pub fn init(allocator: Allocator, io: Io, transport: *protocol.Transport, zig_lib_path: ?[]const u8) Handler {
         return .{
             .allocator = allocator,
             .io = io,
             .transport = transport,
             .documents = .empty,
             .offset_encoding = .@"utf-16",
+            .zig_lib_path = zig_lib_path,
         };
     }
 
@@ -99,6 +106,7 @@ pub const Handler = struct {
         var it = self.documents.iterator();
         while (it.next()) |entry| entry.value_ptr.*.deinit();
         self.documents.deinit(self.allocator);
+        if (self.zig_lib_path) |path| self.allocator.free(path);
         self.* = undefined;
     }
 
@@ -264,6 +272,7 @@ pub const Handler = struct {
         params: protocol.types.CodeAction.Params,
     ) !?[]const protocol.types.CodeAction.Result {
         const document = self.documents.get(params.textDocument.uri) orelse return null;
+        if (!document.in_scope) return null;
 
         var actions: std.ArrayList(protocol.types.CodeAction.Result) = .empty;
 
@@ -306,13 +315,28 @@ pub const Handler = struct {
     }
 
     fn publish(self: *Handler, arena: Allocator, document: *Document) !void {
-        var linter: Linter = .init(arena, document.text, document.path, &document.config);
-        defer linter.deinit();
-        linter.io = self.io;
-        linter.lint();
+        if (!document.in_scope) {
+            try self.transport.writeNotification(
+                self.io,
+                self.allocator,
+                "textDocument/publishDiagnostics",
+                protocol.types.publish_diagnostics.Params,
+                .{
+                    .uri = document.uri,
+                    .version = document.version,
+                    .diagnostics = &.{},
+                },
+                .{ .emit_null_optional_fields = false },
+            );
+            return;
+        }
+
+        var linted = lintDocument(arena, self.io, document, self.zig_lib_path);
+        defer linted.deinit();
+        linted.linter.lint();
 
         var diagnostics: std.ArrayList(protocol.types.Diagnostic) = .empty;
-        for (linter.diagnostics.items) |diagnostic| {
+        for (linted.linter.diagnostics.items) |diagnostic| {
             if (!document.config.isRuleEnabled(diagnostic.rule)) continue;
             const code = diagnostic.rule.code();
             const href_code = try arena.alloc(u8, code.len);
@@ -377,12 +401,11 @@ pub const Handler = struct {
         requested_range: protocol.types.Range,
         actions: *std.ArrayList(protocol.types.CodeAction.Result),
     ) !void {
-        var linter: Linter = .init(arena, document.text, document.path, &document.config);
-        defer linter.deinit();
-        linter.io = self.io;
-        linter.lint();
+        var linted = lintDocument(arena, self.io, document, self.zig_lib_path);
+        defer linted.deinit();
+        linted.linter.lint();
 
-        for (linter.diagnostics.items) |diagnostic| {
+        for (linted.linter.diagnostics.items) |diagnostic| {
             if (diagnostic.fixes.len == 0) continue;
             if (!document.config.isRuleEnabled(diagnostic.rule)) continue;
 
@@ -420,10 +443,81 @@ pub const Handler = struct {
 pub fn run(allocator: Allocator, io: Io) !void {
     var read_buffer: [4096]u8 = undefined;
     var stdio: protocol.Transport.Stdio = .init(&read_buffer, Io.File.stdin(), Io.File.stdout());
-    var handler: Handler = .init(allocator, io, &stdio.transport);
+    const zig_lib_path = zig_env.detect(allocator, io) catch null;
+    var handler: Handler = .init(allocator, io, &stdio.transport, zig_lib_path);
     defer handler.deinit();
 
     try protocol.basic_server.run(io, allocator, &stdio.transport, &handler, std.log.err);
+}
+
+/// The CLI uses a module graph and type resolver for semantic rules. The
+/// server must use the same setup; otherwise a rule such as Z012 can answer
+/// differently in the editor and in CI.
+const Linted = struct {
+    linter: Linter,
+    graph: ?*ModuleGraph,
+    resolver: ?*TypeResolver,
+
+    fn deinit(self: *Linted) void {
+        self.linter.deinit();
+        if (self.resolver) |resolver| resolver.deinit();
+        if (self.graph) |graph| graph.deinit();
+        self.* = undefined;
+    }
+};
+
+fn lintDocument(arena: Allocator, io: Io, document: *Document, zig_lib_path: ?[]const u8) Linted {
+    var graph: ?*ModuleGraph = null;
+    var resolver: ?*TypeResolver = null;
+
+    if (document.path.len != 0) {
+        graph = createGraph(arena, io, document.path, zig_lib_path);
+        if (graph) |module_graph| {
+            const type_resolver = arena.create(TypeResolver) catch null;
+            if (type_resolver) |resolver_value| {
+                resolver_value.* = TypeResolver.init(arena, module_graph);
+                resolver = resolver_value;
+            }
+        }
+    }
+
+    const linter = if (resolver) |type_resolver|
+        Linter.initWithSemantics(arena, document.text, document.path, type_resolver, document.path, &document.config)
+    else
+        Linter.init(arena, document.text, document.path, &document.config);
+
+    return .{ .linter = linter, .graph = graph, .resolver = resolver };
+}
+
+fn createGraph(arena: Allocator, io: Io, path: []const u8, zig_lib_path: ?[]const u8) ?*ModuleGraph {
+    const graph = arena.create(ModuleGraph) catch return null;
+    graph.* = ModuleGraph.init(arena, io, path, zig_lib_path) catch return null;
+    return graph;
+}
+
+fn isZigFile(path: []const u8) bool {
+    return std.mem.endsWith(u8, path, ".zig");
+}
+
+/// Mirrors the CLI's scope check. Config paths are relative to the process
+/// working directory, which Zed sets to the worktree root.
+fn inLintScope(allocator: Allocator, io: Io, path: []const u8, scopes: []const []const u8) bool {
+    if (scopes.len == 0) return true;
+
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const absolute = Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch path;
+    for (scopes) |scope| {
+        const absolute_scope = Io.Dir.cwd().realPathFileAlloc(io, scope, arena) catch scope;
+
+        if (std.mem.eql(u8, absolute, absolute_scope)) return true;
+        if (absolute.len > absolute_scope.len and
+            std.mem.startsWith(u8, absolute, absolute_scope) and
+            absolute[absolute_scope.len] == Io.Dir.path.sep) return true;
+    }
+    return false;
 }
 
 fn diagnosticMessage(allocator: Allocator, diagnostic: Linter.Diagnostic) ![]const u8 {
@@ -578,6 +672,12 @@ test "uriToPath decodes a file URI" {
 
 test "uriToPath rejects a non-file URI" {
     try testing.expect((try uriToPath(testing.allocator, "untitled:foo")) == null);
+}
+
+test "only .zig files are linted" {
+    try testing.expect(isZigFile("src/main.zig"));
+    try testing.expect(!isZigFile("build.zig.zon"));
+    try testing.expect(!isZigFile("README.md"));
 }
 
 test "lineBounds returns the requested line" {
