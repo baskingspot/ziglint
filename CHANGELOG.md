@@ -5,6 +5,8 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-14
+
 ### Fixed
 
 - Z035 no longer reports the left side of an assignment, or an alias of a
