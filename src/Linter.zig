@@ -1426,9 +1426,25 @@ fn isImportedType(self: *Linter, var_decl: Ast.full.VarDecl) bool {
 fn isPublicDecl(self: *Linter, node: Ast.Node.Index) bool {
     const main_token = self.tree.nodeMainToken(node);
     if (main_token == 0) return false;
-    const prev_token = main_token - 1;
-    const prev_slice = self.tree.tokenSlice(prev_token);
-    return std.mem.eql(u8, prev_slice, "pub");
+    // Modifiers can sit between `pub` and the declaration token. Walk back
+    // through them so `pub inline fn` is recognized as public.
+    var token = main_token - 1;
+    while (true) {
+        const slice = self.tree.tokenSlice(token);
+        if (std.mem.eql(u8, slice, "pub")) return true;
+        if (!isDeclModifier(slice)) return false;
+        if (token == 0) return false;
+        token -= 1;
+    }
+}
+
+fn isDeclModifier(slice: []const u8) bool {
+    return std.mem.eql(u8, slice, "inline") or
+        std.mem.eql(u8, slice, "noinline") or
+        std.mem.eql(u8, slice, "extern") or
+        std.mem.eql(u8, slice, "export") or
+        std.mem.eql(u8, slice, "threadlocal") or
+        std.mem.eql(u8, slice, "comptime");
 }
 
 fn isExportedDecl(self: *Linter, node: Ast.Node.Index) bool {
@@ -10754,6 +10770,7 @@ test "Z037: allow public and exported declarations" {
         \\pub const visible = 42;
         \\pub var state: u32 = 0;
         \\pub fn main() void {}
+        \\pub inline fn fast() void {}
         \\export fn entry() void {}
     , "test.zig", null);
     defer linter.deinit();
