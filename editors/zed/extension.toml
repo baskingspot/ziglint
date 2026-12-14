@@ -1,0 +1,11 @@
+id = "ziglint"
+name = "ziglint"
+description = "Experimental ziglint diagnostics and fixes for Zig."
+version = "0.0.0"
+schema_version = 1
+authors = ["baskingspot"]
+repository = "https://github.com/baskingspot/ziglint"
+
+[language_servers.ziglint]
+name = "ziglint"
+language = "Zig"

@@ -15,3 +15,7 @@ docs/content/rules/
 docs/content/changelog.md
 result
 dist/
+
+# Built by `just zed-build`.
+editors/zed/target/
+editors/zed/extension.wasm

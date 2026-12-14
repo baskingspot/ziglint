@@ -15,6 +15,7 @@ and each with a note that says why the rule exists.
 - [Reading a rule](#reading-a-rule): `ziglint --explain Z024` prints the note in the terminal, and `--list-rules` prints every code and title.
 - [Fix it](#fix-it): `--fix` applies the mechanical edits and re-checks what is left.
 - [Formatter](#formatter): `ziglint fmt --stdin` sorts imports and then runs `zig fmt`, for editor save.
+- [Language server](#language-server): experimental `ziglint lsp` publishes diagnostics and fixes beside zls, with Zed and Neovim setup.
 - [Limits](#limits): a fix for some rules and not others, and nothing a parse cannot see.
 
 # Getting started
@@ -136,8 +137,9 @@ Use `ziglint fmt --stdin` for save:
 ```
 
 In a baskingspot devshell the pinned binary is `ziglint-0-17`. Do not put
-`source.organizeImports` in `code_actions_on_format`; zls's order differs, and
-the two would fight.
+generic `source.organizeImports` in `code_actions_on_format`; zls's order
+differs, and the two would fight. The language server exposes
+`source.organizeImports.ziglint` for that.
 
 # Rules
 
@@ -197,6 +199,127 @@ Z024: Line exceeds maximum length
 `--explain` prints the note that the code carries, with the settings your
 project overrides first. The note is markdown, so it reads the same in the
 terminal and on the [rule reference](rules/).
+
+# Language server
+
+`ziglint lsp` is an experimental language server. It speaks LSP over stdio,
+publishes ziglint's diagnostics, and offers the fixes the CLI already knows: a
+quick fix for each diagnostic, `source.fixAll.ziglint`, and
+`source.organizeImports.ziglint`. It does not format, complete, or navigate.
+zls keeps those jobs; run both servers for Zig.
+
+Diagnostics use the same module graph, type resolver, and `.ziglint.zon` scope
+as the CLI. The server lints `.zig` files in the configured paths and ignores
+`.zon` files. `source.fixAll.ziglint` leaves Z039 to the organize action.
+
+The server and its custom action kinds are experimental. They can change
+between 0.x releases. Run `ziglint lsp` with `ziglint` on `PATH`; the server
+runs `zig env` to find the standard library.
+
+## Zed
+
+The extension source is in
+[`editors/zed`](https://github.com/baskingspot/ziglint/tree/main/editors/zed).
+It is an experimental dev extension, not a published registry extension. Build
+it with `just zed-build`, then run `zed: install dev extension` and select
+`editors/zed`. The extension launches `ziglint lsp` from `PATH`; for a local
+build, set the path in Zed settings:
+
+```json
+{
+  "lsp": {
+    "ziglint": {
+      "binary": {
+        "path": "/absolute/path/to/ziglint",
+        "arguments": ["lsp"]
+      }
+    }
+  }
+}
+```
+
+Enable both servers and use only the ziglint action kinds:
+
+```json
+{
+  "languages": {
+    "Zig": {
+      "language_servers": ["zls", "ziglint"],
+      "code_actions_on_format": {
+        "source.fixAll.ziglint": true,
+        "source.organizeImports.ziglint": true
+      }
+    }
+  }
+}
+```
+
+Do not add generic `source.organizeImports`: zls's organizer and Z039 disagree,
+and the two would fight. The bundled subdirectory installs as a dev extension;
+publishing through Zed's extension registry may need a root extension repository
+later.
+
+## Neovim
+
+Neovim 0.11 starts both servers without an extension:
+
+```lua
+vim.lsp.config("ziglint", {
+  cmd = { "ziglint", "lsp" },
+  filetypes = { "zig" },
+  root_markers = { ".ziglint.zon", "build.zig.zon", ".git" },
+})
+
+vim.lsp.enable("ziglint")
+```
+
+Keep the zls setup you already use; `vim.lsp.enable({ "zls", "ziglint" })`
+enables both when zls is configured with `vim.lsp.config`. If `nvim-lspconfig`
+starts zls, keep that setup and add the ziglint config above.
+
+The server uses the `root_markers` root as its workspace root, so the
+`.ziglint.zon` paths resolve even when Neovim's current directory is elsewhere.
+The custom action kinds work through `vim.lsp.buf.code_action`.
+
+For organize imports before a write, request only the ziglint kind and apply
+the edit synchronously:
+
+```lua
+local function ziglint_action(kind)
+  local bufnr = vim.api.nvim_get_current_buf()
+  if #vim.lsp.get_clients({ bufnr = bufnr, name = "ziglint" }) == 0 then
+    return
+  end
+
+  local params = vim.lsp.util.make_range_params(bufnr, "utf-16")
+  params.context = { only = { kind }, diagnostics = {} }
+  local responses = vim.lsp.buf_request_sync(
+    bufnr,
+    "textDocument/codeAction",
+    params,
+    1000
+  )
+
+  for _, response in pairs(responses or {}) do
+    for _, action in ipairs(response.result or {}) do
+      if action.edit then
+        vim.lsp.util.apply_workspace_edit(action.edit, "utf-16")
+      end
+    end
+  end
+end
+
+vim.api.nvim_create_autocmd("BufWritePre", {
+  pattern = "*.zig",
+  callback = function()
+    ziglint_action("source.organizeImports.ziglint")
+  end,
+})
+```
+
+Use `source.fixAll.ziglint` for the same path when you want all fixes without
+Z039. Do not request generic `source.organizeImports`; zls's organizer will
+answer too.
 
 # Limits
 

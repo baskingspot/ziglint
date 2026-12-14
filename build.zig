@@ -15,6 +15,7 @@ pub fn build(b: *std.Build) void {
     // the primitives ziglint reaches for instead of writing its own.
     const stdx = b.dependency("stdx", .{ .target = target, .optimize = optimize });
     const cli = b.dependency("cli", .{ .target = target, .optimize = optimize });
+    const lsp_kit = b.dependency("lsp_kit", .{ .target = target, .optimize = optimize });
 
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -24,6 +25,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "stdx", .module = stdx.module("stdx") },
             .{ .name = "cli", .module = cli.module("cli") },
+            .{ .name = "lsp", .module = lsp_kit.module("lsp") },
         },
     });
 
@@ -57,6 +59,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "stdx", .module = stdx.module("stdx") },
             .{ .name = "cli", .module = cli.module("cli") },
+            .{ .name = "lsp", .module = lsp_kit.module("lsp") },
         },
     });
     test_mod.addOptions("build_options", options);

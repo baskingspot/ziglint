@@ -19,6 +19,27 @@ test-safe:
 [group("ci")]
 check: test test-safe
 
+[doc("Build the experimental Zed extension WASM. Uses a temporary rustup toolchain and the wasm32-wasip1 target; network access is required")]
+[group("editors")]
+zed-build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rustup_home="${TMPDIR:-/tmp}/ziglint-rustup"
+    cargo_home="${TMPDIR:-/tmp}/ziglint-cargo"
+    nix shell nixpkgs#rustup -c env RUSTUP_HOME="$rustup_home" CARGO_HOME="$cargo_home" sh -c '
+        set -euo pipefail
+        rustup toolchain install stable --profile minimal --target wasm32-wasip1
+        cd editors/zed
+        rustup run stable cargo build --release --target wasm32-wasip1
+        cp target/wasm32-wasip1/release/ziglint_zed.wasm extension.wasm
+    '
+
+[doc("Smoke-test the language server over stdio: initialize, diagnostics, code actions, .zon and scope filters, shutdown")]
+[group("test")]
+lsp-smoke:
+    zig build -Doptimize=fast
+    python3 tools/lsp_smoke.py zig-out/bin/ziglint
+
 [doc("Run this tree's ziglint. Arguments pass through: `just ziglint --explain Z024`, `just ziglint src`")]
 [group("dev")]
 ziglint *ARGS:
@@ -101,6 +122,6 @@ release VERSION:
     git tag -s "v{{ VERSION }}" -m "v{{ VERSION }}"
     git push origin "v{{ VERSION }}"
 
-[doc("Everything CI runs: the gate, the Nix package, the cross-target compile, the lint, and the docs build")]
+[doc("Everything CI runs: the gate, the Nix package, the cross-target compile, the lint, the language-server smoke test, and the docs build")]
 [group("ci")]
-ci: check package build-targets lint doc
+ci: check package build-targets lint lsp-smoke doc
