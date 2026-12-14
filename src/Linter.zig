@@ -4202,11 +4202,13 @@ fn checkRedundantType(self: *Linter, node: Ast.Node.Index, check_field_access: b
         const lhs_name = self.tree.tokenSlice(self.tree.nodeMainToken(lhs));
         if (!isPascalCase(lhs_name)) return;
 
-        // Skip error sets - explicit Error.X is often preferred for clarity
+        // A type-qualified value is only redundant when the value is an enum
+        // literal. A struct namespace can also hold integer constants, and
+        // `.field` cannot name those. With no semantic resolver, keep the old
+        // syntactic check for standalone unit tests.
         if (self.type_resolver) |resolver| {
             if (self.module_path) |mod_path| {
-                const lhs_type = resolver.typeOf(mod_path, lhs);
-                if (lhs_type == .error_set) return;
+                if (!resolver.isEnumType(mod_path, lhs)) return;
             }
         }
 
@@ -6238,6 +6240,36 @@ test "Z010: allow field access on non-type (self.field)" {
     for (linter.diagnostics.items) |d| {
         try testing.expect(d.rule != rules.Rule.Z010);
     }
+}
+
+test "Z010: only enum values, not struct integer constants" {
+    const source =
+        \\const Ssa = struct {
+        \\    pub const no_tie: u32 = 0;
+        \\};
+        \\const Mode = enum { fast, slow };
+        \\pub fn limit() u32 {
+        \\    return Ssa.no_tie;
+        \\}
+        \\pub fn mode() Mode {
+        \\    return Mode.fast;
+        \\}
+    ;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+
+    var linter: Linter = .initWithSemantics(testing.allocator, source, path, &resolver, path, null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z010));
 }
 
 test "Z011: detect deprecated method call" {

@@ -5,6 +5,15 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-14
+
+### Fixed
+
+- Z037 treats a `pub inline fn` as public. It no longer reports a public inline
+  function as an unused private declaration.
+- Z010 only suggests anonymous enum syntax for enum values. A struct namespace
+  that holds integer constants keeps the explicit path.
+
 ## [0.10.1] - 2026-12-14
 
 ### Fixed

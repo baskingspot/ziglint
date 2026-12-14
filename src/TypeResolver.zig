@@ -368,6 +368,24 @@ pub fn isContainerLevelDecl(self: *TypeResolver, receiver_type: TypeInfo, field_
     }
 }
 
+/// True when `node` names a user-defined enum type.
+pub fn isEnumType(self: *TypeResolver, module_path: []const u8, node: Ast.Node.Index) bool {
+    return switch (self.typeOf(module_path, node)) {
+        .user_type => |u| self.isEnumDecl(u.module_path, u.name),
+        else => false,
+    };
+}
+
+fn isEnumDecl(self: *TypeResolver, module_path: []const u8, type_name: []const u8) bool {
+    const mod = self.graph.getModule(module_path) orelse return false;
+    const tree = &mod.tree;
+    const type_node = self.findTypeDecl(tree, type_name) orelse return false;
+    if (!isContainerDecl(tree.nodeTag(type_node))) return false;
+    var buf: [2]Ast.Node.Index = undefined;
+    const container = tree.fullContainerDecl(&buf, type_node) orelse return false;
+    return std.mem.eql(u8, tree.tokenSlice(container.ast.main_token), "enum");
+}
+
 fn isDeclInContainer(self: *TypeResolver, tree: *const Ast, type_name: []const u8, decl_name: []const u8) bool {
     const type_node = self.findTypeDecl(tree, type_name) orelse return false;
     if (!isContainerDecl(tree.nodeTag(type_node))) return false;
