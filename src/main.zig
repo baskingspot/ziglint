@@ -14,6 +14,7 @@ const FileConfig = @import("Config.zig");
 const explain = @import("explain.zig");
 const fixer = @import("fixer.zig");
 const Linter = @import("Linter.zig");
+const lsp_server = @import("lsp.zig");
 const ModuleGraph = @import("ModuleGraph.zig");
 const rule_docs = @import("rule_docs.zig");
 const rules = @import("rules.zig");
@@ -35,6 +36,8 @@ pub const Config = struct {
     /// `ziglint fmt`: sort imports and run `zig fmt`. With `stdin`, the buffer
     /// comes from stdin and the result goes to stdout.
     format: bool = false,
+    /// `ziglint lsp`: run the language server on stdin/stdout.
+    lsp: bool = false,
     stdin: bool = false,
     /// With `fmt`, list files that would change; do not write.
     check: bool = false,
@@ -68,6 +71,11 @@ pub fn main(init: std.process.Init) !u8 {
     // Load config file from first CLI path (or current directory)
     const start_path = if (config.paths.len > 0) config.paths[0] else null;
     config.file_config = FileConfig.load(allocator, io, start_path) catch .{};
+
+    if (config.lsp) {
+        try lsp_server.run(init.gpa, io);
+        return 0;
+    }
 
     if (config.format) {
         if (!config.stdin) resolvePaths(&config);
@@ -180,6 +188,8 @@ fn parseArgs(allocator: Allocator, args: *cli.Args, writer: *Io.Writer) !Config 
             if (!seen_fmt and !config.format and std.mem.eql(u8, path, "fmt")) {
                 config.format = true;
                 seen_fmt = true;
+            } else if (!config.lsp and std.mem.eql(u8, path, "lsp")) {
+                config.lsp = true;
             } else {
                 try paths.append(allocator, path);
             }
@@ -1153,6 +1163,7 @@ fn printUsage(writer: *Io.Writer) !void {
         \\
         \\Commands:
         \\  fmt                   Format imports and layout. Paths default like lint.
+        \\  lsp                   Run the language server on stdin/stdout.
         \\
         \\Options:
         \\  --explain <rule>      Print documentation for a rule (e.g., Z024).
@@ -1184,6 +1195,7 @@ test {
     _ = ModuleGraph;
     _ = FileConfig;
     _ = fixer;
+    _ = lsp_server;
     _ = @import("rules.zig");
     _ = @import("doc_comments.zig");
     _ = @import("TypeResolver.zig");

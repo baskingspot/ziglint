@@ -1,0 +1,600 @@
+//! A language server for ziglint.
+//!
+//! This server is an add-on to zls, not a replacement. It publishes ziglint
+//! diagnostics and offers the fixes ziglint already knows how to compute:
+//! a quick fix per diagnostic, a fix-all action, and import organization.
+//! It never formats the whole document and never implements completion,
+//! navigation, or symbols.
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+const Ast = std.zig.Ast;
+const builtin = @import("builtin");
+const version = @import("build_options").version;
+
+const protocol = @import("lsp");
+
+const Config = @import("Config.zig");
+const fixer = @import("fixer.zig");
+const Linter = @import("Linter.zig");
+
+const Document = struct {
+    allocator: Allocator,
+    uri: []u8,
+    path: []u8,
+    text: [:0]u8,
+    version: i32,
+    config_arena: std.heap.ArenaAllocator,
+    config: Config,
+
+    fn init(allocator: Allocator, io: Io, uri: []const u8, text: []const u8, version_number: i32, path: []const u8) !*Document {
+        const self = try allocator.create(Document);
+        errdefer allocator.destroy(self);
+
+        const uri_copy = try allocator.dupe(u8, uri);
+        errdefer allocator.free(uri_copy);
+
+        const path_copy = try allocator.dupe(u8, path);
+        errdefer allocator.free(path_copy);
+
+        const text_copy = try allocator.dupeSentinel(u8, text, 0);
+        errdefer allocator.free(text_copy);
+
+        var config_arena: std.heap.ArenaAllocator = .init(allocator);
+        errdefer config_arena.deinit();
+
+        const config = if (path.len == 0)
+            Config{}
+        else
+            Config.load(config_arena.allocator(), io, path) catch Config{};
+
+        self.* = .{
+            .allocator = allocator,
+            .uri = uri_copy,
+            .path = path_copy,
+            .text = text_copy,
+            .version = version_number,
+            .config_arena = config_arena,
+            .config = config,
+        };
+        return self;
+    }
+
+    fn deinit(self: *Document) void {
+        const allocator = self.allocator;
+        self.config_arena.deinit();
+        allocator.free(self.text);
+        allocator.free(self.path);
+        allocator.free(self.uri);
+        allocator.destroy(self);
+    }
+
+    fn replaceText(self: *Document, text: []const u8) !void {
+        const replacement = try self.allocator.dupeSentinel(u8, text, 0);
+        self.allocator.free(self.text);
+        self.text = replacement;
+    }
+};
+
+pub const Handler = struct {
+    allocator: Allocator,
+    io: Io,
+    transport: *protocol.Transport,
+    documents: std.StringHashMapUnmanaged(*Document),
+    offset_encoding: protocol.offsets.Encoding,
+
+    pub fn init(allocator: Allocator, io: Io, transport: *protocol.Transport) Handler {
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .transport = transport,
+            .documents = .empty,
+            .offset_encoding = .@"utf-16",
+        };
+    }
+
+    pub fn deinit(self: *Handler) void {
+        var it = self.documents.iterator();
+        while (it.next()) |entry| entry.value_ptr.*.deinit();
+        self.documents.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn initialize(
+        self: *Handler,
+        _: Allocator,
+        params: protocol.types.InitializeParams,
+    ) protocol.types.InitializeResult {
+        if (params.capabilities.general) |general| {
+            if (general.positionEncodings) |encodings| {
+                for (encodings) |encoding| {
+                    self.offset_encoding = switch (encoding) {
+                        .@"utf-8" => .@"utf-8",
+                        .@"utf-16" => .@"utf-16",
+                        .@"utf-32" => .@"utf-32",
+                        .custom_value => continue,
+                    };
+                    break;
+                }
+            }
+        }
+
+        const capabilities: protocol.types.ServerCapabilities = .{
+            .positionEncoding = switch (self.offset_encoding) {
+                .@"utf-8" => .@"utf-8",
+                .@"utf-16" => .@"utf-16",
+                .@"utf-32" => .@"utf-32",
+            },
+            .textDocumentSync = .{
+                .text_document_sync_options = .{
+                    .openClose = true,
+                    .change = .Full,
+                },
+            },
+            .codeActionProvider = .{
+                .code_action_options = .{
+                    .codeActionKinds = &.{
+                        .quickfix,
+                        .@"source.fixAll",
+                        .{ .custom_value = "source.fixAll.ziglint" },
+                        .@"source.organizeImports",
+                        .{ .custom_value = "source.organizeImports.ziglint" },
+                    },
+                },
+            },
+        };
+
+        if (builtin.mode == .debug) {
+            protocol.basic_server.validateServerCapabilities(Handler, capabilities);
+        }
+
+        return .{
+            .capabilities = capabilities,
+            .serverInfo = .{
+                .name = "ziglint",
+                .version = version,
+            },
+        };
+    }
+
+    pub fn initialized(
+        _: *Handler,
+        _: Allocator,
+        _: protocol.types.InitializedParams,
+    ) void {}
+
+    pub fn shutdown(
+        _: *Handler,
+        _: Allocator,
+        _: void,
+    ) ?void {
+        return null;
+    }
+
+    pub fn exit(
+        _: *Handler,
+        _: Allocator,
+        _: void,
+    ) void {}
+
+    pub fn onResponse(
+        _: *Handler,
+        _: Allocator,
+        _: protocol.JsonRPCMessage.Response,
+    ) void {}
+
+    pub fn @"textDocument/didOpen"(
+        self: *Handler,
+        arena: Allocator,
+        params: protocol.types.TextDocument.DidOpenParams,
+    ) !void {
+        const item = params.textDocument;
+        const path = try uriToPath(arena, item.uri) orelse "";
+
+        const document = try Document.init(self.allocator, self.io, item.uri, item.text, item.version, path);
+        errdefer document.deinit();
+
+        if (self.documents.fetchRemove(item.uri)) |old| {
+            old.value.deinit();
+        }
+        try self.documents.put(self.allocator, document.uri, document);
+
+        try self.publish(arena, document);
+    }
+
+    pub fn @"textDocument/didChange"(
+        self: *Handler,
+        arena: Allocator,
+        params: protocol.types.TextDocument.DidChangeParams,
+    ) !void {
+        const document = self.documents.get(params.textDocument.uri) orelse return;
+
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(self.allocator);
+        try text.appendSlice(self.allocator, document.text);
+
+        for (params.contentChanges) |change| {
+            switch (change) {
+                .text_document_content_change_whole_document => |whole| {
+                    text.clearRetainingCapacity();
+                    try text.appendSlice(self.allocator, whole.text);
+                },
+                .text_document_content_change_partial => |partial| {
+                    const loc = protocol.offsets.rangeToLoc(text.items, partial.range, self.offset_encoding);
+                    try text.replaceRange(self.allocator, loc.start, loc.end - loc.start, partial.text);
+                },
+            }
+        }
+
+        try document.replaceText(text.items);
+        document.version = params.textDocument.version;
+        try self.publish(arena, document);
+    }
+
+    pub fn @"textDocument/didClose"(
+        self: *Handler,
+        arena: Allocator,
+        params: protocol.types.TextDocument.DidCloseParams,
+    ) !void {
+        const entry = self.documents.fetchRemove(params.textDocument.uri) orelse return;
+        const document = entry.value;
+
+        try self.transport.writeNotification(
+            self.io,
+            self.allocator,
+            "textDocument/publishDiagnostics",
+            protocol.types.publish_diagnostics.Params,
+            .{
+                .uri = document.uri,
+                .version = document.version,
+                .diagnostics = &.{},
+            },
+            .{ .emit_null_optional_fields = false },
+        );
+        _ = arena;
+
+        document.deinit();
+    }
+
+    pub fn @"textDocument/codeAction"(
+        self: *Handler,
+        arena: Allocator,
+        params: protocol.types.CodeAction.Params,
+    ) !?[]const protocol.types.CodeAction.Result {
+        const document = self.documents.get(params.textDocument.uri) orelse return null;
+
+        var actions: std.ArrayList(protocol.types.CodeAction.Result) = .empty;
+
+        if (requestedKind(
+            params.context.only,
+            .@"source.organizeImports",
+            .{ .custom_value = "source.organizeImports.ziglint" },
+        )) |kind| {
+            if (try self.organizeImports(arena, document)) |edit| {
+                try actions.append(arena, .{ .code_action = .{
+                    .title = "Organize imports",
+                    .kind = kind,
+                    .edit = edit,
+                    .isPreferred = true,
+                } });
+            }
+        }
+
+        if (requestedKind(
+            params.context.only,
+            .@"source.fixAll",
+            .{ .custom_value = "source.fixAll.ziglint" },
+        )) |kind| {
+            if (try self.fixAll(arena, document)) |edit| {
+                try actions.append(arena, .{ .code_action = .{
+                    .title = "Fix all ziglint issues",
+                    .kind = kind,
+                    .edit = edit,
+                    .isPreferred = true,
+                } });
+            }
+        }
+
+        if (allowsKind(params.context.only, .quickfix)) {
+            try self.quickFixes(arena, document, params.range, &actions);
+        }
+
+        const result = try actions.toOwnedSlice(arena);
+        return if (result.len == 0) null else result;
+    }
+
+    fn publish(self: *Handler, arena: Allocator, document: *Document) !void {
+        var linter: Linter = .init(arena, document.text, document.path, &document.config);
+        defer linter.deinit();
+        linter.io = self.io;
+        linter.lint();
+
+        var diagnostics: std.ArrayList(protocol.types.Diagnostic) = .empty;
+        for (linter.diagnostics.items) |diagnostic| {
+            if (!document.config.isRuleEnabled(diagnostic.rule)) continue;
+            const code = diagnostic.rule.code();
+            const href_code = try arena.alloc(u8, code.len);
+            for (code, 0..) |c, i| href_code[i] = std.ascii.toLower(c);
+            try diagnostics.append(arena, .{
+                .range = diagnosticRange(document.text, diagnostic.line, diagnostic.column, self.offset_encoding),
+                .severity = .Warning,
+                .code = .{ .string = diagnostic.rule.code() },
+                .codeDescription = .{
+                    .href = try arena.print(
+                        "https://baskingspot.dev/ziglint/rules/{s}/",
+                        .{href_code},
+                    ),
+                },
+                .source = "ziglint",
+                .message = .{ .string = try diagnosticMessage(arena, diagnostic) },
+            });
+        }
+
+        try self.transport.writeNotification(
+            self.io,
+            self.allocator,
+            "textDocument/publishDiagnostics",
+            protocol.types.publish_diagnostics.Params,
+            .{
+                .uri = document.uri,
+                .version = document.version,
+                .diagnostics = diagnostics.items,
+            },
+            .{ .emit_null_optional_fields = false },
+        );
+    }
+
+    fn organizeImports(self: *Handler, arena: Allocator, document: *Document) !?protocol.types.WorkspaceEdit {
+        if (!document.config.isRuleEnabled(.Z039)) return null;
+
+        var config = Config.onlyRule(.Z039);
+        var stats: fixer.Stats = .{};
+        const fixed = try fixer.fixSource(arena, document.text, .{ .config = &config }, &stats);
+        const text = fixed orelse return null;
+        if (std.mem.eql(u8, text, document.text)) return null;
+        const edit = try self.fullEdit(arena, document, text);
+        return edit;
+    }
+
+    fn fixAll(self: *Handler, arena: Allocator, document: *Document) !?protocol.types.WorkspaceEdit {
+        var config = document.config;
+        config.setRuleEnabled(.Z039, false);
+
+        var stats: fixer.Stats = .{};
+        const fixed = try fixer.fixSource(arena, document.text, .{ .config = &config }, &stats);
+        const text = fixed orelse return null;
+        if (std.mem.eql(u8, text, document.text)) return null;
+        const edit = try self.fullEdit(arena, document, text);
+        return edit;
+    }
+
+    fn quickFixes(
+        self: *Handler,
+        arena: Allocator,
+        document: *Document,
+        requested_range: protocol.types.Range,
+        actions: *std.ArrayList(protocol.types.CodeAction.Result),
+    ) !void {
+        var linter: Linter = .init(arena, document.text, document.path, &document.config);
+        defer linter.deinit();
+        linter.io = self.io;
+        linter.lint();
+
+        for (linter.diagnostics.items) |diagnostic| {
+            if (diagnostic.fixes.len == 0) continue;
+            if (!document.config.isRuleEnabled(diagnostic.rule)) continue;
+
+            const range = diagnosticRange(document.text, diagnostic.line, diagnostic.column, self.offset_encoding);
+            if (!rangesOverlap(range, requested_range)) continue;
+
+            const maybe_fixed = applyDiagnosticFixes(arena, document.text, diagnostic.fixes) catch continue;
+            const fixed = maybe_fixed orelse continue;
+            const edit = try self.fullEdit(arena, document, fixed);
+            try actions.append(arena, .{ .code_action = .{
+                .title = try arena.print("Apply {s} fix", .{diagnostic.rule.code()}),
+                .kind = .quickfix,
+                .edit = edit,
+                .isPreferred = true,
+            } });
+        }
+    }
+
+    fn fullEdit(self: *Handler, arena: Allocator, document: *Document, text: []const u8) !protocol.types.WorkspaceEdit {
+        const edits = try arena.alloc(protocol.types.TextEdit, 1);
+        edits[0] = .{
+            .range = .{
+                .start = .{ .line = 0, .character = 0 },
+                .end = protocol.offsets.indexToPosition(document.text, document.text.len, self.offset_encoding),
+            },
+            .newText = text,
+        };
+
+        var changes: std.json.ArrayHashMap([]const protocol.types.TextEdit) = .{};
+        try changes.map.put(arena, document.uri, edits);
+        return .{ .changes = changes };
+    }
+};
+
+pub fn run(allocator: Allocator, io: Io) !void {
+    var read_buffer: [4096]u8 = undefined;
+    var stdio: protocol.Transport.Stdio = .init(&read_buffer, Io.File.stdin(), Io.File.stdout());
+    var handler: Handler = .init(allocator, io, &stdio.transport);
+    defer handler.deinit();
+
+    try protocol.basic_server.run(io, allocator, &stdio.transport, &handler, std.log.err);
+}
+
+fn diagnosticMessage(allocator: Allocator, diagnostic: Linter.Diagnostic) ![]const u8 {
+    var writer: Io.Writer.Allocating = .init(allocator);
+    defer writer.deinit();
+    try diagnostic.rule.writeMessage(&writer.writer, diagnostic.context, false);
+    const message = try allocator.dupe(u8, writer.written());
+    return message;
+}
+
+fn diagnosticRange(text: []const u8, line: u32, column: u32, encoding: protocol.offsets.Encoding) protocol.types.Range {
+    const bounds = lineBounds(text, line -| 1);
+    const start_index = bounds.start + @min(@as(usize, column -| 1), bounds.end - bounds.start);
+    return .{
+        .start = protocol.offsets.indexToPosition(text, start_index, encoding),
+        .end = protocol.offsets.indexToPosition(text, bounds.end, encoding),
+    };
+}
+
+fn lineBounds(text: []const u8, line: u32) struct { start: usize, end: usize } {
+    var current: u32 = 0;
+    var start: usize = 0;
+
+    while (current < line) {
+        const newline = std.mem.findScalar(u8, text[start..], '\n') orelse
+            return .{ .start = text.len, .end = text.len };
+        start += newline + 1;
+        current += 1;
+    }
+
+    const relative_end = std.mem.findScalar(u8, text[start..], '\n') orelse text.len - start;
+    var end = start + relative_end;
+    if (end > start and text[end - 1] == '\r') end -= 1;
+    return .{ .start = start, .end = end };
+}
+
+fn rangesOverlap(a: protocol.types.Range, b: protocol.types.Range) bool {
+    return protocol.offsets.orderPosition(a.start, b.end) != .gt and
+        protocol.offsets.orderPosition(b.start, a.end) != .gt;
+}
+
+fn allowsKind(only: ?[]const protocol.types.CodeAction.Kind, kind: protocol.types.CodeAction.Kind) bool {
+    const requested = only orelse return true;
+    for (requested) |candidate| {
+        if (candidate.eql(kind)) return true;
+        switch (candidate) {
+            .source => switch (kind) {
+                .@"source.fixAll", .@"source.organizeImports" => return true,
+                else => {},
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Pick the kind the client asked for. The ziglint-specific kind lets an
+/// editor request only this server's action when zls offers a generic one
+/// with the same name.
+fn requestedKind(
+    only: ?[]const protocol.types.CodeAction.Kind,
+    generic: protocol.types.CodeAction.Kind,
+    custom: protocol.types.CodeAction.Kind,
+) ?protocol.types.CodeAction.Kind {
+    const requested = only orelse return custom;
+
+    var wants_generic = false;
+    for (requested) |candidate| {
+        if (candidate.eql(custom)) return custom;
+        if (candidate.eql(generic)) wants_generic = true;
+        switch (candidate) {
+            .source => wants_generic = true,
+            else => {},
+        }
+    }
+    return if (wants_generic) generic else null;
+}
+
+fn applyDiagnosticFixes(allocator: Allocator, source: [:0]const u8, fixes: []const Linter.Fix) !?[:0]u8 {
+    if (fixes.len == 0) return null;
+
+    const sorted = try allocator.dupe(Linter.Fix, fixes);
+    std.mem.sort(Linter.Fix, sorted, {}, fixLessThan);
+
+    var result: std.ArrayList(u8) = .empty;
+    var cursor: usize = 0;
+    for (sorted) |fix| {
+        const start = @min(@as(usize, fix.start), source.len);
+        const end = @min(@as(usize, fix.end), source.len);
+        if (start < cursor or end < start) continue;
+        try result.appendSlice(allocator, source[cursor..start]);
+        try result.appendSlice(allocator, fix.replacement);
+        cursor = end;
+    }
+    try result.appendSlice(allocator, source[cursor..]);
+
+    if (std.mem.eql(u8, result.items, source)) return null;
+
+    const fixed = try result.toOwnedSliceSentinel(allocator, 0);
+    var tree = Ast.parse(allocator, fixed, .{}) catch {
+        allocator.free(fixed);
+        return null;
+    };
+    defer tree.deinit(allocator);
+    if (tree.errors.len != 0) {
+        allocator.free(fixed);
+        return null;
+    }
+    return fixed;
+}
+
+fn fixLessThan(_: void, a: Linter.Fix, b: Linter.Fix) bool {
+    if (a.start != b.start) return a.start < b.start;
+    return a.end < b.end;
+}
+
+fn uriToPath(allocator: Allocator, uri: []const u8) !?[]u8 {
+    const prefix = "file://";
+    if (!std.mem.startsWith(u8, uri, prefix)) return null;
+
+    var path: std.ArrayList(u8) = .empty;
+    var index: usize = prefix.len;
+    while (index < uri.len) {
+        if (uri[index] == '%' and index + 2 < uri.len) {
+            const high = std.fmt.charToDigit(uri[index + 1], 16) catch {
+                try path.append(allocator, uri[index]);
+                index += 1;
+                continue;
+            };
+            const low = std.fmt.charToDigit(uri[index + 2], 16) catch {
+                try path.append(allocator, uri[index]);
+                index += 1;
+                continue;
+            };
+            try path.append(allocator, @intCast(high * 16 + low));
+            index += 3;
+            continue;
+        }
+        try path.append(allocator, uri[index]);
+        index += 1;
+    }
+
+    const result = try path.toOwnedSlice(allocator);
+    return result;
+}
+
+test "uriToPath decodes a file URI" {
+    const path = try uriToPath(testing.allocator, "file:///tmp/a%20b.zig");
+    defer testing.allocator.free(path.?);
+    try testing.expectEqualStrings("/tmp/a b.zig", path.?);
+}
+
+test "uriToPath rejects a non-file URI" {
+    try testing.expect((try uriToPath(testing.allocator, "untitled:foo")) == null);
+}
+
+test "lineBounds returns the requested line" {
+    const bounds = lineBounds("one\r\ntwo\nthree", 1);
+    try testing.expectEqualStrings("two", "one\r\ntwo\nthree"[bounds.start..bounds.end]);
+}
+
+test "diagnosticRange uses UTF-16 positions" {
+    const text = "const x = \"😀\"; const Foo = @import(\"foo\");\n";
+    const range = diagnosticRange(text, 1, 25, .@"utf-16");
+    try testing.expectEqual(22, range.start.character);
+    try testing.expectEqual(43, range.end.character);
+}
+
+test "requestedKind prefers the ziglint action" {
+    const custom: protocol.types.CodeAction.Kind = .{ .custom_value = "source.organizeImports.ziglint" };
+    const generic: protocol.types.CodeAction.Kind = .@"source.organizeImports";
+    const selected = requestedKind(&.{custom}, generic, custom).?;
+    try testing.expect(selected.eql(custom));
+}
