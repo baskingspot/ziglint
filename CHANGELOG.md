@@ -5,6 +5,12 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+### Fixed
+
+- Z039 keeps a top-level declaration that appears before the import block
+  below it. Import aliases move with the block, so a file-as-struct
+  `const Name = @This();` no longer splits the imports.
+
 ## [0.11.0] - 2026-12-14
 
 ### Added
