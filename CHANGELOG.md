@@ -5,6 +5,8 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-14
+
 ### Changed
 
 - **Breaking:** Z039 is on by default. A tree upgrading to 0.10 reports
