@@ -4,7 +4,6 @@
         "build.zig",
     },
     .rules = .{
-        // needs to be very wiiiiiide for now
-        .Z024 = .{ .max_length = 255 },
+        .Z024 = .{ .max_length = 100 },
     },
 }

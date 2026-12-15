@@ -108,7 +108,12 @@ pub const TypeInfo = union(enum) {
         len: ?usize,
     };
 
-    pub fn format(self: TypeInfo, comptime _: []const u8, _: std.fmt.FormatOptions, writer: anytype) !void {
+    pub fn format(
+        self: TypeInfo,
+        comptime _: []const u8,
+        _: std.fmt.FormatOptions,
+        writer: anytype,
+    ) !void {
         switch (self) {
             .primitive => |p| try writer.print("{s}", .{@tagName(p)}),
             .std_type => |s| try writer.print("std.{s}", .{s.path}),
@@ -200,7 +205,11 @@ pub fn typeOf(self: *TypeResolver, module_path: []const u8, node: Ast.Node.Index
 /// Finds a method definition given a receiver type and method name.
 /// For user_type, looks up the method in the type's module.
 /// For std_type, resolves the path through stdlib imports to find the type.
-pub fn findMethodDef(self: *TypeResolver, receiver_type: TypeInfo, method_name: []const u8) ?MethodDef {
+pub fn findMethodDef(
+    self: *TypeResolver,
+    receiver_type: TypeInfo,
+    method_name: []const u8,
+) ?MethodDef {
     // `self: *Foo` is the usual receiver shape, and pointers and optionals are
     // transparent for method lookup. Without the unwrap, `b.lazyDependency`
     // (receiver `*std.Build`) answered nothing.
@@ -226,7 +235,11 @@ pub fn findMethodDef(self: *TypeResolver, receiver_type: TypeInfo, method_name: 
 
 /// Finds a function definition by name in the given module.
 /// Handles both direct function declarations and const aliases to functions.
-pub fn findFnInCurrentModule(self: *TypeResolver, module_path: []const u8, fn_name: []const u8) ?MethodDef {
+pub fn findFnInCurrentModule(
+    self: *TypeResolver,
+    module_path: []const u8,
+    fn_name: []const u8,
+) ?MethodDef {
     return self.findMethodInFileAsStruct(module_path, fn_name);
 }
 
@@ -235,7 +248,10 @@ pub fn findFnInCurrentModule(self: *TypeResolver, module_path: []const u8, fn_na
 pub fn findStdlibDecl(self: *TypeResolver, path: []const u8, name: []const u8) ?MethodDef {
     const lib_path = self.graph.zig_lib_path orelse return null;
 
-    const std_path = Io.Dir.path.join(self.allocator, &.{ lib_path, "std", "std.zig" }) catch return null;
+    const std_path = Io.Dir.path.join(
+        self.allocator,
+        &.{ lib_path, "std", "std.zig" },
+    ) catch return null;
     defer self.allocator.free(std_path);
 
     // For empty path, look directly in std.zig
@@ -280,7 +296,11 @@ pub fn findStdlibDecl(self: *TypeResolver, path: []const u8, name: []const u8) ?
 /// `findFnInCurrentModule` follows aliases between local declarations, but
 /// cannot follow `const copy = std.mem.copyBackwards;` because the target
 /// lives in the stdlib. Returns null when the name is not such an alias.
-pub fn findStdlibAliasDecl(self: *TypeResolver, module_path: []const u8, name: []const u8) ?MethodDef {
+pub fn findStdlibAliasDecl(
+    self: *TypeResolver,
+    module_path: []const u8,
+    name: []const u8,
+) ?MethodDef {
     self.graph.addModulePublic(module_path);
     const mod = self.graph.getModule(module_path) orelse return null;
     const tree = &mod.tree;
@@ -311,7 +331,12 @@ pub fn findStdlibAliasDecl(self: *TypeResolver, module_path: []const u8, name: [
 }
 
 /// Finds a declaration node by name without following aliases.
-fn findDeclNodeByName(self: *TypeResolver, tree: *const Ast, name: []const u8, module_path: []const u8) ?MethodDef {
+fn findDeclNodeByName(
+    self: *TypeResolver,
+    tree: *const Ast,
+    name: []const u8,
+    module_path: []const u8,
+) ?MethodDef {
     _ = self;
     for (tree.rootDecls()) |decl| {
         const tag = tree.nodeTag(decl);
@@ -358,7 +383,11 @@ pub fn isTypeRef(self: *TypeResolver, module_path: []const u8, node: Ast.Node.In
 
 /// Returns true if field_name is a container-level declaration (const, non-method fn)
 /// in the given type, rather than a struct field.
-pub fn isContainerLevelDecl(self: *TypeResolver, receiver_type: TypeInfo, field_name: []const u8) bool {
+pub fn isContainerLevelDecl(
+    self: *TypeResolver,
+    receiver_type: TypeInfo,
+    field_name: []const u8,
+) bool {
     switch (receiver_type) {
         .user_type => |u| {
             const mod = self.graph.getModule(u.module_path) orelse return false;
@@ -386,7 +415,12 @@ fn isEnumDecl(self: *TypeResolver, module_path: []const u8, type_name: []const u
     return std.mem.eql(u8, tree.tokenSlice(container.ast.main_token), "enum");
 }
 
-fn isDeclInContainer(self: *TypeResolver, tree: *const Ast, type_name: []const u8, decl_name: []const u8) bool {
+fn isDeclInContainer(
+    self: *TypeResolver,
+    tree: *const Ast,
+    type_name: []const u8,
+    decl_name: []const u8,
+) bool {
     const type_node = self.findTypeDecl(tree, type_name) orelse return false;
     if (!isContainerDecl(tree.nodeTag(type_node))) return false;
 
@@ -422,7 +456,11 @@ fn fnHasReceiver(tree: *const Ast, fn_proto: Ast.full.FnProto, container_name: [
 
 fn isReceiverType(tree: *const Ast, node: Ast.Node.Index, container_name: []const u8) bool {
     return switch (tree.nodeTag(node)) {
-        .builtin_call_two, .builtin_call_two_comma => std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@This"),
+        .builtin_call_two, .builtin_call_two_comma => std.mem.eql(
+            u8,
+            tree.tokenSlice(tree.nodeMainToken(node)),
+            "@This",
+        ),
         .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => blk: {
             const ptr_type = tree.fullPtrType(node) orelse break :blk false;
             break :blk isReceiverType(tree, ptr_type.ast.child_type, container_name);
@@ -441,7 +479,10 @@ fn findMethodInStdlib(self: *TypeResolver, path: []const u8, method_name: []cons
     const lib_path = self.graph.zig_lib_path orelse return null;
 
     // Start at std.zig (lib_dir/std/std.zig)
-    const std_path = Io.Dir.path.join(self.allocator, &.{ lib_path, "std", "std.zig" }) catch return null;
+    const std_path = Io.Dir.path.join(
+        self.allocator,
+        &.{ lib_path, "std", "std.zig" },
+    ) catch return null;
     defer self.allocator.free(std_path);
 
     // For empty path (direct std.X access), look in std.zig directly
@@ -498,7 +539,12 @@ const DeclResult = union(enum) {
 };
 
 /// Finds a declaration in a module and returns either an import path or type node.
-fn findDeclInModule(self: *TypeResolver, tree: *const Ast, name: []const u8, module_path: []const u8) ?DeclResult {
+fn findDeclInModule(
+    self: *TypeResolver,
+    tree: *const Ast,
+    name: []const u8,
+    module_path: []const u8,
+) ?DeclResult {
     for (tree.rootDecls()) |decl_node| {
         const decl_tag = tree.nodeTag(decl_node);
         switch (decl_tag) {
@@ -527,8 +573,15 @@ fn findDeclInModule(self: *TypeResolver, tree: *const Ast, name: []const u8, mod
                         const import_str = raw_path[1 .. raw_path.len - 1];
                         if (std.mem.endsWith(u8, import_str, ".zig")) {
                             const module_dir = Io.Dir.path.dirname(module_path) orelse ".";
-                            const resolved = Io.Dir.path.join(self.allocator, &.{ module_dir, import_str }) catch continue;
-                            const canonical = Io.Dir.cwd().realPathFileAlloc(self.graph.io, resolved, self.allocator) catch {
+                            const resolved = Io.Dir.path.join(
+                                self.allocator,
+                                &.{ module_dir, import_str },
+                            ) catch continue;
+                            const canonical = Io.Dir.cwd().realPathFileAlloc(
+                                self.graph.io,
+                                resolved,
+                                self.allocator,
+                            ) catch {
                                 self.allocator.free(resolved);
                                 continue;
                             };
@@ -555,7 +608,12 @@ fn findDeclInModule(self: *TypeResolver, tree: *const Ast, name: []const u8, mod
     return null;
 }
 
-fn findMethodInModule(self: *TypeResolver, module_path: []const u8, type_name: []const u8, method_name: []const u8) ?MethodDef {
+fn findMethodInModule(
+    self: *TypeResolver,
+    module_path: []const u8,
+    type_name: []const u8,
+    method_name: []const u8,
+) ?MethodDef {
     self.graph.addModulePublic(module_path);
     const mod = self.graph.getModule(module_path) orelse return null;
     const tree = &mod.tree;
@@ -568,7 +626,11 @@ fn findMethodInModule(self: *TypeResolver, module_path: []const u8, type_name: [
 }
 
 /// For file-as-struct modules (like fs/File.zig), look for methods in root declarations.
-fn findMethodInFileAsStruct(self: *TypeResolver, module_path: []const u8, method_name: []const u8) ?MethodDef {
+fn findMethodInFileAsStruct(
+    self: *TypeResolver,
+    module_path: []const u8,
+    method_name: []const u8,
+) ?MethodDef {
     self.graph.addModulePublic(module_path);
     const mod = self.graph.getModule(module_path) orelse return null;
     const tree = &mod.tree;
@@ -647,7 +709,13 @@ fn findTypeDecl(self: *TypeResolver, tree: *const Ast, type_name: []const u8) ?A
     return null;
 }
 
-fn findMethodInType(self: *TypeResolver, tree: *const Ast, type_node: Ast.Node.Index, method_name: []const u8, module_path: []const u8) ?MethodDef {
+fn findMethodInType(
+    self: *TypeResolver,
+    tree: *const Ast,
+    type_node: Ast.Node.Index,
+    method_name: []const u8,
+    module_path: []const u8,
+) ?MethodDef {
     _ = self;
 
     const tag = tree.nodeTag(type_node);
@@ -699,22 +767,61 @@ fn findMethodInType(self: *TypeResolver, tree: *const Ast, type_node: Ast.Node.I
     return null;
 }
 
-fn resolveNodeType(self: *TypeResolver, tree: *const Ast, node: Ast.Node.Index, module_path: []const u8) TypeInfo {
+fn resolveNodeType(
+    self: *TypeResolver,
+    tree: *const Ast,
+    node: Ast.Node.Index,
+    module_path: []const u8,
+) TypeInfo {
     const tag = tree.nodeTag(node);
 
     return switch (tag) {
         .identifier => self.resolveIdentifier(tree, node, module_path),
         .field_access => self.resolveFieldAccess(tree, node, module_path),
-        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => self.resolveBuiltinCall(tree, node, module_path),
-        .call_one, .call_one_comma, .call, .call_comma => self.resolveFunctionCall(tree, node, module_path),
+        .builtin_call_two,
+        .builtin_call_two_comma,
+        .builtin_call,
+        .builtin_call_comma,
+        => self.resolveBuiltinCall(
+            tree,
+            node,
+            module_path,
+        ),
+        .call_one, .call_one_comma, .call, .call_comma => self.resolveFunctionCall(
+            tree,
+            node,
+            module_path,
+        ),
         .number_literal => self.resolveNumberLiteral(tree, node),
-        .string_literal, .multiline_string_literal => .{ .slice = .{ .child = &.{ .primitive = .u8 } } },
+        .string_literal, .multiline_string_literal => .{
+            .slice = .{ .child = &.{ .primitive = .u8 } },
+        },
         .char_literal => .{ .primitive = .u8 },
         .unreachable_literal => .{ .primitive = .noreturn },
-        .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => self.resolveVarDecl(tree, node, module_path),
+        .simple_var_decl,
+        .aligned_var_decl,
+        .local_var_decl,
+        .global_var_decl,
+        => self.resolveVarDecl(
+            tree,
+            node,
+            module_path,
+        ),
         .fn_decl => self.resolveFnDecl(tree, node, module_path),
-        .optional_type => .{ .optional = .{ .child = self.ownType(self.resolveNodeType(tree, tree.nodeData(node).node, module_path)) } },
-        .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => self.resolvePtrType(tree, node, module_path),
+        .optional_type => .{ .optional = .{ .child = self.ownType(self.resolveNodeType(
+            tree,
+            tree.nodeData(node).node,
+            module_path,
+        )) } },
+        .ptr_type_aligned,
+        .ptr_type_sentinel,
+        .ptr_type,
+        .ptr_type_bit_range,
+        => self.resolvePtrType(
+            tree,
+            node,
+            module_path,
+        ),
         .error_union => .{ .error_union = .{ .payload = null } },
         .error_set_decl, .merge_error_sets => .error_set,
         .array_type, .array_type_sentinel => .{ .array = .{ .child = null, .len = null } },
@@ -722,7 +829,12 @@ fn resolveNodeType(self: *TypeResolver, tree: *const Ast, node: Ast.Node.Index, 
     };
 }
 
-fn resolveIdentifier(self: *TypeResolver, tree: *const Ast, node: Ast.Node.Index, module_path: []const u8) TypeInfo {
+fn resolveIdentifier(
+    self: *TypeResolver,
+    tree: *const Ast,
+    node: Ast.Node.Index,
+    module_path: []const u8,
+) TypeInfo {
     const main_token = tree.nodeMainToken(node);
     const name = tree.tokenSlice(main_token);
 
@@ -781,7 +893,12 @@ fn resolvePrimitiveType(name: []const u8) ?TypeInfo.Primitive {
     return primitives.get(name);
 }
 
-fn findDeclarationInModule(self: *TypeResolver, tree: *const Ast, name: []const u8, module_path: []const u8) ?TypeInfo {
+fn findDeclarationInModule(
+    self: *TypeResolver,
+    tree: *const Ast,
+    name: []const u8,
+    module_path: []const u8,
+) ?TypeInfo {
     for (tree.rootDecls()) |decl_node| {
         const decl_tag = tree.nodeTag(decl_node);
         switch (decl_tag) {
@@ -808,14 +925,25 @@ fn findDeclarationInModule(self: *TypeResolver, tree: *const Ast, name: []const 
     return null;
 }
 
-fn resolveVarDecl(self: *TypeResolver, tree: *const Ast, node: Ast.Node.Index, module_path: []const u8) TypeInfo {
+fn resolveVarDecl(
+    self: *TypeResolver,
+    tree: *const Ast,
+    node: Ast.Node.Index,
+    module_path: []const u8,
+) TypeInfo {
     const var_decl = tree.fullVarDecl(node) orelse return .unknown;
     const name_token = var_decl.ast.mut_token + 1;
     const name = tree.tokenSlice(name_token);
     return self.resolveVarDeclWithName(tree, node, module_path, name);
 }
 
-fn resolveVarDeclWithName(self: *TypeResolver, tree: *const Ast, node: Ast.Node.Index, module_path: []const u8, decl_name: []const u8) TypeInfo {
+fn resolveVarDeclWithName(
+    self: *TypeResolver,
+    tree: *const Ast,
+    node: Ast.Node.Index,
+    module_path: []const u8,
+    decl_name: []const u8,
+) TypeInfo {
     const var_decl = tree.fullVarDecl(node) orelse return .unknown;
 
     if (var_decl.ast.type_node.unwrap()) |type_node| {
@@ -877,7 +1005,12 @@ fn resolveFnDecl(_: *TypeResolver, tree: *const Ast, node: Ast.Node.Index, _: []
     return .{ .function = .{ .return_type = null } };
 }
 
-fn resolveFieldAccess(self: *TypeResolver, tree: *const Ast, node: Ast.Node.Index, module_path: []const u8) TypeInfo {
+fn resolveFieldAccess(
+    self: *TypeResolver,
+    tree: *const Ast,
+    node: Ast.Node.Index,
+    module_path: []const u8,
+) TypeInfo {
     const data = tree.nodeData(node).node_and_token;
     const lhs_node = data[0];
     const field_token = data[1];
@@ -1067,7 +1200,12 @@ pub fn isTypeReturningBuiltin(name: []const u8) bool {
     return false;
 }
 
-fn resolveBuiltinCall(self: *TypeResolver, tree: *const Ast, node: Ast.Node.Index, module_path: []const u8) TypeInfo {
+fn resolveBuiltinCall(
+    self: *TypeResolver,
+    tree: *const Ast,
+    node: Ast.Node.Index,
+    module_path: []const u8,
+) TypeInfo {
     const main_token = tree.nodeMainToken(node);
     const builtin_name = tree.tokenSlice(main_token);
 
@@ -1095,7 +1233,10 @@ fn resolveBuiltinCall(self: *TypeResolver, tree: *const Ast, node: Ast.Node.Inde
             // borrow the graph's canonical path, so module_path names the
             // imported module — not, as before, the importing one.
             const module_dir = Io.Dir.path.dirname(module_path) orelse ".";
-            const joined = Io.Dir.path.join(self.allocator, &.{ module_dir, import_str }) catch return .unknown;
+            const joined = Io.Dir.path.join(
+                self.allocator,
+                &.{ module_dir, import_str },
+            ) catch return .unknown;
             defer self.allocator.free(joined);
             if (self.graph.getModule(joined)) |mod| {
                 // A name ending in ".zig" marks a module import; container decl
@@ -1121,7 +1262,12 @@ fn resolveBuiltinCall(self: *TypeResolver, tree: *const Ast, node: Ast.Node.Inde
     return .unknown;
 }
 
-fn resolveFunctionCall(self: *TypeResolver, tree: *const Ast, node: Ast.Node.Index, module_path: []const u8) TypeInfo {
+fn resolveFunctionCall(
+    self: *TypeResolver,
+    tree: *const Ast,
+    node: Ast.Node.Index,
+    module_path: []const u8,
+) TypeInfo {
     var buf: [1]Ast.Node.Index = undefined;
     const call = tree.fullCall(&buf, node) orelse return .unknown;
     const fn_expr = call.ast.fn_expr;
@@ -1141,7 +1287,12 @@ fn resolveFunctionCall(self: *TypeResolver, tree: *const Ast, node: Ast.Node.Ind
     return .unknown;
 }
 
-fn resolveCallByName(self: *TypeResolver, tree: *const Ast, fn_name: []const u8, module_path: []const u8) TypeInfo {
+fn resolveCallByName(
+    self: *TypeResolver,
+    tree: *const Ast,
+    fn_name: []const u8,
+    module_path: []const u8,
+) TypeInfo {
     for (tree.rootDecls()) |decl_node| {
         if (tree.nodeTag(decl_node) != .fn_decl) continue;
         var buf: [1]Ast.Node.Index = undefined;
@@ -1153,7 +1304,12 @@ fn resolveCallByName(self: *TypeResolver, tree: *const Ast, fn_name: []const u8,
     return .unknown;
 }
 
-fn resolveMethodCall(self: *TypeResolver, tree: *const Ast, fn_expr: Ast.Node.Index, module_path: []const u8) TypeInfo {
+fn resolveMethodCall(
+    self: *TypeResolver,
+    tree: *const Ast,
+    fn_expr: Ast.Node.Index,
+    module_path: []const u8,
+) TypeInfo {
     const data = tree.nodeData(fn_expr).node_and_token;
     const lhs_node = data[0];
     const method_name = tree.tokenSlice(data[1]);
@@ -1182,7 +1338,12 @@ fn resolveMethodCall(self: *TypeResolver, tree: *const Ast, fn_expr: Ast.Node.In
 /// Resolve `name` declared at module root — a type alias (`pub const Foo =
 /// struct {...}`), a value decl, or a function — for `mod.name` member access
 /// where the receiver is a module import.
-fn resolveModuleRootDecl(self: *TypeResolver, tree: *const Ast, name: []const u8, module_path: []const u8) TypeInfo {
+fn resolveModuleRootDecl(
+    self: *TypeResolver,
+    tree: *const Ast,
+    name: []const u8,
+    module_path: []const u8,
+) TypeInfo {
     for (tree.rootDecls()) |decl_node| {
         switch (tree.nodeTag(decl_node)) {
             .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
@@ -1220,7 +1381,12 @@ fn findFnAtModuleRoot(tree: *const Ast, fn_name: []const u8) ?Ast.Node.Index {
     return null;
 }
 
-fn findFnInType(self: *TypeResolver, tree: *const Ast, type_name: []const u8, fn_name: []const u8) ?Ast.Node.Index {
+fn findFnInType(
+    self: *TypeResolver,
+    tree: *const Ast,
+    type_name: []const u8,
+    fn_name: []const u8,
+) ?Ast.Node.Index {
     _ = self;
     for (tree.rootDecls()) |decl_node| {
         const decl_tag = tree.nodeTag(decl_node);
@@ -1250,7 +1416,12 @@ fn findFnInType(self: *TypeResolver, tree: *const Ast, type_name: []const u8, fn
     return null;
 }
 
-fn resolveReturnType(self: *TypeResolver, tree: *const Ast, fn_proto: Ast.full.FnProto, module_path: []const u8) TypeInfo {
+fn resolveReturnType(
+    self: *TypeResolver,
+    tree: *const Ast,
+    fn_proto: Ast.full.FnProto,
+    module_path: []const u8,
+) TypeInfo {
     const ret_node = fn_proto.ast.return_type.unwrap() orelse return .unknown;
 
     // The parser eats the `!` before a fallible return type and does not
@@ -1258,13 +1429,22 @@ fn resolveReturnType(self: *TypeResolver, tree: *const Ast, fn_proto: Ast.full.F
     // `Foo`. The token before the return type is the only trace of it.
     const first = tree.firstToken(ret_node);
     if (first > 0 and tree.tokenTag(first - 1) == .bang) {
-        return .{ .error_union = .{ .payload = self.ownType(self.resolveNodeType(tree, ret_node, module_path)) } };
+        return .{ .error_union = .{ .payload = self.ownType(self.resolveNodeType(
+            tree,
+            ret_node,
+            module_path,
+        )) } };
     }
 
     return self.resolveNodeType(tree, ret_node, module_path);
 }
 
-fn resolvePtrType(self: *TypeResolver, tree: *const Ast, node: Ast.Node.Index, module_path: []const u8) TypeInfo {
+fn resolvePtrType(
+    self: *TypeResolver,
+    tree: *const Ast,
+    node: Ast.Node.Index,
+    module_path: []const u8,
+) TypeInfo {
     const main_token = tree.nodeMainToken(node);
     const token_tag = tree.tokenTag(main_token);
 
@@ -1294,12 +1474,32 @@ fn resolveNumberLiteral(_: *TypeResolver, tree: *const Ast, node: Ast.Node.Index
     return .{ .primitive = .comptime_int };
 }
 
-fn nodeIsTypeRef(self: *TypeResolver, tree: *const Ast, node: Ast.Node.Index, module_path: []const u8) bool {
+fn nodeIsTypeRef(
+    self: *TypeResolver,
+    tree: *const Ast,
+    node: Ast.Node.Index,
+    module_path: []const u8,
+) bool {
     return switch (tree.nodeTag(node)) {
-        .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => self.varDeclIsTypeRef(tree, node, module_path),
+        .simple_var_decl,
+        .aligned_var_decl,
+        .local_var_decl,
+        .global_var_decl,
+        => self.varDeclIsTypeRef(
+            tree,
+            node,
+            module_path,
+        ),
         .identifier => self.identifierIsTypeRef(tree, node, module_path),
         .field_access => self.fieldAccessIsTypeRef(tree, node, module_path),
-        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => self.builtinCallIsTypeRef(tree, node),
+        .builtin_call_two,
+        .builtin_call_two_comma,
+        .builtin_call,
+        .builtin_call_comma,
+        => self.builtinCallIsTypeRef(
+            tree,
+            node,
+        ),
         .container_decl,
         .container_decl_trailing,
         .container_decl_two,
@@ -1323,7 +1523,12 @@ fn nodeIsTypeRef(self: *TypeResolver, tree: *const Ast, node: Ast.Node.Index, mo
     };
 }
 
-fn varDeclIsTypeRef(self: *TypeResolver, tree: *const Ast, node: Ast.Node.Index, module_path: []const u8) bool {
+fn varDeclIsTypeRef(
+    self: *TypeResolver,
+    tree: *const Ast,
+    node: Ast.Node.Index,
+    module_path: []const u8,
+) bool {
     const var_decl = tree.fullVarDecl(node) orelse return false;
     if (var_decl.ast.type_node.unwrap()) |type_node| {
         if (tree.nodeTag(type_node) == .identifier) {
@@ -1335,7 +1540,12 @@ fn varDeclIsTypeRef(self: *TypeResolver, tree: *const Ast, node: Ast.Node.Index,
     return self.nodeIsTypeRef(tree, init_node, module_path);
 }
 
-fn identifierIsTypeRef(self: *TypeResolver, tree: *const Ast, node: Ast.Node.Index, module_path: []const u8) bool {
+fn identifierIsTypeRef(
+    self: *TypeResolver,
+    tree: *const Ast,
+    node: Ast.Node.Index,
+    module_path: []const u8,
+) bool {
     const name = tree.tokenSlice(tree.nodeMainToken(node));
     if (resolvePrimitiveType(name) != null) return true;
     if (std.mem.eql(u8, name, "type")) return true;
@@ -1353,7 +1563,12 @@ fn identifierIsTypeRef(self: *TypeResolver, tree: *const Ast, node: Ast.Node.Ind
     return false;
 }
 
-fn fieldAccessIsTypeRef(self: *TypeResolver, tree: *const Ast, node: Ast.Node.Index, module_path: []const u8) bool {
+fn fieldAccessIsTypeRef(
+    self: *TypeResolver,
+    tree: *const Ast,
+    node: Ast.Node.Index,
+    module_path: []const u8,
+) bool {
     const data = tree.nodeData(node).node_and_token;
     if (!self.nodeIsTypeRef(tree, data[0], module_path)) return false;
     const type_info = self.resolveFieldAccess(tree, node, module_path);

@@ -36,7 +36,12 @@ pub fn printIndex(writer: *Io.Writer, use_color: bool) !void {
 }
 
 /// Full documentation for one rule, with the effective configuration first.
-pub fn printRule(writer: *Io.Writer, rule: rules.Rule, config: *const FileConfig, use_color: bool) !void {
+pub fn printRule(
+    writer: *Io.Writer,
+    rule: rules.Rule,
+    config: *const FileConfig,
+    use_color: bool,
+) !void {
     const y = if (use_color) yellow else "";
     const d = if (use_color) dim else "";
     const r = if (use_color) reset else "";
@@ -51,7 +56,13 @@ pub fn printRule(writer: *Io.Writer, rule: rules.Rule, config: *const FileConfig
     try rule_docs.writeBody(writer, raw);
 }
 
-fn writeStatus(writer: *Io.Writer, rule: rules.Rule, config: *const FileConfig, d: []const u8, r: []const u8) !void {
+fn writeStatus(
+    writer: *Io.Writer,
+    rule: rules.Rule,
+    config: *const FileConfig,
+    d: []const u8,
+    r: []const u8,
+) !void {
     const enabled = config.isRuleEnabled(rule);
     const default_enabled = rule.defaultEnabled();
 
@@ -64,7 +75,13 @@ fn writeStatus(writer: *Io.Writer, rule: rules.Rule, config: *const FileConfig, 
 
 /// Prints settings the project changed from the defaults. A rule with no
 /// overrides prints nothing, so the header stays out of the way.
-fn writeConfigOverrides(writer: *Io.Writer, rule: rules.Rule, config: *const FileConfig, d: []const u8, r: []const u8) !void {
+fn writeConfigOverrides(
+    writer: *Io.Writer,
+    rule: rules.Rule,
+    config: *const FileConfig,
+    d: []const u8,
+    r: []const u8,
+) !void {
     const rules_info = @typeInfo(rules.Rule).@"enum";
     inline for (rules_info.field_names, rules_info.field_values) |name, value| {
         if (value == @backingInt(rule)) {
@@ -75,7 +92,10 @@ fn writeConfigOverrides(writer: *Io.Writer, rule: rules.Rule, config: *const Fil
                 const effective = @field(rule_config, cfg_name);
                 const default = @field(@TypeOf(rule_config){}, cfg_name);
                 if (effective != default) {
-                    try writer.print("{s}{s}: {} (default: {}){s}\n", .{ d, cfg_name, effective, default, r });
+                    try writer.print(
+                        "{s}{s}: {} (default: {}){s}\n",
+                        .{ d, cfg_name, effective, default, r },
+                    );
                 }
             }
         }
@@ -122,7 +142,11 @@ test "printIndex lists every rule" {
     try printIndex(&writer, false);
 
     const output = writer.buffered();
-    try testing.expect(std.mem.find(u8, output, "Z001  Function names should be camelCase") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        output,
+        "Z001  Function names should be camelCase",
+    ) != null);
     try testing.expect(std.mem.find(u8, output, "Z033") != null);
     try testing.expect(std.mem.find(u8, output, "(disabled by default)") != null);
 }

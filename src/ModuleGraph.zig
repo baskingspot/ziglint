@@ -26,7 +26,12 @@ pub const Module = struct {
     zir: ?Zir = null,
 };
 
-pub fn init(allocator: Allocator, io: Io, root_source: []const u8, zig_lib_path: ?[]const u8) !ModuleGraph {
+pub fn init(
+    allocator: Allocator,
+    io: Io,
+    root_source: []const u8,
+    zig_lib_path: ?[]const u8,
+) !ModuleGraph {
     const root_dir = Io.Dir.path.dirname(root_source) orelse ".";
 
     var graph: ModuleGraph = .{
@@ -160,8 +165,18 @@ fn collectImportsFromNode(
         },
         .block_two, .block_two_semicolon => {
             const data = tree.nodeData(node).opt_node_and_opt_node;
-            if (data[0].unwrap()) |n| try self.collectImportsFromNode(tree, n, module_path, imports);
-            if (data[1].unwrap()) |n| try self.collectImportsFromNode(tree, n, module_path, imports);
+            if (data[0].unwrap()) |n| try self.collectImportsFromNode(
+                tree,
+                n,
+                module_path,
+                imports,
+            );
+            if (data[1].unwrap()) |n| try self.collectImportsFromNode(
+                tree,
+                n,
+                module_path,
+                imports,
+            );
         },
         else => {},
     }
@@ -202,7 +217,11 @@ fn checkForImport(
     }
 }
 
-fn resolveImportPath(self: *ModuleGraph, import_str: []const u8, module_path: []const u8) !?[]const u8 {
+fn resolveImportPath(
+    self: *ModuleGraph,
+    import_str: []const u8,
+    module_path: []const u8,
+) !?[]const u8 {
     // Handle "std" import - add it to the graph but don't recurse into its imports
     if (std.mem.eql(u8, import_str, "std")) {
         const lib_path = self.zig_lib_path orelse return null;
@@ -239,7 +258,11 @@ pub fn moduleCount(self: *const ModuleGraph) usize {
 }
 
 pub fn getModule(self: *const ModuleGraph, path: []const u8) ?*const Module {
-    const canonical = Io.Dir.cwd().realPathFileAlloc(self.io, path, self.allocator) catch return null;
+    const canonical = Io.Dir.cwd().realPathFileAlloc(
+        self.io,
+        path,
+        self.allocator,
+    ) catch return null;
     defer self.allocator.free(canonical);
     return self.modules.getPtr(canonical);
 }
@@ -278,8 +301,14 @@ test "resolve relative import" {
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "main.zig", .data = "const utils = @import(\"utils.zig\");" });
-    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "utils.zig", .data = "pub fn helper() void {}" });
+    try tmp_dir.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "main.zig", .data = "const utils = @import(\"utils.zig\");" },
+    );
+    try tmp_dir.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "utils.zig", .data = "pub fn helper() void {}" },
+    );
 
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "main.zig", testing.allocator);
     defer testing.allocator.free(path);
@@ -294,7 +323,10 @@ test "handle missing import gracefully" {
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "main.zig", .data = "const missing = @import(\"nonexistent.zig\");" });
+    try tmp_dir.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "main.zig", .data = "const missing = @import(\"nonexistent.zig\");" },
+    );
 
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "main.zig", testing.allocator);
     defer testing.allocator.free(path);
@@ -313,8 +345,14 @@ test "no duplicate modules" {
         \\const a = @import("shared.zig");
         \\const b = @import("other.zig");
     });
-    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "other.zig", .data = "const shared = @import(\"shared.zig\");" });
-    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "shared.zig", .data = "pub const x = 1;" });
+    try tmp_dir.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "other.zig", .data = "const shared = @import(\"shared.zig\");" },
+    );
+    try tmp_dir.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "shared.zig", .data = "pub const x = 1;" },
+    );
 
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "main.zig", testing.allocator);
     defer testing.allocator.free(path);
@@ -332,9 +370,16 @@ test "no duplicate modules" {
 //     var tmp_dir = std.testing.tmpDir(.{});
 //     defer tmp_dir.cleanup();
 
-//     try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "main.zig", .data = "pub fn main() void {}" });
+//     try tmp_dir.dir.writeFile(std.testing.io, .{
+//         .sub_path = "main.zig",
+//         .data = "pub fn main() void {}",
+//     });
 
-//     const path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, "main.zig", std.testing.allocator);
+//     const path = try tmp_dir.dir.realPathFileAlloc(
+//         std.testing.io,
+//         "main.zig",
+//         std.testing.allocator,
+//     );
 //     defer std.testing.allocator.free(path);
 
 //     var graph = try ModuleGraph.init(std.testing.allocator, std.testing.io, path, null);
@@ -352,9 +397,16 @@ test "no duplicate modules" {
 //     var tmp_dir = std.testing.tmpDir(.{});
 //     defer tmp_dir.cleanup();
 
-//     try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "main.zig", .data = "fn broken( {}" });
+//     try tmp_dir.dir.writeFile(std.testing.io, .{
+//         .sub_path = "main.zig",
+//         .data = "fn broken( {}",
+//     });
 
-//     const path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, "main.zig", std.testing.allocator);
+//     const path = try tmp_dir.dir.realPathFileAlloc(
+//         std.testing.io,
+//         "main.zig",
+//         std.testing.allocator,
+//     );
 //     defer std.testing.allocator.free(path);
 
 //     var graph = try ModuleGraph.init(std.testing.allocator, std.testing.io, path, null);

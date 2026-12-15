@@ -96,7 +96,11 @@ pub fn main(init: std.process.Init) !u8 {
 
     resolvePaths(&config);
 
-    const zig_lib_path = config.zig_lib_path orelse detectZigLibPath(allocator, io, stderr) catch null;
+    const zig_lib_path = config.zig_lib_path orelse detectZigLibPath(
+        allocator,
+        io,
+        stderr,
+    ) catch null;
 
     const total_timer = timerStart(io, config.verbose);
 
@@ -104,7 +108,16 @@ pub fn main(init: std.process.Init) !u8 {
     for (config.paths) |path| {
         const abs_path = Io.Dir.cwd().realPathFileAlloc(io, path, allocator) catch path;
         const project_root = findProjectRoot(io, abs_path);
-        total_issues += try lintPath(allocator, io, path, zig_lib_path, &config, use_color, project_root, stderr);
+        total_issues += try lintPath(
+            allocator,
+            io,
+            path,
+            zig_lib_path,
+            &config,
+            use_color,
+            project_root,
+            stderr,
+        );
     }
 
     if (config.verbose and total_timer != null) {
@@ -112,7 +125,10 @@ pub fn main(init: std.process.Init) !u8 {
         const dim = if (use_color) "\x1b[2m" else "";
         const cyan = if (use_color) "\x1b[36m" else "";
         const reset = if (use_color) "\x1b[0m" else "";
-        try stderr.print("\n{s}{s}Total time:{s} {s}{d:.2}ms{s}\n", .{ dim, cyan, reset, cyan, total_ms, reset });
+        try stderr.print(
+            "\n{s}{s}Total time:{s} {s}{d:.2}ms{s}\n",
+            .{ dim, cyan, reset, cyan, total_ms, reset },
+        );
     }
 
     return if (total_issues > 0) 1 else 0;
@@ -140,7 +156,10 @@ fn findProjectRoot(io: Io, start_path: []const u8) ?[]const u8 {
     var path = start_path;
     while (true) {
         // Check if build.zig exists in this directory
-        const build_zig = Io.Dir.path.join(std.heap.page_allocator, &.{ path, "build.zig" }) catch return null;
+        const build_zig = Io.Dir.path.join(
+            std.heap.page_allocator,
+            &.{ path, "build.zig" },
+        ) catch return null;
         defer std.heap.page_allocator.free(build_zig);
 
         if (Io.Dir.cwd().access(io, build_zig, .{})) |_| {
@@ -295,20 +314,47 @@ fn detectZigLibPath(allocator: Allocator, io: Io, writer: *Io.Writer) !?[]const 
     };
 }
 
-fn lintPath(allocator: Allocator, io: Io, path: []const u8, zig_lib_path: ?[]const u8, config: *const Config, use_color: bool, project_root: ?[]const u8, writer: *Io.Writer) !usize {
+fn lintPath(
+    allocator: Allocator,
+    io: Io,
+    path: []const u8,
+    zig_lib_path: ?[]const u8,
+    config: *const Config,
+    use_color: bool,
+    project_root: ?[]const u8,
+    writer: *Io.Writer,
+) !usize {
     const stat = Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
         try writer.print("error: cannot access '{s}': {}\n", .{ path, err });
         return 1;
     };
 
     if (stat.kind == .directory) {
-        return lintDirectory(allocator, io, path, zig_lib_path, config, use_color, project_root, writer);
+        return lintDirectory(
+            allocator,
+            io,
+            path,
+            zig_lib_path,
+            config,
+            use_color,
+            project_root,
+            writer,
+        );
     }
 
     return lintFile(allocator, io, path, zig_lib_path, config, use_color, project_root, writer);
 }
 
-fn lintDirectory(allocator: Allocator, io: Io, path: []const u8, zig_lib_path: ?[]const u8, config: *const Config, use_color: bool, project_root: ?[]const u8, writer: *Io.Writer) !usize {
+fn lintDirectory(
+    allocator: Allocator,
+    io: Io,
+    path: []const u8,
+    zig_lib_path: ?[]const u8,
+    config: *const Config,
+    use_color: bool,
+    project_root: ?[]const u8,
+    writer: *Io.Writer,
+) !usize {
     var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| {
         try writer.print("error: cannot open directory '{s}': {}\n", .{ path, err });
         return 1;
@@ -363,7 +409,10 @@ fn lintDirectory(allocator: Allocator, io: Io, path: []const u8, zig_lib_path: ?
     const reset = if (use_color) "\x1b[0m" else "";
 
     if (config.verbose) {
-        try writer.print("{s}┌─ {s}{s}{s} ({d} files)\n", .{ dim, reset, path, reset, files.items.len });
+        try writer.print(
+            "{s}┌─ {s}{s}{s} ({d} files)\n",
+            .{ dim, reset, path, reset, files.items.len },
+        );
     }
 
     const timer = timerStart(io, config.verbose);
@@ -373,11 +422,22 @@ fn lintDirectory(allocator: Allocator, io: Io, path: []const u8, zig_lib_path: ?
     var graph = ModuleGraph.init(allocator, io, files.items[0], zig_lib_path) catch {
         // Fall back to per-file linting without semantics
         if (config.verbose) {
-            try writer.print("{s}│ module graph failed, using simple linting{s}\n", .{ dim, reset });
+            try writer.print(
+                "{s}│ module graph failed, using simple linting{s}\n",
+                .{ dim, reset },
+            );
         }
         var total: usize = 0;
         for (files.items) |file_path| {
-            total += try lintFileSimple(allocator, io, file_path, config, use_color, project_root, writer);
+            total += try lintFileSimple(
+                allocator,
+                io,
+                file_path,
+                config,
+                use_color,
+                project_root,
+                writer,
+            );
         }
         return total;
     };
@@ -385,7 +445,10 @@ fn lintDirectory(allocator: Allocator, io: Io, path: []const u8, zig_lib_path: ?
 
     if (config.verbose and timer != null) {
         const elapsed = timerRead(io, timer.?) - graph_start;
-        try writer.print("{s}│ module graph:  {s}{d:>7.2}ms{s}\n", .{ dim, cyan, @as(f64, @floatFromInt(elapsed)) / 1_000_000.0, reset });
+        try writer.print(
+            "{s}│ module graph:  {s}{d:>7.2}ms{s}\n",
+            .{ dim, cyan, @as(f64, @floatFromInt(elapsed)) / 1_000_000.0, reset },
+        );
     }
 
     // Add remaining files to the graph
@@ -396,7 +459,16 @@ fn lintDirectory(allocator: Allocator, io: Io, path: []const u8, zig_lib_path: ?
 
     if (config.verbose and timer != null and files.items.len > 1) {
         const elapsed = timerRead(io, timer.?) - add_start;
-        try writer.print("{s}│ add files:     {s}{d:>7.2}ms{s} ({d} files)\n", .{ dim, cyan, @as(f64, @floatFromInt(elapsed)) / 1_000_000.0, reset, files.items.len - 1 });
+        try writer.print(
+            "{s}│ add files:     {s}{d:>7.2}ms{s} ({d} files)\n",
+            .{
+                dim,
+                cyan,
+                @as(f64, @floatFromInt(elapsed)) / 1_000_000.0,
+                reset,
+                files.items.len - 1,
+            },
+        );
     }
 
     const resolver_start = if (timer) |t| timerRead(io, t) else 0;
@@ -405,17 +477,33 @@ fn lintDirectory(allocator: Allocator, io: Io, path: []const u8, zig_lib_path: ?
 
     if (config.verbose and timer != null) {
         const elapsed = timerRead(io, timer.?) - resolver_start;
-        try writer.print("{s}│ type resolver: {s}{d:>7.2}ms{s}\n", .{ dim, cyan, @as(f64, @floatFromInt(elapsed)) / 1_000_000.0, reset });
+        try writer.print(
+            "{s}│ type resolver: {s}{d:>7.2}ms{s}\n",
+            .{ dim, cyan, @as(f64, @floatFromInt(elapsed)) / 1_000_000.0, reset },
+        );
     }
 
     var total: usize = 0;
     for (files.items) |file_path| {
-        total += try lintFileWithGraph(allocator, io, file_path, &graph, &resolver, config, use_color, project_root, writer);
+        total += try lintFileWithGraph(
+            allocator,
+            io,
+            file_path,
+            &graph,
+            &resolver,
+            config,
+            use_color,
+            project_root,
+            writer,
+        );
     }
 
     if (config.verbose and timer != null) {
         const total_time = timerRead(io, timer.?);
-        try writer.print("{s}└─ total:        {s}{d:>7.2}ms{s}\n", .{ dim, cyan, @as(f64, @floatFromInt(total_time)) / 1_000_000.0, reset });
+        try writer.print(
+            "{s}└─ total:        {s}{d:>7.2}ms{s}\n",
+            .{ dim, cyan, @as(f64, @floatFromInt(total_time)) / 1_000_000.0, reset },
+        );
     }
 
     return total;
@@ -463,7 +551,16 @@ fn loadGitignore(allocator: Allocator, io: Io, dir: Io.Dir) ?[]const u8 {
     return dir.readFileAlloc(io, ".gitignore", allocator, .limited(1024 * 64)) catch null;
 }
 
-fn lintFile(allocator: Allocator, io: Io, path: []const u8, zig_lib_path: ?[]const u8, config: *const Config, use_color: bool, project_root: ?[]const u8, writer: *Io.Writer) !usize {
+fn lintFile(
+    allocator: Allocator,
+    io: Io,
+    path: []const u8,
+    zig_lib_path: ?[]const u8,
+    config: *const Config,
+    use_color: bool,
+    project_root: ?[]const u8,
+    writer: *Io.Writer,
+) !usize {
     if (config.fix) try fixOne(allocator, io, path, config, project_root, writer);
 
     const timer = timerStart(io, config.verbose);
@@ -484,7 +581,10 @@ fn lintFile(allocator: Allocator, io: Io, path: []const u8, zig_lib_path: ?[]con
 
     if (config.verbose and timer != null) {
         const elapsed = timerRead(io, timer.?) - graph_start;
-        try writer.print("{s}│ module graph:  {s}{d:>7.2}ms{s}\n", .{ dim, cyan, @as(f64, @floatFromInt(elapsed)) / 1_000_000.0, reset });
+        try writer.print(
+            "{s}│ module graph:  {s}{d:>7.2}ms{s}\n",
+            .{ dim, cyan, @as(f64, @floatFromInt(elapsed)) / 1_000_000.0, reset },
+        );
     }
 
     const resolver_start = if (timer) |t| timerRead(io, t) else 0;
@@ -493,20 +593,44 @@ fn lintFile(allocator: Allocator, io: Io, path: []const u8, zig_lib_path: ?[]con
 
     if (config.verbose and timer != null) {
         const elapsed = timerRead(io, timer.?) - resolver_start;
-        try writer.print("{s}│ type resolver: {s}{d:>7.2}ms{s}\n", .{ dim, cyan, @as(f64, @floatFromInt(elapsed)) / 1_000_000.0, reset });
+        try writer.print(
+            "{s}│ type resolver: {s}{d:>7.2}ms{s}\n",
+            .{ dim, cyan, @as(f64, @floatFromInt(elapsed)) / 1_000_000.0, reset },
+        );
     }
 
-    const result = try lintFileWithGraph(allocator, io, path, &graph, &resolver, config, use_color, project_root, writer);
+    const result = try lintFileWithGraph(
+        allocator,
+        io,
+        path,
+        &graph,
+        &resolver,
+        config,
+        use_color,
+        project_root,
+        writer,
+    );
 
     if (config.verbose and timer != null) {
         const total = timerRead(io, timer.?);
-        try writer.print("{s}└─ total:        {s}{d:>7.2}ms{s}\n", .{ dim, cyan, @as(f64, @floatFromInt(total)) / 1_000_000.0, reset });
+        try writer.print(
+            "{s}└─ total:        {s}{d:>7.2}ms{s}\n",
+            .{ dim, cyan, @as(f64, @floatFromInt(total)) / 1_000_000.0, reset },
+        );
     }
 
     return result;
 }
 
-fn lintFileSimple(allocator: Allocator, io: Io, path: []const u8, config: *const Config, use_color: bool, project_root: ?[]const u8, writer: *Io.Writer) !usize {
+fn lintFileSimple(
+    allocator: Allocator,
+    io: Io,
+    path: []const u8,
+    config: *const Config,
+    use_color: bool,
+    project_root: ?[]const u8,
+    writer: *Io.Writer,
+) !usize {
     const source = Io.Dir.cwd().readFileAllocOptions(
         io,
         path,
@@ -527,7 +651,17 @@ fn lintFileSimple(allocator: Allocator, io: Io, path: []const u8, config: *const
     return writeDiagnostics(linter.diagnostics.items, config, use_color, project_root, writer);
 }
 
-fn lintFileWithGraph(allocator: Allocator, io: Io, path: []const u8, graph: *ModuleGraph, resolver: *TypeResolver, config: *const Config, use_color: bool, project_root: ?[]const u8, writer: *Io.Writer) !usize {
+fn lintFileWithGraph(
+    allocator: Allocator,
+    io: Io,
+    path: []const u8,
+    graph: *ModuleGraph,
+    resolver: *TypeResolver,
+    config: *const Config,
+    use_color: bool,
+    project_root: ?[]const u8,
+    writer: *Io.Writer,
+) !usize {
     const mod = graph.getModule(path) orelse {
         return lintFileSimple(allocator, io, path, config, use_color, project_root, writer);
     };
@@ -536,7 +670,14 @@ fn lintFileWithGraph(allocator: Allocator, io: Io, path: []const u8, graph: *Mod
     const cyan = if (use_color) "\x1b[36m" else "";
     const reset = if (use_color) "\x1b[0m" else "";
 
-    var linter: Linter = .initWithSemantics(allocator, mod.source, mod.path, resolver, mod.path, &config.file_config);
+    var linter: Linter = .initWithSemantics(
+        allocator,
+        mod.source,
+        mod.path,
+        resolver,
+        mod.path,
+        &config.file_config,
+    );
     defer linter.deinit();
 
     linter.io = io;
@@ -548,7 +689,10 @@ fn lintFileWithGraph(allocator: Allocator, io: Io, path: []const u8, graph: *Mod
 
     if (config.verbose and timer != null) {
         const elapsed = timerRead(io, timer.?);
-        try writer.print("{s}│ linting:       {s}{d:>7.2}ms{s}\n", .{ dim, cyan, @as(f64, @floatFromInt(elapsed)) / 1_000_000.0, reset });
+        try writer.print(
+            "{s}│ linting:       {s}{d:>7.2}ms{s}\n",
+            .{ dim, cyan, @as(f64, @floatFromInt(elapsed)) / 1_000_000.0, reset },
+        );
     }
 
     return writeDiagnostics(linter.diagnostics.items, config, use_color, project_root, writer);
@@ -556,7 +700,14 @@ fn lintFileWithGraph(allocator: Allocator, io: Io, path: []const u8, graph: *Mod
 
 /// Applies rule fixes to one file. Failures are reported per file instead of
 /// aborting the run: one unreadable path should not skip the rest.
-fn fixOne(allocator: Allocator, io: Io, path: []const u8, config: *const Config, project_root: ?[]const u8, writer: *Io.Writer) !void {
+fn fixOne(
+    allocator: Allocator,
+    io: Io,
+    path: []const u8,
+    config: *const Config,
+    project_root: ?[]const u8,
+    writer: *Io.Writer,
+) !void {
     const filter: fixer.Filter = .{
         .config = &config.file_config,
         .ignored_rules = config.ignored_rules,
@@ -575,7 +726,13 @@ fn fixOne(allocator: Allocator, io: Io, path: []const u8, config: *const Config,
     });
 }
 
-fn writeDiagnostics(diagnostics: []const Linter.Diagnostic, config: *const Config, use_color: bool, project_root: ?[]const u8, writer: *Io.Writer) !usize {
+fn writeDiagnostics(
+    diagnostics: []const Linter.Diagnostic,
+    config: *const Config,
+    use_color: bool,
+    project_root: ?[]const u8,
+    writer: *Io.Writer,
+) !usize {
     var count: usize = 0;
     var rule_counts = std.AutoHashMap(rules.Rule, usize).init(std.heap.page_allocator);
     defer rule_counts.deinit();
@@ -618,7 +775,10 @@ fn writeDiagnostics(diagnostics: []const Linter.Diagnostic, config: *const Confi
         try writer.print("{s}│ rules:{s}\n", .{ dim, reset });
         var iter = rule_counts.iterator();
         while (iter.next()) |entry| {
-            try writer.print("{s}│   {s}{s}{s}: {d}{s}\n", .{ dim, yellow, entry.key_ptr.code(), reset, entry.value_ptr.*, reset });
+            try writer.print(
+                "{s}│   {s}{s}{s}: {d}{s}\n",
+                .{ dim, yellow, entry.key_ptr.code(), reset, entry.value_ptr.*, reset },
+            );
         }
     }
 
@@ -758,7 +918,14 @@ fn formatFile(allocator: Allocator, io: Io, path: []const u8, config: *const Con
     }
 
     const max_bytes = 16 * 1024 * 1024;
-    const source = Io.Dir.cwd().readFileAllocOptions(io, path, allocator, .limited(max_bytes), .@"1", 0) catch |err| {
+    const source = Io.Dir.cwd().readFileAllocOptions(
+        io,
+        path,
+        allocator,
+        .limited(max_bytes),
+        .@"1",
+        0,
+    ) catch |err| {
         print("error: cannot read '{s}': {}\n", .{ path, err });
         return 1;
     };
@@ -771,7 +938,14 @@ fn formatFile(allocator: Allocator, io: Io, path: []const u8, config: *const Con
             return 1;
         }
     else
-        formatBuffer(allocator, io, source, &config.file_config, config.ignored_rules, sort_imports) catch |err| {
+        formatBuffer(
+            allocator,
+            io,
+            source,
+            &config.file_config,
+            config.ignored_rules,
+            sort_imports,
+        ) catch |err| {
             print("error: cannot format '{s}': {}\n", .{ path, err });
             return 1;
         };
@@ -839,7 +1013,14 @@ fn runFormatStdin(allocator: Allocator, io: Io, config: *const Config) !u8 {
     const source = allocator.dupeSentinel(u8, raw, 0) catch return 1;
     defer allocator.free(source);
 
-    const formatted = formatBuffer(allocator, io, source, &config.file_config, config.ignored_rules, true) catch |err| {
+    const formatted = formatBuffer(
+        allocator,
+        io,
+        source,
+        &config.file_config,
+        config.ignored_rules,
+        true,
+    ) catch |err| {
         print("ziglint fmt: zig fmt failed: {}\n", .{err});
         try stdout.writeAll(source);
         return 0;
@@ -885,7 +1066,10 @@ fn runZigFmt(allocator: Allocator, io: Io, input: []const u8, zon: bool) ![]u8 {
 
     var err_buf: [4096]u8 = undefined;
     var err_reader = child.stderr.?.reader(io, &err_buf);
-    const child_err = err_reader.interface.allocRemaining(allocator, .limited(64 * 1024)) catch try allocator.dupe(u8, "");
+    const child_err = err_reader.interface.allocRemaining(
+        allocator,
+        .limited(64 * 1024),
+    ) catch try allocator.dupe(u8, "");
     defer allocator.free(child_err);
     child.stderr.?.close(io);
     child.stderr = null;
@@ -928,11 +1112,22 @@ test "fmt keeps a path after the command" {
 }
 
 test "formatBuffer sorts imports and delegates layout" {
-    const source = try testing.allocator.dupeSentinel(u8, "const zzz = @import(\"zzz.zig\");\nconst std = @import(\"std\");\n", 0);
+    const source = try testing.allocator.dupeSentinel(
+        u8,
+        "const zzz = @import(\"zzz.zig\");\nconst std = @import(\"std\");\n",
+        0,
+    );
     defer testing.allocator.free(source);
     const file_config: FileConfig = .{};
 
-    const formatted = try formatBuffer(testing.allocator, testing.io, source, &file_config, &.{}, true);
+    const formatted = try formatBuffer(
+        testing.allocator,
+        testing.io,
+        source,
+        &file_config,
+        &.{},
+        true,
+    );
     defer testing.allocator.free(formatted);
 
     try testing.expectEqualStrings(
@@ -942,7 +1137,14 @@ test "formatBuffer sorts imports and delegates layout" {
 
     const again_source = try testing.allocator.dupeSentinel(u8, formatted, 0);
     defer testing.allocator.free(again_source);
-    const again = try formatBuffer(testing.allocator, testing.io, again_source, &file_config, &.{}, true);
+    const again = try formatBuffer(
+        testing.allocator,
+        testing.io,
+        again_source,
+        &file_config,
+        &.{},
+        true,
+    );
     defer testing.allocator.free(again);
     try testing.expectEqualStrings(formatted, again);
 }
@@ -950,17 +1152,28 @@ test "formatBuffer sorts imports and delegates layout" {
 test "formatBuffer sorts aliases by resolved path" {
     const source = try testing.allocator.dupeSentinel(
         u8,
-        "const std = @import(\"std\");\nconst Allocator = std.mem.Allocator;\nconst print = std.debug.print;\n",
+        "const std = @import(\"std\");\n" ++
+            "const Allocator = std.mem.Allocator;\n" ++
+            "const print = std.debug.print;\n",
         0,
     );
     defer testing.allocator.free(source);
     const file_config: FileConfig = .{};
 
-    const formatted = try formatBuffer(testing.allocator, testing.io, source, &file_config, &.{}, true);
+    const formatted = try formatBuffer(
+        testing.allocator,
+        testing.io,
+        source,
+        &file_config,
+        &.{},
+        true,
+    );
     defer testing.allocator.free(formatted);
 
     try testing.expectEqualStrings(
-        "const std = @import(\"std\");\nconst print = std.debug.print;\nconst Allocator = std.mem.Allocator;\n",
+        "const std = @import(\"std\");\n" ++
+            "const print = std.debug.print;\n" ++
+            "const Allocator = std.mem.Allocator;\n",
         formatted,
     );
 }
@@ -974,7 +1187,14 @@ test "formatBuffer separates public re-exports" {
     defer testing.allocator.free(source);
     const file_config: FileConfig = .{};
 
-    const formatted = try formatBuffer(testing.allocator, testing.io, source, &file_config, &.{}, true);
+    const formatted = try formatBuffer(
+        testing.allocator,
+        testing.io,
+        source,
+        &file_config,
+        &.{},
+        true,
+    );
     defer testing.allocator.free(formatted);
 
     try testing.expectEqualStrings(
@@ -986,17 +1206,28 @@ test "formatBuffer separates public re-exports" {
 test "formatBuffer keeps an alias with its parent" {
     const source = try testing.allocator.dupeSentinel(
         u8,
-        "const stdx = @import(\"stdx\");\nconst testingx = @import(\"testingx\");\nconst net = stdx.net;\n",
+        "const stdx = @import(\"stdx\");\n" ++
+            "const testingx = @import(\"testingx\");\n" ++
+            "const net = stdx.net;\n",
         0,
     );
     defer testing.allocator.free(source);
     const file_config: FileConfig = .{};
 
-    const formatted = try formatBuffer(testing.allocator, testing.io, source, &file_config, &.{}, true);
+    const formatted = try formatBuffer(
+        testing.allocator,
+        testing.io,
+        source,
+        &file_config,
+        &.{},
+        true,
+    );
     defer testing.allocator.free(formatted);
 
     try testing.expectEqualStrings(
-        "const stdx = @import(\"stdx\");\nconst net = stdx.net;\nconst testingx = @import(\"testingx\");\n",
+        "const stdx = @import(\"stdx\");\n" ++
+            "const net = stdx.net;\n" ++
+            "const testingx = @import(\"testingx\");\n",
         formatted,
     );
 }
@@ -1004,27 +1235,47 @@ test "formatBuffer keeps an alias with its parent" {
 test "formatBuffer leaves an alias below code" {
     const source = try testing.allocator.dupeSentinel(
         u8,
-        "const std = @import(\"std\");\nconst Io = std.Io;\n\npub fn main() void {}\n\nconst net = Io.net;\n",
+        "const std = @import(\"std\");\nconst Io = std.Io;\n" ++
+            "\npub fn main() void {}\n\nconst net = Io.net;\n",
         0,
     );
     defer testing.allocator.free(source);
     const file_config: FileConfig = .{};
 
-    const formatted = try formatBuffer(testing.allocator, testing.io, source, &file_config, &.{}, true);
+    const formatted = try formatBuffer(
+        testing.allocator,
+        testing.io,
+        source,
+        &file_config,
+        &.{},
+        true,
+    );
     defer testing.allocator.free(formatted);
 
     try testing.expectEqualStrings(
-        "const std = @import(\"std\");\nconst Io = std.Io;\n\npub fn main() void {}\n\nconst net = Io.net;\n",
+        "const std = @import(\"std\");\nconst Io = std.Io;\n" ++
+            "\npub fn main() void {}\n\nconst net = Io.net;\n",
         formatted,
     );
 }
 
 test "formatBuffer respects an ignored Z039" {
-    const source = try testing.allocator.dupeSentinel(u8, "const zzz = @import(\"zzz.zig\");\nconst std = @import(\"std\");\n", 0);
+    const source = try testing.allocator.dupeSentinel(
+        u8,
+        "const zzz = @import(\"zzz.zig\");\nconst std = @import(\"std\");\n",
+        0,
+    );
     defer testing.allocator.free(source);
     const file_config: FileConfig = .{};
 
-    const formatted = try formatBuffer(testing.allocator, testing.io, source, &file_config, &.{.Z039}, true);
+    const formatted = try formatBuffer(
+        testing.allocator,
+        testing.io,
+        source,
+        &file_config,
+        &.{.Z039},
+        true,
+    );
     defer testing.allocator.free(formatted);
 
     try testing.expectEqualStrings(
@@ -1067,16 +1318,33 @@ test "formatFile sorts only the lint paths by default" {
     const scopes = [_][]const u8{src_path};
     const config: Config = .{ .file_config = .{ .paths = &scopes } };
 
-    try testing.expectEqual(@as(usize, 0), try formatFile(testing.allocator, testing.io, a_path, &config));
-    try testing.expectEqual(@as(usize, 0), try formatFile(testing.allocator, testing.io, b_path, &config));
+    try testing.expectEqual(
+        @as(usize, 0),
+        try formatFile(testing.allocator, testing.io, a_path, &config),
+    );
+    try testing.expectEqual(
+        @as(usize, 0),
+        try formatFile(testing.allocator, testing.io, b_path, &config),
+    );
 
     const a = try tmp.dir.readFileAlloc(testing.io, "src/a.zig", testing.allocator, .limited(4096));
     defer testing.allocator.free(a);
-    try testing.expectEqualStrings("const std = @import(\"std\");\n\nconst zzz = @import(\"zzz.zig\");\n", a);
+    try testing.expectEqualStrings(
+        "const std = @import(\"std\");\n\nconst zzz = @import(\"zzz.zig\");\n",
+        a,
+    );
 
-    const b = try tmp.dir.readFileAlloc(testing.io, "other/b.zig", testing.allocator, .limited(4096));
+    const b = try tmp.dir.readFileAlloc(
+        testing.io,
+        "other/b.zig",
+        testing.allocator,
+        .limited(4096),
+    );
     defer testing.allocator.free(b);
-    try testing.expectEqualStrings("const zzz = @import(\"zzz.zig\");\nconst std = @import(\"std\");\n", b);
+    try testing.expectEqualStrings(
+        "const zzz = @import(\"zzz.zig\");\nconst std = @import(\"std\");\n",
+        b,
+    );
 }
 
 test "formatFile sorts a .zig path" {
@@ -1090,11 +1358,22 @@ test "formatFile sorts a .zig path" {
     defer testing.allocator.free(path);
     const config: Config = .{};
 
-    try testing.expectEqual(@as(usize, 0), try formatFile(testing.allocator, testing.io, path, &config));
+    try testing.expectEqual(
+        @as(usize, 0),
+        try formatFile(testing.allocator, testing.io, path, &config),
+    );
 
-    const result = try tmp.dir.readFileAlloc(testing.io, "a.zig", testing.allocator, .limited(4096));
+    const result = try tmp.dir.readFileAlloc(
+        testing.io,
+        "a.zig",
+        testing.allocator,
+        .limited(4096),
+    );
     defer testing.allocator.free(result);
-    try testing.expectEqualStrings("const std = @import(\"std\");\n\nconst zzz = @import(\"zzz.zig\");\n", result);
+    try testing.expectEqualStrings(
+        "const std = @import(\"std\");\n\nconst zzz = @import(\"zzz.zig\");\n",
+        result,
+    );
 }
 
 test "formatFile --check does not write" {
@@ -1108,11 +1387,22 @@ test "formatFile --check does not write" {
     defer testing.allocator.free(path);
     const config: Config = .{ .check = true };
 
-    try testing.expectEqual(@as(usize, 1), try formatFile(testing.allocator, testing.io, path, &config));
+    try testing.expectEqual(
+        @as(usize, 1),
+        try formatFile(testing.allocator, testing.io, path, &config),
+    );
 
-    const result = try tmp.dir.readFileAlloc(testing.io, "a.zig", testing.allocator, .limited(4096));
+    const result = try tmp.dir.readFileAlloc(
+        testing.io,
+        "a.zig",
+        testing.allocator,
+        .limited(4096),
+    );
     defer testing.allocator.free(result);
-    try testing.expectEqualStrings("const zzz = @import(\"zzz.zig\");\nconst std = @import(\"std\");\n", result);
+    try testing.expectEqualStrings(
+        "const zzz = @import(\"zzz.zig\");\nconst std = @import(\"std\");\n",
+        result,
+    );
 }
 
 test "formatFile formats a .zon path" {
@@ -1126,9 +1416,17 @@ test "formatFile formats a .zon path" {
     defer testing.allocator.free(path);
     const config: Config = .{};
 
-    try testing.expectEqual(@as(usize, 0), try formatFile(testing.allocator, testing.io, path, &config));
+    try testing.expectEqual(
+        @as(usize, 0),
+        try formatFile(testing.allocator, testing.io, path, &config),
+    );
 
-    const result = try tmp.dir.readFileAlloc(testing.io, "build.zig.zon", testing.allocator, .limited(4096));
+    const result = try tmp.dir.readFileAlloc(
+        testing.io,
+        "build.zig.zon",
+        testing.allocator,
+        .limited(4096),
+    );
     defer testing.allocator.free(result);
     try testing.expectEqualStrings(".{ .name = .fmttest, .paths = .{\"\"} }\n", result);
 }
@@ -1188,7 +1486,16 @@ test {
 test "inaccessible source path counts as a failure" {
     var buffer: [256]u8 = undefined;
     var writer = Io.Writer.fixed(&buffer);
-    const issues = try lintPath(testing.allocator, testing.io, "/dev/null/missing.zig", null, &.{}, false, null, &writer);
+    const issues = try lintPath(
+        testing.allocator,
+        testing.io,
+        "/dev/null/missing.zig",
+        null,
+        &.{},
+        false,
+        null,
+        &writer,
+    );
     try testing.expectEqual(@as(usize, 1), issues);
 }
 
@@ -1197,14 +1504,31 @@ test "unreadable file counts as a failure" {
     var writer = Io.Writer.fixed(&buffer);
     // `/dev/null` is a character device, so nothing can exist below it: the
     // read fails after a path lookup that would otherwise look fine.
-    const issues = try lintFileSimple(testing.allocator, testing.io, "/dev/null/missing.zig", &.{}, false, null, &writer);
+    const issues = try lintFileSimple(
+        testing.allocator,
+        testing.io,
+        "/dev/null/missing.zig",
+        &.{},
+        false,
+        null,
+        &writer,
+    );
     try testing.expectEqual(@as(usize, 1), issues);
 }
 
 test "directory that cannot be opened counts as a failure" {
     var buffer: [256]u8 = undefined;
     var writer = Io.Writer.fixed(&buffer);
-    const issues = try lintDirectory(testing.allocator, testing.io, "/dev/null/missing", null, &.{}, false, null, &writer);
+    const issues = try lintDirectory(
+        testing.allocator,
+        testing.io,
+        "/dev/null/missing",
+        null,
+        &.{},
+        false,
+        null,
+        &writer,
+    );
     try testing.expectEqual(@as(usize, 1), issues);
 }
 

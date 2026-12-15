@@ -33,7 +33,15 @@ const Document = struct {
     config: Config,
     in_scope: bool,
 
-    fn init(allocator: Allocator, io: Io, uri: []const u8, text: []const u8, version_number: i32, path: []const u8, root_path: ?[]const u8) !*Document {
+    fn init(
+        allocator: Allocator,
+        io: Io,
+        uri: []const u8,
+        text: []const u8,
+        version_number: i32,
+        path: []const u8,
+        root_path: ?[]const u8,
+    ) !*Document {
         const self = try allocator.create(Document);
         errdefer allocator.destroy(self);
 
@@ -62,7 +70,13 @@ const Document = struct {
             .version = version_number,
             .config_arena = config_arena,
             .config = config,
-            .in_scope = isZigFile(path) and inLintScope(allocator, io, root_path, path, config.paths),
+            .in_scope = isZigFile(path) and inLintScope(
+                allocator,
+                io,
+                root_path,
+                path,
+                config.paths,
+            ),
         };
         return self;
     }
@@ -92,7 +106,12 @@ pub const Handler = struct {
     zig_lib_path: ?[]const u8,
     root_path: ?[]const u8,
 
-    pub fn init(allocator: Allocator, io: Io, transport: *protocol.Transport, zig_lib_path: ?[]const u8) Handler {
+    pub fn init(
+        allocator: Allocator,
+        io: Io,
+        transport: *protocol.Transport,
+        zig_lib_path: ?[]const u8,
+    ) Handler {
         return .{
             .allocator = allocator,
             .io = io,
@@ -219,7 +238,15 @@ pub const Handler = struct {
         const item = params.textDocument;
         const path = try uriToPath(arena, item.uri) orelse "";
 
-        const document = try Document.init(self.allocator, self.io, item.uri, item.text, item.version, path, self.root_path);
+        const document = try Document.init(
+            self.allocator,
+            self.io,
+            item.uri,
+            item.text,
+            item.version,
+            path,
+            self.root_path,
+        );
         errdefer document.deinit();
 
         if (self.documents.fetchRemove(item.uri)) |old| {
@@ -248,8 +275,17 @@ pub const Handler = struct {
                     try text.appendSlice(self.allocator, whole.text);
                 },
                 .text_document_content_change_partial => |partial| {
-                    const loc = protocol.offsets.rangeToLoc(text.items, partial.range, self.offset_encoding);
-                    try text.replaceRange(self.allocator, loc.start, loc.end - loc.start, partial.text);
+                    const loc = protocol.offsets.rangeToLoc(
+                        text.items,
+                        partial.range,
+                        self.offset_encoding,
+                    );
+                    try text.replaceRange(
+                        self.allocator,
+                        loc.start,
+                        loc.end - loc.start,
+                        partial.text,
+                    );
                 },
             }
         }
@@ -360,7 +396,12 @@ pub const Handler = struct {
             const href_code = try arena.alloc(u8, code.len);
             for (code, 0..) |c, i| href_code[i] = std.ascii.toLower(c);
             try diagnostics.append(arena, .{
-                .range = diagnosticRange(document.text, diagnostic.line, diagnostic.column, self.offset_encoding),
+                .range = diagnosticRange(
+                    document.text,
+                    diagnostic.line,
+                    diagnostic.column,
+                    self.offset_encoding,
+                ),
                 .severity = .Warning,
                 .code = .{ .string = diagnostic.rule.code() },
                 .codeDescription = .{
@@ -388,7 +429,11 @@ pub const Handler = struct {
         );
     }
 
-    fn organizeImports(self: *Handler, arena: Allocator, document: *Document) !?protocol.types.WorkspaceEdit {
+    fn organizeImports(
+        self: *Handler,
+        arena: Allocator,
+        document: *Document,
+    ) !?protocol.types.WorkspaceEdit {
         if (!document.config.isRuleEnabled(.Z039)) return null;
 
         var config = Config.onlyRule(.Z039);
@@ -400,7 +445,11 @@ pub const Handler = struct {
         return edit;
     }
 
-    fn fixAll(self: *Handler, arena: Allocator, document: *Document) !?protocol.types.WorkspaceEdit {
+    fn fixAll(
+        self: *Handler,
+        arena: Allocator,
+        document: *Document,
+    ) !?protocol.types.WorkspaceEdit {
         var config = document.config;
         config.setRuleEnabled(.Z039, false);
 
@@ -427,10 +476,19 @@ pub const Handler = struct {
             if (diagnostic.fixes.len == 0) continue;
             if (!document.config.isRuleEnabled(diagnostic.rule)) continue;
 
-            const range = diagnosticRange(document.text, diagnostic.line, diagnostic.column, self.offset_encoding);
+            const range = diagnosticRange(
+                document.text,
+                diagnostic.line,
+                diagnostic.column,
+                self.offset_encoding,
+            );
             if (!rangesOverlap(range, requested_range)) continue;
 
-            const maybe_fixed = applyDiagnosticFixes(arena, document.text, diagnostic.fixes) catch continue;
+            const maybe_fixed = applyDiagnosticFixes(
+                arena,
+                document.text,
+                diagnostic.fixes,
+            ) catch continue;
             const fixed = maybe_fixed orelse continue;
             const edit = try self.fullEdit(arena, document, fixed);
             try actions.append(arena, .{ .code_action = .{
@@ -442,12 +500,21 @@ pub const Handler = struct {
         }
     }
 
-    fn fullEdit(self: *Handler, arena: Allocator, document: *Document, text: []const u8) !protocol.types.WorkspaceEdit {
+    fn fullEdit(
+        self: *Handler,
+        arena: Allocator,
+        document: *Document,
+        text: []const u8,
+    ) !protocol.types.WorkspaceEdit {
         const edits = try arena.alloc(protocol.types.TextEdit, 1);
         edits[0] = .{
             .range = .{
                 .start = .{ .line = 0, .character = 0 },
-                .end = protocol.offsets.indexToPosition(document.text, document.text.len, self.offset_encoding),
+                .end = protocol.offsets.indexToPosition(
+                    document.text,
+                    document.text.len,
+                    self.offset_encoding,
+                ),
             },
             .newText = text,
         };
@@ -500,14 +567,26 @@ fn lintDocument(arena: Allocator, io: Io, document: *Document, zig_lib_path: ?[]
     }
 
     const linter = if (resolver) |type_resolver|
-        Linter.initWithSemantics(arena, document.text, document.path, type_resolver, document.path, &document.config)
+        Linter.initWithSemantics(
+            arena,
+            document.text,
+            document.path,
+            type_resolver,
+            document.path,
+            &document.config,
+        )
     else
         Linter.init(arena, document.text, document.path, &document.config);
 
     return .{ .linter = linter, .graph = graph, .resolver = resolver };
 }
 
-fn createGraph(arena: Allocator, io: Io, path: []const u8, zig_lib_path: ?[]const u8) ?*ModuleGraph {
+fn createGraph(
+    arena: Allocator,
+    io: Io,
+    path: []const u8,
+    zig_lib_path: ?[]const u8,
+) ?*ModuleGraph {
     const graph = arena.create(ModuleGraph) catch return null;
     graph.* = ModuleGraph.init(arena, io, path, zig_lib_path) catch return null;
     return graph;
@@ -520,7 +599,13 @@ fn isZigFile(path: []const u8) bool {
 /// Mirrors the CLI's scope check. Config paths are relative to the workspace
 /// root from `initialize`, so an editor that starts the server in another
 /// directory still gets the project's lint scope.
-fn inLintScope(allocator: Allocator, io: Io, root_path: ?[]const u8, path: []const u8, scopes: []const []const u8) bool {
+fn inLintScope(
+    allocator: Allocator,
+    io: Io,
+    root_path: ?[]const u8,
+    path: []const u8,
+    scopes: []const []const u8,
+) bool {
     if (scopes.len == 0) return true;
 
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
@@ -552,7 +637,12 @@ fn diagnosticMessage(allocator: Allocator, diagnostic: Linter.Diagnostic) ![]con
     return message;
 }
 
-fn diagnosticRange(text: []const u8, line: u32, column: u32, encoding: protocol.offsets.Encoding) protocol.types.Range {
+fn diagnosticRange(
+    text: []const u8,
+    line: u32,
+    column: u32,
+    encoding: protocol.offsets.Encoding,
+) protocol.types.Range {
     const bounds = lineBounds(text, line -| 1);
     const start_index = bounds.start + @min(@as(usize, column -| 1), bounds.end - bounds.start);
     return .{
@@ -583,7 +673,10 @@ fn rangesOverlap(a: protocol.types.Range, b: protocol.types.Range) bool {
         protocol.offsets.orderPosition(b.start, a.end) != .gt;
 }
 
-fn allowsKind(only: ?[]const protocol.types.CodeAction.Kind, kind: protocol.types.CodeAction.Kind) bool {
+fn allowsKind(
+    only: ?[]const protocol.types.CodeAction.Kind,
+    kind: protocol.types.CodeAction.Kind,
+) bool {
     const requested = only orelse return true;
     for (requested) |candidate| {
         if (candidate.eql(kind)) return true;
@@ -620,7 +713,11 @@ fn requestedKind(
     return if (wants_generic) generic else null;
 }
 
-fn applyDiagnosticFixes(allocator: Allocator, source: [:0]const u8, fixes: []const Linter.Fix) !?[:0]u8 {
+fn applyDiagnosticFixes(
+    allocator: Allocator,
+    source: [:0]const u8,
+    fixes: []const Linter.Fix,
+) !?[:0]u8 {
     if (fixes.len == 0) return null;
 
     const sorted = try allocator.dupe(Linter.Fix, fixes);
@@ -717,7 +814,9 @@ test "diagnosticRange uses UTF-16 positions" {
 }
 
 test "requestedKind prefers the ziglint action" {
-    const custom: protocol.types.CodeAction.Kind = .{ .custom_value = "source.organizeImports.ziglint" };
+    const custom: protocol.types.CodeAction.Kind = .{
+        .custom_value = "source.organizeImports.ziglint",
+    };
     const generic: protocol.types.CodeAction.Kind = .@"source.organizeImports";
     const selected = requestedKind(&.{custom}, generic, custom).?;
     try testing.expect(selected.eql(custom));

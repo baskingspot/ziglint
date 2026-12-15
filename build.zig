@@ -161,7 +161,11 @@ fn addPathInputs(b: *std.Build, run: *std.Build.Step.Run, lazy_path: std.Build.L
 fn getVersion(b: *std.Build) []const u8 {
     // A Nix build has no `.git`, so the package passes the version it read
     // from build.zig.zon. Everything else asks git for the described tag.
-    if (b.option([]const u8, "version", "The version to report; defaults to `git describe`")) |version| {
+    if (b.option(
+        []const u8,
+        "version",
+        "The version to report; defaults to `git describe`",
+    )) |version| {
         return version;
     }
 

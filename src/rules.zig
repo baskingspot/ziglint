@@ -111,7 +111,12 @@ pub const Rule = enum(u16) {
     const dim = "\x1b[2m";
     const reset = "\x1b[0m";
 
-    pub fn writeMessage(self: Rule, writer: *Io.Writer, context: []const u8, use_color: bool) !void {
+    pub fn writeMessage(
+        self: Rule,
+        writer: *Io.Writer,
+        context: []const u8,
+        use_color: bool,
+    ) !void {
         const b = if (use_color) blue else "";
         const y = if (use_color) yellow else "";
         const m = if (use_color) magenta else "";
@@ -120,8 +125,15 @@ pub const Rule = enum(u16) {
         const r = if (use_color) reset else "";
 
         switch (self) {
-            .Z001 => try writer.print("function {s}'{s}'{s} should be camelCase", .{ y, context, r }),
-            .Z002 => try writer.print("initialized variable {s}'{s}'{s} uses a named discard; rename it if used or write {s}`_ = expression;`{s} to discard the value", .{ y, context, r, d, r }),
+            .Z001 => try writer.print(
+                "function {s}'{s}'{s} should be camelCase",
+                .{ y, context, r },
+            ),
+            .Z002 => try writer.print(
+                "initialized variable {s}'{s}'{s} uses a named discard; " ++
+                    "rename it if used or write {s}`_ = expression;`{s} to discard the value",
+                .{ y, context, r, d, r },
+            ),
             .Z003 => {
                 try writer.writeAll("parse error");
                 if (context.len > 0) try writer.print(": {s}", .{context});
@@ -129,15 +141,29 @@ pub const Rule = enum(u16) {
             .Z004 => {
                 const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
                 const name = context[0..sep];
-                const type_name = if (sep < context.len) context[sep + 1 ..] else "the explicit type";
-                try writer.print("prefer type annotation {s}'{s}'{s} with an anonymous initializer for {s}'{s}'{s}; preserve the declaration kind, modifiers, and fields", .{
-                    m, type_name, r, y, name, r,
-                });
+                const type_name = if (sep < context.len)
+                    context[sep + 1 ..]
+                else
+                    "the explicit type";
+                try writer.print(
+                    "prefer type annotation {s}'{s}'{s} with an anonymous initializer " ++
+                        "for {s}'{s}'{s}; preserve the declaration kind, modifiers, and fields",
+                    .{ m, type_name, r, y, name, r },
+                );
             },
-            .Z005 => try writer.print("type function {s}'{s}'{s} should be PascalCase", .{ y, context, r }),
-            .Z006 => try writer.print("variable {s}'{s}'{s} should be snake_case", .{ y, context, r }),
+            .Z005 => try writer.print(
+                "type function {s}'{s}'{s} should be PascalCase",
+                .{ y, context, r },
+            ),
+            .Z006 => try writer.print(
+                "variable {s}'{s}'{s} should be snake_case",
+                .{ y, context, r },
+            ),
             .Z007 => try writer.print("duplicate import {s}'{s}'{s}", .{ y, context, r }),
-            .Z009 => try writer.print("file {s}'{s}'{s} has top-level fields and should be PascalCase", .{ y, context, r }),
+            .Z009 => try writer.print(
+                "file {s}'{s}'{s} has top-level fields and should be PascalCase",
+                .{ y, context, r },
+            ),
             // syntax highlight: .{...} over Type{...}
             // context is "preferred\x00original" format
             .Z010 => {
@@ -151,42 +177,69 @@ pub const Rule = enum(u16) {
                 try writer.print("{s}`{s}", .{ d, r });
             },
             .Z011 => try writer.print("{s}", .{context}),
-            .Z012 => try writer.print("public function exposes private type {s}'{s}'{s}", .{ y, context, r }),
+            .Z012 => try writer.print(
+                "public function exposes private type {s}'{s}'{s}",
+                .{ y, context, r },
+            ),
             .Z013 => try writer.print("unused import {s}'{s}'{s}", .{ y, context, r }),
-            .Z014 => try writer.print("error set {s}'{s}'{s} should be PascalCase", .{ y, context, r }),
-            .Z015 => try writer.print("public function exposes private error set {s}'{s}'{s}", .{ y, context, r }),
+            .Z014 => try writer.print(
+                "error set {s}'{s}'{s} should be PascalCase",
+                .{ y, context, r },
+            ),
+            .Z015 => try writer.print(
+                "public function exposes private error set {s}'{s}'{s}",
+                .{ y, context, r },
+            ),
             .Z016 => {
                 // assert=blue, and/or=purple, a/b=yellow, punctuation=dim
                 // `assert(a and b)` -> `assert(a); assert(b);`
-                try writer.print("split compound assert: {s}`{s}{s}assert{s}{s}({s}{s}a{s} {s}{s}{s} {s}b{s}{s})`{s}", .{
-                    d, r, b, r, d, r, y, r, p, context, r, y, r, d, r,
-                });
-                try writer.print(" -> {s}`{s}{s}assert{s}{s}({s}{s}a{s}{s}); {s}{s}assert{s}{s}({s}{s}b{s}{s});`{s}", .{
-                    d, r, b, r, d, r, y, r, d, r, b, r, d, r, y, r, d, r,
-                });
+                try writer.print(
+                    "split compound assert: " ++
+                        "{s}`{s}{s}assert{s}{s}({s}{s}a{s} {s}{s}{s} {s}b{s}{s})`{s}",
+                    .{ d, r, b, r, d, r, y, r, p, context, r, y, r, d, r },
+                );
+                try writer.print(
+                    " -> {s}`{s}{s}assert{s}{s}({s}{s}a{s}{s}); " ++
+                        "{s}{s}assert{s}{s}({s}{s}b{s}{s});`{s}",
+                    .{ d, r, b, r, d, r, y, r, d, r, b, r, d, r, y, r, d, r },
+                );
             },
             // return/try/const=purple, expr/value=yellow, punctuation=dim
             .Z017 => {
-                try writer.print("avoid {s}try{s} in {s}return{s}; hoist it to preserve payload coercion: {s}`{s}{s}const{s} {s}value{s} = {s}try{s} {s}{s}{s}; {s}return{s} {s}value{s};{s}`{s}", .{
-                    p, r, p, r, d, r, p, r, y, r, p, r, y, context, d, p, r, y, r, d, r,
-                });
+                try writer.print(
+                    "avoid {s}try{s} in {s}return{s}; hoist it to preserve payload coercion: " ++
+                        "{s}`{s}{s}const{s} {s}value{s} = {s}try{s} {s}{s}{s}; " ++
+                        "{s}return{s} {s}value{s};{s}`{s}",
+                    .{ p, r, p, r, d, r, p, r, y, r, p, r, y, context, d, p, r, y, r, d, r },
+                );
             },
             // redundant @as when type is already known from context
             // context is type name
             .Z018 => {
-                try writer.print("redundant {s}@as{s}{s}({s}{s}{s}{s}, ...){s}: type {s}{s}{s} already known from context", .{
-                    b, r, d, r, m, context, d, r, m, context, r,
-                });
+                try writer.print(
+                    "redundant {s}@as{s}{s}({s}{s}{s}{s}, ...){s}: " ++
+                        "type {s}{s}{s} already known from context",
+                    .{ b, r, d, r, m, context, d, r, m, context, r },
+                );
             },
             // @This() in named struct - use the type name
             .Z019 => {
-                try writer.print("{s}@This(){s} used in named struct; use {s}'{s}'{s} instead", .{ b, r, y, context, r });
+                try writer.print(
+                    "{s}@This(){s} used in named struct; use {s}'{s}'{s} instead",
+                    .{ b, r, y, context, r },
+                );
             },
             .Z020 => {
                 if (context.len > 0) {
-                    try writer.print("inline {s}@This(){s} in named struct; use {s}'{s}'{s} instead", .{ b, r, y, context, r });
+                    try writer.print(
+                        "inline {s}@This(){s} in named struct; use {s}'{s}'{s} instead",
+                        .{ b, r, y, context, r },
+                    );
                 } else {
-                    try writer.print("inline {s}@This(){s}; assign it to {s}`const Self = @This();`{s}", .{ b, r, d, r });
+                    try writer.print(
+                        "inline {s}@This(){s}; assign it to {s}`const Self = @This();`{s}",
+                        .{ b, r, d, r },
+                    );
                 }
             },
             // file-struct @This() alias should match filename
@@ -195,11 +248,18 @@ pub const Rule = enum(u16) {
                 const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
                 const alias = context[0..sep];
                 const expected = if (sep < context.len) context[sep + 1 ..] else context;
-                try writer.print("{s}@This(){s} alias {s}'{s}'{s} should match filename {s}'{s}'{s} or be {s}'Self'{s}", .{ b, r, y, alias, r, y, expected, r, y, r });
+                try writer.print(
+                    "{s}@This(){s} alias {s}'{s}'{s} should match filename " ++
+                        "{s}'{s}'{s} or be {s}'Self'{s}",
+                    .{ b, r, y, alias, r, y, expected, r, y, r },
+                );
             },
             // @This() alias in anonymous/local struct should be Self
             .Z022 => {
-                try writer.print("{s}@This(){s} alias {s}'{s}'{s} should be {s}'Self'{s}", .{ b, r, y, context, r, y, r });
+                try writer.print(
+                    "{s}@This(){s} alias {s}'{s}'{s} should be {s}'Self'{s}",
+                    .{ b, r, y, context, r, y, r },
+                );
             },
             // argument order: type params, Allocator, Io, then other args
             // context is "current_kind\x00expected_before" format
@@ -207,7 +267,10 @@ pub const Rule = enum(u16) {
                 const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
                 const current = context[0..sep];
                 const before = if (sep < context.len) context[sep + 1 ..] else "";
-                try writer.print("{s}'{s}'{s} parameter should come before {s}'{s}'{s}", .{ y, current, r, y, before, r });
+                try writer.print(
+                    "{s}'{s}'{s} parameter should come before {s}'{s}'{s}",
+                    .{ y, current, r, y, before, r },
+                );
             },
             // line length exceeds limit
             // context is "actual_len\x00max_len" format
@@ -215,21 +278,29 @@ pub const Rule = enum(u16) {
                 const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
                 const actual = context[0..sep];
                 const max = if (sep < context.len) context[sep + 1 ..] else "120";
-                try writer.print("line exceeds {s}{s}{s} bytes ({s}{s}{s} bytes)", .{ y, max, r, y, actual, r });
+                try writer.print(
+                    "line exceeds {s}{s}{s} bytes ({s}{s}{s} bytes)",
+                    .{ y, max, r, y, actual, r },
+                );
             },
             // redundant catch: `catch |err| return err` -> use `try`
             // catch=purple, try=purple, expr=yellow, punctuation=dim
             .Z025 => {
-                try writer.print("redundant {s}catch{s}: {s}`{s}{s}catch{s} {s}|{s}{s}{s}{s}| {s}{s}return{s} {s}{s}{s}`{s} -> use {s}try{s}", .{
-                    p, r, d, r, p, r, d, r, y, context, d, r, p, r, y, context, d, r, p, r,
-                });
+                try writer.print(
+                    "redundant {s}catch{s}: " ++
+                        "{s}`{s}{s}catch{s} {s}|{s}{s}{s}{s}| " ++
+                        "{s}{s}return{s} {s}{s}{s}`{s} -> use {s}try{s}",
+                    .{ p, r, d, r, p, r, d, r, y, context, d, r, p, r, y, context, d, r, p, r },
+                );
             },
             // suppressed error: empty catch block swallows errors
             // catch=purple, punctuation=dim
             .Z026 => {
-                try writer.print("empty {s}catch{s} block suppresses errors: {s}`{s}{s}catch{s} {s}{{}}{s}{s}`{s}", .{
-                    p, r, d, r, p, r, d, r, d, r,
-                });
+                try writer.print(
+                    "empty {s}catch{s} block suppresses errors: " ++
+                        "{s}`{s}{s}catch{s} {s}{{}}{s}{s}`{s}",
+                    .{ p, r, d, r, p, r, d, r, d, r },
+                );
             },
             // instance.decl -> Type.decl
             // context is "field_name\x00type_name"
@@ -237,29 +308,41 @@ pub const Rule = enum(u16) {
                 const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
                 const field = context[0..sep];
                 const type_name = if (sep < context.len) context[sep + 1 ..] else "";
-                try writer.print("access {s}'{s}'{s} through type {s}'{s}'{s} instead of instance", .{
-                    y, field, r, m, type_name, r,
-                });
+                try writer.print(
+                    "access {s}'{s}'{s} through type {s}'{s}'{s} instead of instance",
+                    .{ y, field, r, m, type_name, r },
+                );
             },
             .Z028 => {
-                try writer.print("inline {s}@import{s}; assign to a top-level {s}const{s}", .{ b, r, p, r });
+                try writer.print(
+                    "inline {s}@import{s}; assign to a top-level {s}const{s}",
+                    .{ b, r, p, r },
+                );
             },
             .Z029 => {
-                try writer.print("redundant {s}@as{s}{s}({s}{s}{s}{s}, ...){s}: type {s}{s}{s} already known from context", .{
-                    b, r, d, r, m, context, d, r, m, context, r,
-                });
+                try writer.print(
+                    "redundant {s}@as{s}{s}({s}{s}{s}{s}, ...){s}: " ++
+                        "type {s}{s}{s} already known from context",
+                    .{ b, r, d, r, m, context, d, r, m, context, r },
+                );
             },
             .Z030 => {
                 const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
                 const param_name = context[0..sep];
                 const reason = if (sep < context.len) context[sep + 1 ..] else "";
-                try writer.print("{s}deinit{s} should set {s}{s}.* = undefined{s}", .{ y, r, b, param_name, r });
+                try writer.print(
+                    "{s}deinit{s} should set {s}{s}.* = undefined{s}",
+                    .{ y, r, b, param_name, r },
+                );
                 if (reason.len > 0) {
                     try writer.print(" ({s})", .{reason});
                 }
             },
             .Z031 => {
-                try writer.print("identifier {s}'{s}'{s} has underscore prefix; avoid {s}_like_this{s} naming", .{ y, context, r, y, r });
+                try writer.print(
+                    "identifier {s}'{s}'{s} has underscore prefix; avoid {s}_like_this{s} naming",
+                    .{ y, context, r, y, r },
+                );
             },
             .Z032 => {
                 // context is "name\x00suggestion"
@@ -267,9 +350,15 @@ pub const Rule = enum(u16) {
                 const name = context[0..sep];
                 const suggestion = if (sep < context.len) context[sep + 1 ..] else "";
                 if (suggestion.len > 0) {
-                    try writer.print("acronym in {s}'{s}'{s} should use standard casing: {s}'{s}'{s}", .{ y, name, r, y, suggestion, r });
+                    try writer.print(
+                        "acronym in {s}'{s}'{s} should use standard casing: {s}'{s}'{s}",
+                        .{ y, name, r, y, suggestion, r },
+                    );
                 } else {
-                    try writer.print("acronym in {s}'{s}'{s} should use standard casing", .{ y, name, r });
+                    try writer.print(
+                        "acronym in {s}'{s}'{s} should use standard casing",
+                        .{ y, name, r },
+                    );
                 }
             },
             .Z033 => {
@@ -277,29 +366,47 @@ pub const Rule = enum(u16) {
                 const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
                 const name = context[0..sep];
                 const word = if (sep < context.len) context[sep + 1 ..] else "";
-                try writer.print("type name {s}'{s}'{s} contains redundant word {s}'{s}'{s}", .{ y, name, r, y, word, r });
+                try writer.print(
+                    "type name {s}'{s}'{s} contains redundant word {s}'{s}'{s}",
+                    .{ y, name, r, y, word, r },
+                );
             },
             // A literal with no placeholders needs no fmt/args pair.
             .Z034 => {
-                try writer.print("{s}print{s}{s}() has no format placeholders and empty args; use {s}writeAll{s}{s}() instead", .{ b, r, d, b, r, d });
+                try writer.print(
+                    "{s}print{s}{s}() has no format placeholders and empty args; " ++
+                        "use {s}writeAll{s}{s}() instead",
+                    .{ b, r, d, b, r, d },
+                );
             },
             // context is "alias\x00qualified_path" format
             .Z035 => {
                 const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
                 const alias = context[0..sep];
                 const path = if (sep < context.len) context[sep + 1 ..] else "";
-                try writer.print("use alias {s}'{s}'{s} instead of {s}'{s}'{s}", .{ y, alias, r, y, path, r });
+                try writer.print(
+                    "use alias {s}'{s}'{s} instead of {s}'{s}'{s}",
+                    .{ y, alias, r, y, path, r },
+                );
             },
             .Z036 => try writeTestingExpectMessage(writer, context, b, y, m, d, r),
-            .Z037 => try writer.print("unused container declaration {s}'{s}'{s}", .{ y, context, r }),
+            .Z037 => try writer.print(
+                "unused container declaration {s}'{s}'{s}",
+                .{ y, context, r },
+            ),
             // context is "name\x00type" format
             .Z038 => {
                 const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
                 const name = context[0..sep];
-                const type_name = if (sep < context.len) context[sep + 1 ..] else "the receiver type";
-                try writer.print("prefer type annotation {s}'{s}'{s} with an anonymous method call for {s}'{s}'{s}", .{
-                    m, type_name, r, y, name, r,
-                });
+                const type_name = if (sep < context.len)
+                    context[sep + 1 ..]
+                else
+                    "the receiver type";
+                try writer.print(
+                    "prefer type annotation {s}'{s}'{s} with an anonymous method call " ++
+                        "for {s}'{s}'{s}",
+                    .{ m, type_name, r, y, name, r },
+                );
             },
             .Z039 => try writer.writeAll("import block is not sorted"),
         }
@@ -423,16 +530,31 @@ fn writeTestingExpectMessage(
         const color = if (idx == 0 and pattern.replacement_type_param) m else y;
         try writer.print("{s}{s}{s}", .{ color, param, r });
     }
-    try writer.print("{s}){s} instead of {s}expect{s}{s}({s}{s}std{s}{s}.{s}{s}{s}{s}{s}.{s}{s}{s}{s}{s}({s}", .{
-        d, r, b, r, d, r, y, r, d, r, y, pattern.module, r, d, r, b, pattern.func, r, d, r,
-    });
+    try writer.print(
+        "{s}){s} instead of {s}expect{s}{s}({s}{s}std{s}{s}." ++
+            "{s}{s}{s}{s}{s}.{s}{s}{s}{s}{s}({s}",
+        .{ d, r, b, r, d, r, y, r, d, r, y, pattern.module, r, d, r, b, pattern.func, r, d, r },
+    );
     if (pattern.origTypeLabel()) |orig_type| {
         try writer.print("{s}{s}{s}{s}, {s}", .{ m, orig_type, r, d, r });
     }
     try writer.print("{s}...)){s}", .{ d, r });
 }
 
-fn writeHighlightedStructInit(writer: *Io.Writer, code: []const u8, type_color: []const u8, dim: []const u8, reset: []const u8) !void {
+fn isHighlightDelimiter(byte: u8) bool {
+    return switch (byte) {
+        '{', '}', '.', ',', '=', ' ' => true,
+        else => false,
+    };
+}
+
+fn writeHighlightedStructInit(
+    writer: *Io.Writer,
+    code: []const u8,
+    type_color: []const u8,
+    dim: []const u8,
+    reset: []const u8,
+) !void {
     const yellow = "\x1b[33m";
     // Handle truncated case: "Type{" -> "Type{...}"
     const is_truncated = std.mem.endsWith(u8, code, "{");
@@ -472,7 +594,7 @@ fn writeHighlightedStructInit(writer: *Io.Writer, code: []const u8, type_color: 
         } else {
             // Find end of identifier/value
             const start = i;
-            while (i < code.len and code[i] != '{' and code[i] != '}' and code[i] != '.' and code[i] != ',' and code[i] != '=' and code[i] != ' ') : (i += 1) {}
+            while (i < code.len and !isHighlightDelimiter(code[i])) : (i += 1) {}
             const token = code[start..i];
             if (!in_braces) {
                 // Type name before { - magenta
@@ -537,7 +659,8 @@ test "Z017 recommends a coercion-preserving rewrite" {
     try Rule.Z017.writeMessage(&output.writer, "allocThing()", false);
 
     try testing.expectEqualStrings(
-        "avoid try in return; hoist it to preserve payload coercion: `const value = try allocThing(); return value;`",
+        "avoid try in return; hoist it to preserve payload coercion: " ++
+            "`const value = try allocThing(); return value;`",
         output.written(),
     );
 }
@@ -549,7 +672,8 @@ test "Z002 recommends valid fixes for named discards" {
     try Rule.Z002.writeMessage(&output.writer, "_result", false);
 
     try testing.expectEqualStrings(
-        "initialized variable '_result' uses a named discard; rename it if used or write `_ = expression;` to discard the value",
+        "initialized variable '_result' uses a named discard; " ++
+            "rename it if used or write `_ = expression;` to discard the value",
         output.written(),
     );
 }
@@ -570,7 +694,8 @@ test "Z004 recommends preserving the declaration" {
     try Rule.Z004.writeMessage(&output.writer, "point\x00Point", false);
 
     try testing.expectEqualStrings(
-        "prefer type annotation 'Point' with an anonymous initializer for 'point'; preserve the declaration kind, modifiers, and fields",
+        "prefer type annotation 'Point' with an anonymous initializer " ++
+            "for 'point'; preserve the declaration kind, modifiers, and fields",
         output.written(),
     );
 }
@@ -581,7 +706,10 @@ test "Z020 recommends the enclosing named struct" {
 
     try Rule.Z020.writeMessage(&output.writer, "Widget", false);
 
-    try testing.expectEqualStrings("inline @This() in named struct; use 'Widget' instead", output.written());
+    try testing.expectEqualStrings(
+        "inline @This() in named struct; use 'Widget' instead",
+        output.written(),
+    );
 }
 
 test "Z020 recommends Self for an anonymous struct" {
@@ -590,7 +718,10 @@ test "Z020 recommends Self for an anonymous struct" {
 
     try Rule.Z020.writeMessage(&output.writer, "", false);
 
-    try testing.expectEqualStrings("inline @This(); assign it to `const Self = @This();`", output.written());
+    try testing.expectEqualStrings(
+        "inline @This(); assign it to `const Self = @This();`",
+        output.written(),
+    );
 }
 
 test "Z021 includes both accepted aliases" {
@@ -609,7 +740,11 @@ test "Z030 uses the receiver name" {
     var output: Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
 
-    try Rule.Z030.writeMessage(&output.writer, "value\x00has early return before invalidation", false);
+    try Rule.Z030.writeMessage(
+        &output.writer,
+        "value\x00has early return before invalidation",
+        false,
+    );
 
     try testing.expectEqualStrings(
         "deinit should set value.* = undefined (has early return before invalidation)",
@@ -623,7 +758,10 @@ test "Z035 names the alias and the qualified path" {
 
     try Rule.Z035.writeMessage(&output.writer, "testing\x00std.testing", false);
 
-    try testing.expectEqualStrings("use alias 'testing' instead of 'std.testing'", output.written());
+    try testing.expectEqualStrings(
+        "use alias 'testing' instead of 'std.testing'",
+        output.written(),
+    );
 }
 
 test "every rule documents itself" {
@@ -668,19 +806,23 @@ test "Z036 formats each specific testing assertion" {
     const cases = [_]struct { context: []const u8, expected: []const u8 }{
         .{
             .context = "startsWith",
-            .expected = "use expectStringStartsWith(actual, expected) instead of expect(std.mem.startsWith(u8, ...))",
+            .expected = "use expectStringStartsWith(actual, expected) " ++
+                "instead of expect(std.mem.startsWith(u8, ...))",
         },
         .{
             .context = "endsWith",
-            .expected = "use expectStringEndsWith(actual, expected) instead of expect(std.mem.endsWith(u8, ...))",
+            .expected = "use expectStringEndsWith(actual, expected) " ++
+                "instead of expect(std.mem.endsWith(u8, ...))",
         },
         .{
             .context = "eql_u8",
-            .expected = "use expectEqualStrings(expected, actual) instead of expect(std.mem.eql(u8, ...))",
+            .expected = "use expectEqualStrings(expected, actual) " ++
+                "instead of expect(std.mem.eql(u8, ...))",
         },
         .{
             .context = "eql_slice",
-            .expected = "use expectEqualSlices(T, expected, actual) instead of expect(std.mem.eql(T, ...))",
+            .expected = "use expectEqualSlices(T, expected, actual) " ++
+                "instead of expect(std.mem.eql(T, ...))",
         },
         .{
             .context = "meta_eql",
@@ -688,11 +830,13 @@ test "Z036 formats each specific testing assertion" {
         },
         .{
             .context = "approxEqAbs",
-            .expected = "use expectApproxEqAbs(expected, actual, tolerance) instead of expect(std.math.approxEqAbs(...))",
+            .expected = "use expectApproxEqAbs(expected, actual, tolerance) " ++
+                "instead of expect(std.math.approxEqAbs(...))",
         },
         .{
             .context = "approxEqRel",
-            .expected = "use expectApproxEqRel(expected, actual, tolerance) instead of expect(std.math.approxEqRel(...))",
+            .expected = "use expectApproxEqRel(expected, actual, tolerance) " ++
+                "instead of expect(std.math.approxEqRel(...))",
         },
     };
 

@@ -85,7 +85,11 @@ fn byCode(_: void, a: Rule, b: Rule) bool {
 
 /// Reads the YAML frontmatter a rule note carries and returns the two fields
 /// this uses, plus the body with the frontmatter removed.
-fn splitFrontmatter(text: []const u8) struct { rule: []const u8, title: []const u8, body: []const u8 } {
+fn splitFrontmatter(text: []const u8) struct {
+    rule: []const u8,
+    title: []const u8,
+    body: []const u8,
+} {
     var frontmatter: []const u8 = "";
     var body = text;
     if (std.mem.startsWith(u8, text, "---\n")) {
@@ -110,7 +114,9 @@ fn splitFrontmatter(text: []const u8) struct { rule: []const u8, title: []const 
 }
 
 fn unquote(text: []const u8) []const u8 {
-    if (text.len >= 2 and text[0] == '"' and text[text.len - 1] == '"') return text[1 .. text.len - 1];
+    if (text.len >= 2 and text[0] == '"' and text[text.len - 1] == '"') {
+        return text[1 .. text.len - 1];
+    }
     return text;
 }
 
@@ -129,7 +135,15 @@ fn readRules(allocator: Allocator, io: Io, dir: []const u8) ![]const Rule {
     return rules.toOwnedSlice(allocator);
 }
 
-fn writePage(allocator: Allocator, io: Io, dir: []const u8, name: []const u8, title: []const u8, template: []const u8, body: []const u8) !void {
+fn writePage(
+    allocator: Allocator,
+    io: Io,
+    dir: []const u8,
+    name: []const u8,
+    title: []const u8,
+    template: []const u8,
+    body: []const u8,
+) !void {
     const escaped = try escapeToml(allocator, title);
     const page = try allocator.print(
         "+++\ntitle = \"{s}\"\ntemplate = \"{s}\"\n+++\n\n{s}\n",
@@ -169,7 +183,12 @@ fn writeRules(allocator: Allocator, io: Io, content_dir: []const u8, rules: []co
 
     var index: std.ArrayList(u8) = .empty;
     try index.appendSlice(allocator, "# Rules\n\n");
-    try index.appendSlice(allocator, "`ziglint --explain RULE` prints one of these in the terminal. The examples are the ones the doc tests run, so a rule that stops behaving as written fails CI.\n\n");
+    try index.appendSlice(
+        allocator,
+        "`ziglint --explain RULE` prints one of these in the terminal. " ++
+            "The examples are the ones the doc tests run, " ++
+            "so a rule that stops behaving as written fails CI.\n\n",
+    );
     for (rules) |rule| {
         const slug = try lowercase(allocator, rule.code);
         try writePage(
@@ -181,7 +200,10 @@ fn writeRules(allocator: Allocator, io: Io, content_dir: []const u8, rules: []co
             "page.html",
             try protectTera(allocator, try ruleLinks(allocator, rule.body)),
         );
-        try index.appendSlice(allocator, try allocator.print("- [{s}: {s}]({s}/)\n", .{ rule.code, rule.title, slug }));
+        try index.appendSlice(
+            allocator,
+            try allocator.print("- [{s}: {s}]({s}/)\n", .{ rule.code, rule.title, slug }),
+        );
     }
     try writePage(allocator, io, dir, "_index.md", "Rules", "index.html", index.items);
 }
@@ -197,7 +219,10 @@ fn ruleLinks(allocator: Allocator, body: []const u8) ![]const u8 {
         if (rest.len < after + 6) break;
         const code = rest[after .. after + 3];
         const tail = rest[after + 3 ..];
-        if (!std.mem.startsWith(u8, tail, ".md)") or !std.ascii.isDigit(code[0]) or !std.ascii.isDigit(code[1]) or !std.ascii.isDigit(code[2])) {
+        if (!std.mem.startsWith(u8, tail, ".md)") or
+            !std.ascii.isDigit(code[0]) or !std.ascii.isDigit(code[1]) or
+            !std.ascii.isDigit(code[2]))
+        {
             try out.appendSlice(allocator, rest[0..after]);
             rest = rest[after..];
             continue;

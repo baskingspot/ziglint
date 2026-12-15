@@ -124,8 +124,18 @@ pub fn analyze(arena: Allocator, tree: *const Ast, source: [:0]const u8) !?Plan 
         changed = false;
         for (candidates.items) |*candidate| {
             if (candidate.resolved) continue;
-            const resolved = (try resolveExpr(arena, tree, candidate.init, &roots, candidate.node, candidate.binding)) orelse continue;
-            try resolved_candidates.append(arena, .{ .candidate = candidate.*, .resolved = resolved });
+            const resolved = (try resolveExpr(
+                arena,
+                tree,
+                candidate.init,
+                &roots,
+                candidate.node,
+                candidate.binding,
+            )) orelse continue;
+            try resolved_candidates.append(
+                arena,
+                .{ .candidate = candidate.*, .resolved = resolved },
+            );
             try roots.put(arena, candidate.binding, .{
                 .path = resolved.path,
                 .full_path = resolved.full_path,
@@ -284,7 +294,11 @@ pub fn analyze(arena: Allocator, tree: *const Ast, source: [:0]const u8) !?Plan 
         }
         if (first_non_entry) |boundary| {
             const stop = attachedStart(tree, source, boundary.node);
-            if (gapNewlines(source, source_order[in_place_count - 1].source_end, stop) == null) return null;
+            if (gapNewlines(
+                source,
+                source_order[in_place_count - 1].source_end,
+                stop,
+            ) == null) return null;
         }
     }
 
@@ -304,7 +318,11 @@ pub fn analyze(arena: Allocator, tree: *const Ast, source: [:0]const u8) !?Plan 
         while (i < in_place_count) : (i += 1) {
             const previous = source_order[i - 1];
             const next = source_order[i];
-            const gap = gapNewlines(source, previous.source_end, next.source_start) orelse return null;
+            const gap = gapNewlines(
+                source,
+                previous.source_end,
+                next.source_start,
+            ) orelse return null;
             const want: usize = if (blankBetween(previous, next)) 2 else 1;
             if (gap != want) {
                 issue = true;
@@ -348,14 +366,21 @@ pub fn analyze(arena: Allocator, tree: *const Ast, source: [:0]const u8) !?Plan 
     }
 
     const block_start: usize = if (header_end) |end| end else 0;
-    const block_end: usize = if (first_non_entry) |boundary| attachedStart(tree, source, boundary.node) else source.len;
+    const block_end: usize = if (first_non_entry) |boundary| attachedStart(
+        tree,
+        source,
+        boundary.node,
+    ) else source.len;
 
     var deletions: std.ArrayList(Deletion) = .empty;
     if (first_non_entry) |boundary| {
         for (source_order) |entry| {
             if (entry.order <= boundary.order) continue;
             const start = deletionStart(source, entry.line_start, block_end);
-            try deletions.append(arena, .{ .start = @intCast(start), .end = @intCast(entry.line_end) });
+            try deletions.append(
+                arena,
+                .{ .start = @intCast(start), .end = @intCast(entry.line_end) },
+            );
         }
     }
 
@@ -398,7 +423,14 @@ fn resolveExpr(
         .field_access => {
             const data = tree.nodeData(node).node_and_token;
             const field = tree.tokenSlice(data[1]);
-            const base = (try resolveExpr(arena, tree, data[0], roots, self_node, null)) orelse return null;
+            const base = (try resolveExpr(
+                arena,
+                tree,
+                data[0],
+                roots,
+                self_node,
+                null,
+            )) orelse return null;
             const full = try std.mem.concat(arena, u8, &.{ base.full_path, ".", field });
             return .{
                 .path = base.path,
@@ -412,9 +444,19 @@ fn resolveExpr(
             const root = roots.get(name) orelse return null;
             if (fallback_member) |member| {
                 const full = try std.mem.concat(arena, u8, &.{ root.full_path, ".", member });
-                return .{ .path = root.path, .full_path = full, .is_alias = true, .root = root.root };
+                return .{
+                    .path = root.path,
+                    .full_path = full,
+                    .is_alias = true,
+                    .root = root.root,
+                };
             }
-            return .{ .path = root.path, .full_path = root.full_path, .is_alias = true, .root = root.root };
+            return .{
+                .path = root.path,
+                .full_path = root.full_path,
+                .is_alias = true,
+                .root = root.root,
+            };
         },
         // A call result is a value, not an import. `const log =
         // @import("log.zig").scoped(.x);` stays where it is; Z028 owns it.
@@ -439,7 +481,12 @@ fn importPath(tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
     return literal[1 .. literal.len - 1];
 }
 
-fn makeEntry(tree: *const Ast, source: [:0]const u8, candidate: *const Candidate, resolved: Resolved) Entry {
+fn makeEntry(
+    tree: *const Ast,
+    source: [:0]const u8,
+    candidate: *const Candidate,
+    resolved: Resolved,
+) Entry {
     const first = tree.firstToken(candidate.node);
     const is_public = tree.tokenTag(first) == .keyword_pub;
     var doc_start: usize = tree.tokenStart(first);
@@ -475,8 +522,8 @@ fn makeEntry(tree: *const Ast, source: [:0]const u8, candidate: *const Candidate
     // A trailing `//` comment belongs to the line. Anything else after the
     // semicolon means the declaration shares a line with other code.
     var after = decl_end;
-    while (after < source.len and (source[after] == ' ' or source[after] == '\t' or source[after] == '\r')) after += 1;
-    if (after < source.len and source[after] == '/' and after + 1 < source.len and source[after + 1] == '/') {
+    while (after < source.len and isBlankOrCr(source[after])) after += 1;
+    if (std.mem.startsWith(u8, source[after..], "//")) {
         while (after < source.len and source[after] != '\n') after += 1;
         source_end = after;
     } else if (after < source.len and source[after] != '\n') {
@@ -580,7 +627,10 @@ fn headLessThan(lhs: Entry, rhs: Entry) bool {
         if (l != r) return l < r;
     }
     if (!std.mem.eql(u8, lhs.path, rhs.path)) return keyLess(lhs.path, rhs.path);
-    if (!std.mem.eql(u8, lhs.full_path, rhs.full_path)) return keyLess(lhs.full_path, rhs.full_path);
+    if (!std.mem.eql(u8, lhs.full_path, rhs.full_path)) return keyLess(
+        lhs.full_path,
+        rhs.full_path,
+    );
     if (!std.mem.eql(u8, lhs.binding, rhs.binding)) return keyLess(lhs.binding, rhs.binding);
     return lhs.order < rhs.order;
 }
@@ -591,7 +641,10 @@ fn blankBetween(previous: Entry, next: Entry) bool {
 }
 
 fn aliasLessThan(_: void, lhs: Entry, rhs: Entry) bool {
-    if (!std.mem.eql(u8, lhs.full_path, rhs.full_path)) return keyLess(lhs.full_path, rhs.full_path);
+    if (!std.mem.eql(u8, lhs.full_path, rhs.full_path)) return keyLess(
+        lhs.full_path,
+        rhs.full_path,
+    );
     if (!std.mem.eql(u8, lhs.binding, rhs.binding)) return keyLess(lhs.binding, rhs.binding);
     return lhs.order < rhs.order;
 }
@@ -666,10 +719,16 @@ fn plainCommentStart(source: []const u8, start: usize) usize {
     return pos;
 }
 
+fn isBlankOrCr(byte: u8) bool {
+    return byte == ' ' or byte == '\t' or byte == '\r';
+}
+
 fn headerEnd(tree: *const Ast, source: []const u8) ?u32 {
     var end: ?u32 = null;
     var token: Ast.TokenIndex = 0;
-    while (token < tree.tokens.len and tree.tokenTag(token) == .container_doc_comment) : (token += 1) {
+    while (token < tree.tokens.len and
+        tree.tokenTag(token) == .container_doc_comment) : (token += 1)
+    {
         end = tree.tokenStart(token) + @as(u32, @intCast(tree.tokenSlice(token).len));
     }
     if (end != null) return end;
@@ -760,7 +819,10 @@ fn overlapsFmtOff(arena: Allocator, source: []const u8, entries: []const Entry) 
         if (line_end == source.len) break;
         pos = line_end + 1;
     }
-    if (off) |begin| try ranges.append(arena, .{ .start = @intCast(begin), .end = @intCast(source.len) });
+    if (off) |begin| try ranges.append(
+        arena,
+        .{ .start = @intCast(begin), .end = @intCast(source.len) },
+    );
     if (ranges.items.len == 0) return false;
 
     for (entries) |entry| {
@@ -1218,7 +1280,10 @@ test "a shared line reports without a fix" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const plan = (try analyzeSource(arena, "const b = @import(\"b.zig\"); const a = @import(\"a.zig\");\n")).?;
+    const plan = (try analyzeSource(
+        arena,
+        "const b = @import(\"b.zig\"); const a = @import(\"a.zig\");\n",
+    )).?;
     try testing.expect(!plan.fixable);
 }
 

@@ -86,7 +86,11 @@ fn parseMarkdown(allocator: Allocator, content: []const u8) !ParsedDoc {
             const probe_prefix = "\n<!-- compile-test: ";
             const compile_probe = if (std.mem.startsWith(u8, after_block, probe_prefix)) probe: {
                 const probe_start = probe_prefix.len;
-                const probe_end = std.mem.find(u8, after_block[probe_start..], " -->") orelse break :probe null;
+                const probe_end = std.mem.find(
+                    u8,
+                    after_block[probe_start..],
+                    " -->",
+                ) orelse break :probe null;
                 break :probe after_block[probe_start..][0..probe_end];
             } else null;
 
@@ -109,7 +113,12 @@ fn parseMarkdown(allocator: Allocator, content: []const u8) !ParsedDoc {
     };
 }
 
-fn runDocTest(allocator: Allocator, doc_path: []const u8, doc_test: DocTest, tmp_dir: *testing.TmpDir) !void {
+fn runDocTest(
+    allocator: Allocator,
+    doc_path: []const u8,
+    doc_test: DocTest,
+    tmp_dir: *testing.TmpDir,
+) !void {
     // Linter expects sentinel-terminated source
     const source = try allocator.allocSentinel(u8, doc_test.code.len, 0);
     defer allocator.free(source);
@@ -174,7 +183,10 @@ fn runDocTest(allocator: Allocator, doc_path: []const u8, doc_test: DocTest, tmp
             \\}}
         , .{ doc_test.code, probe });
         defer allocator.free(compile_source);
-        try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "doc_test.zig", .data = compile_source });
+        try tmp_dir.dir.writeFile(
+            testing.io,
+            .{ .sub_path = "doc_test.zig", .data = compile_source },
+        );
 
         try tmp_dir.dir.createDirPath(testing.io, "zig-cache");
         const cache_path = try tmp_dir.dir.realPathFileAlloc(testing.io, "zig-cache", allocator);

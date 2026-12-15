@@ -393,7 +393,11 @@ test "fixSource: respects a disabled rule" {
 
 test "fixSource: respects a ziglint-ignore comment" {
     const config: Config = .{ .rules = .{ .Z024 = .{ .max_length = 40 } } };
-    const source = "// ziglint-ignore: Z024\nconst x = some_function(parameter_one, parameter_two);\n";
+    const source =
+        \\// ziglint-ignore: Z024
+        \\const x = some_function(parameter_one, parameter_two);
+        \\
+    ;
     try testing.expectEqual(null, try fixWith(config, source));
 }
 
@@ -607,7 +611,11 @@ test "fixSource: fixes outside an ignored block still apply" {
     const fixed = (try fixSource(testing.allocator, source, filter, &stats)).?;
     defer testing.allocator.free(fixed);
 
-    try testing.expect(std.mem.find(u8, fixed, "const kept = some_function(parameter_one, parameter_two);") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        fixed,
+        "const kept = some_function(parameter_one, parameter_two);",
+    ) != null);
     try testing.expect(std.mem.find(u8, fixed, "other_function(\n") != null);
 }
 
