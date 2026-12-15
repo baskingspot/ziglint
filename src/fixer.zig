@@ -401,6 +401,26 @@ test "fixSource: respects a ziglint-ignore comment" {
     try testing.expectEqual(null, try fixWith(config, source));
 }
 
+test "fixSource: leaves a line under another rule's ignore alone" {
+    const config: Config = .{ .rules = .{ .Z024 = .{ .max_length = 40 } } };
+    const source =
+        \\// ziglint-ignore: Z026 -- best effort
+        \\const x = some_function(parameter_one, parameter_two) catch {};
+        \\
+    ;
+    try testing.expectEqual(null, try fixWith(config, source));
+}
+
+test "fixSource: leaves a line with a trailing ignore alone" {
+    const config: Config = .{ .rules = .{ .Z024 = .{ .max_length = 40 } } };
+    const source =
+        \\const x = some_function(parameter_one, parameter_two) catch {}; // ziglint-ignore: Z026
+        \\
+    ;
+    // The comment is long enough to overflow, but the code before it is too.
+    try testing.expectEqual(null, try fixWith(config, source));
+}
+
 test "fixSource: leaves a CRLF file alone" {
     // The renderer would rewrite every line ending, which is a bigger change
     // than the wrap itself.

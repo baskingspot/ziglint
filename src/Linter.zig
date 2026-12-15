@@ -4994,6 +4994,29 @@ fn lineHasIgnore(self: *Linter, line: usize, bit: u64) bool {
     return false;
 }
 
+/// True when any single-line ignore directive covers `line`: one attached to
+/// the line itself, or one in the contiguous comment block above it.
+fn hasSingleLineIgnore(self: *Linter, line: usize) bool {
+    if (self.lineHasAnyIgnore(line)) return true;
+
+    var check_line = line;
+    while (check_line > 0) {
+        check_line -= 1;
+        const prev_line = self.getLineText(check_line);
+        const trimmed = std.mem.trimStart(u8, prev_line, " \t");
+        if (!std.mem.startsWith(u8, trimmed, "//")) break;
+        if (self.lineHasAnyIgnore(check_line)) return true;
+    }
+    return false;
+}
+
+fn lineHasAnyIgnore(self: *Linter, line: usize) bool {
+    for (self.line_ignores.items) |entry| {
+        if (entry.line == line and entry.mask != 0) return true;
+    }
+    return false;
+}
+
 /// Collects ignore directives once per lint. This walks comment text itself
 /// rather than raw lines, so a `ziglint-ignore` inside a string literal is not
 /// mistaken for a directive.
@@ -5236,6 +5259,12 @@ fn reportLineLength(
     line_end: usize,
 ) void {
     if (self.isIgnored(line, .Z024)) return;
+    // Wrapping splits the line, so any directive that covered it would no
+    // longer cover the code after the first line. Leave such lines alone.
+    const fixes: []const Fix = if (self.hasSingleLineIgnore(line))
+        &.{}
+    else
+        self.lineWrapFixes(line_start, line_end, max_len);
 
     self.diagnostics.append(self.allocator, .{
         .path = self.path,
@@ -5243,7 +5272,7 @@ fn reportLineLength(
         .column = @intCast(max_len + 1),
         .rule = .Z024,
         .context = context,
-        .fixes = self.lineWrapFixes(line_start, line_end, max_len),
+        .fixes = fixes,
         // ziglint-ignore: Z026 -- on OOM the diagnostic is dropped, not the pass
     }) catch {};
 }
