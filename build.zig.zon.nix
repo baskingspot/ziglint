@@ -2,9 +2,11 @@
 {
   lib,
   fetchgit,
+  fetchurl,
   fetchzip,
   runCommand,
   zig_0_17,
+  zstd,
   name ? "zig-packages",
   # Accepted and ignored. Expressions from zon2nix before 0.8 built the
   # packages with `linkFarm`, and some callers override it with a version that
@@ -12,6 +14,7 @@
   # (https://codeberg.org/ziglang/zig/issues/32121). The packages are real
   # directories now, so the override is not needed, and is taken here only so
   # that passing it is not an error.
+  linkFarm ? null,
 }:
 let
   # A git repository, checked out the way Zig reads it: every file as
@@ -47,10 +50,10 @@ let
       rev = "ec93c34e2d4a4abcfea52d95ee795940d92936c2";
       hash = "sha256-+I9enntNdqAJ2vp6CpMypYM0QG1iqiS9viRG2hxe/00=";
     };
-    "stdx-0.7.0-CcWegjd2EwBXWoLyHcyJ4DDyeDccHhV4B6IDieleNaUw" = fetchzip {
+    "stdx-0.9.0-CcWegtThFwARvox8LunoU1ss7b8GUI_gb_ci1qrwTxyJ" = fetchzip {
       name = "stdx";
-      url = "https://baskingspot.dev/stdx/v0.7.0.tar.gz";
-      hash = "sha256-6OrKDekiYsw4tCgmLk/3IJM+40XbSVED+8CnrMhe/y4=";
+      url = "https://baskingspot.dev/stdx/v0.9.0.tar.gz";
+      hash = "sha256-VczvjKDTPzuxkBRaOZxy/gNRoBXANvet18fiMpefMVQ=";
     };
     "testingx-0.5.0-ib95-9FWAwAzwy03e-h52udEnWkVzuV-gCFJTp1IQ5rV" = fetchzip {
       name = "testingx";
