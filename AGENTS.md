@@ -128,7 +128,7 @@ When syntax-highlighting code in diagnostic messages:
 
 ## House conventions
 
-`nix develop` provides the 0.17 toolchain and the site tools. It does not provide a released ziglint: this repo is ziglint, so `just ziglint` runs the one built from this tree, and the justfile is the command interface: `just check`, `just lint`, `just doc`, and `just ci`, which is all of them. `zig build test` runs the tests, `zig fmt`, and ziglint on this source, so a rule change and its own lint land in one run. `just test --filter=Z024` and `just test --slowest=10` pass through to the runner.
+Direnv loads the dev shell from `.envrc`, which provides the 0.17 toolchain and the site tools. The shell is already in it, so run commands directly. For another directory's dev shell, use `direnv exec <dir> <command>`. The dev shell does not provide a released ziglint: this repo is ziglint, so `just ziglint` runs the one built from this tree, and the justfile is the command interface: `just check`, `just lint`, `just doc`, and `just ci`, which is all of them. `zig build test` runs the tests, `zig fmt`, and ziglint on this source, so a rule change and its own lint land in one run. `just test --filter=Z024` and `just test --slowest=10` pass through to the runner.
 
 The suite runs under testingx, so its output is plain text and `--filter`, `--timeout`, and `--slowest` are available. The argv cursor is `cli`, and `stdx` holds the primitives this tool reaches for. `just zon2nix` regenerates `build.zig.zon.nix` after a dependency bump; it passes `--17`, which selects the fetch shape this toolchain uses.
 
