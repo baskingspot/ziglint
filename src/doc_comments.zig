@@ -65,7 +65,7 @@ test "extract single line doc comment" {
         \\fn foo() void {}
     ;
 
-    var tree = try Ast.parse(testing.allocator, source, .{});
+    var tree: Ast = try .parse(testing.allocator, source, .{});
     defer tree.deinit(testing.allocator);
 
     const root_decls = tree.rootDecls();
@@ -86,7 +86,7 @@ test "extract multi-line doc comment" {
         \\fn foo() void {}
     ;
 
-    var tree = try Ast.parse(testing.allocator, source, .{});
+    var tree: Ast = try .parse(testing.allocator, source, .{});
     defer tree.deinit(testing.allocator);
 
     const root_decls = tree.rootDecls();
@@ -100,7 +100,7 @@ test "extract multi-line doc comment" {
 test "no doc comment returns null" {
     const source = "fn foo() void {}";
 
-    var tree = try Ast.parse(testing.allocator, source, .{});
+    var tree: Ast = try .parse(testing.allocator, source, .{});
     defer tree.deinit(testing.allocator);
 
     const root_decls = tree.rootDecls();
@@ -115,7 +115,7 @@ test "doc comment with pub function" {
         \\pub fn foo() void {}
     ;
 
-    var tree = try Ast.parse(testing.allocator, source, .{});
+    var tree: Ast = try .parse(testing.allocator, source, .{});
     defer tree.deinit(testing.allocator);
 
     const root_decls = tree.rootDecls();
@@ -132,7 +132,7 @@ test "doc comment without space after ///" {
         \\fn foo() void {}
     ;
 
-    var tree = try Ast.parse(testing.allocator, source, .{});
+    var tree: Ast = try .parse(testing.allocator, source, .{});
     defer tree.deinit(testing.allocator);
 
     const root_decls = tree.rootDecls();

@@ -85,6 +85,15 @@ pub const TypeInfo = union(enum) {
     pub const UserType = struct {
         module_path: []const u8,
         name: []const u8,
+        kind: Kind,
+
+        pub const Kind = enum {
+            /// A named type declared in `module_path`.
+            type_decl,
+            /// A module import (`@import("x")`): its members are the module's
+            /// root declarations, not fields of a type.
+            module,
+        };
     };
 
     pub const TypeInstance = struct {
@@ -170,7 +179,8 @@ pub const TypeInfo = union(enum) {
             .primitive => |p| p == other.primitive,
             .std_type => |s| std.mem.eql(u8, s.path, other.std_type.path),
             .user_type => |u| std.mem.eql(u8, u.name, other.user_type.name) and
-                std.mem.eql(u8, u.module_path, other.user_type.module_path),
+                std.mem.eql(u8, u.module_path, other.user_type.module_path) and
+                u.kind == other.user_type.kind,
             .type_instance => |i| i.fn_node == other.type_instance.fn_node and
                 std.mem.eql(u8, i.module_path, other.type_instance.module_path) and
                 std.mem.eql(u8, i.args_key, other.type_instance.args_key),
@@ -1053,14 +1063,22 @@ fn resolveVarDeclWithName(
     if (var_decl.ast.init_node.unwrap()) |init_node| {
         const init_tag = tree.nodeTag(init_node);
         if (isContainerDecl(init_tag)) {
-            return .{ .user_type = .{ .module_path = module_path, .name = decl_name } };
+            return .{ .user_type = .{
+                .module_path = module_path,
+                .name = decl_name,
+                .kind = .type_decl,
+            } };
         }
         // Check for @This() - treat as a user type alias for the current module
         if (init_tag == .builtin_call_two or init_tag == .builtin_call_two_comma) {
             const main_token = tree.nodeMainToken(init_node);
             const builtin_name = tree.tokenSlice(main_token);
             if (std.mem.eql(u8, builtin_name, "@This")) {
-                return .{ .user_type = .{ .module_path = module_path, .name = decl_name } };
+                return .{ .user_type = .{
+                    .module_path = module_path,
+                    .name = decl_name,
+                    .kind = .type_decl,
+                } };
             }
         }
         return self.resolveNodeType(tree, init_node, module_path);
@@ -1135,9 +1153,7 @@ fn resolveFieldAccess(
             // is the file-as-struct type: both resolve members through the
             // module's root decls.
             self.graph.addModulePublic(u.module_path);
-            if (std.mem.endsWith(u8, u.name, ".zig") or
-                self.isRootSelfAlias(u.module_path, u.name))
-            {
+            if (u.kind == .module or self.isRootSelfAlias(u.module_path, u.name)) {
                 if (self.graph.getModule(u.module_path)) |mod| {
                     return self.resolveModuleRootDecl(&mod.tree, field_name, u.module_path);
                 }
@@ -1195,6 +1211,7 @@ fn resolveMemberDecl(
                 return .{ .user_type = .{
                     .module_path = module_path,
                     .name = tree.tokenSlice(name_token),
+                    .kind = .type_decl,
                 } };
             }
             return self.resolveNodeType(tree, init_node, module_path);
@@ -1384,11 +1401,27 @@ fn resolveBuiltinCall(
             // Std modules load on demand; user imports are already loaded.
             self.graph.addModulePublic(joined);
             if (self.graph.getModule(joined)) |mod| {
-                // A name ending in ".zig" marks a module import; container decl
-                // names can never contain a dot.
-                return .{ .user_type = .{ .module_path = mod.path, .name = import_str } };
+                return .{ .user_type = .{
+                    .module_path = mod.path,
+                    .name = import_str,
+                    .kind = .module,
+                } };
             }
             return .unknown;
+        }
+
+        // A package module named by the nearest build.zig.
+        const resolved = self.graph.resolveImportPath(import_str, module_path) catch null;
+        if (resolved) |path| {
+            defer self.allocator.free(path);
+            self.graph.addModulePublic(path);
+            if (self.graph.getModule(path)) |mod| {
+                return .{ .user_type = .{
+                    .module_path = mod.path,
+                    .name = import_str,
+                    .kind = .module,
+                } };
+            }
         }
     }
 
@@ -1481,7 +1514,7 @@ fn resolveMethodCall(
             const mod_tree = &mod.tree;
             // A ".zig" name marks a module import: the fn lives at module root
             // (`mod.someFn(...)`), not inside a named container.
-            const is_module = std.mem.endsWith(u8, u.name, ".zig");
+            const is_module = u.kind == .module;
             const fn_node = if (is_module)
                 findFnAtModuleRoot(mod_tree, method_name) orelse return .unknown
             else
@@ -1490,7 +1523,7 @@ fn resolveMethodCall(
         },
         .std_type => |s| {
             const decl = self.findStdlibFn(s.path, method_name) orelse return .unknown;
-            return self.resolveStdFnCall(decl, args_key);
+            return self.resolveStdFnCall(decl, lhs_type, args_key);
         },
         .type_instance => |inst| {
             const mod = self.graph.getModule(inst.container_module_path) orelse return .unknown;
@@ -1526,13 +1559,20 @@ fn resolveCallReturn(
     return self.resolveReturnType(tree, fn_proto, module_path, self_type);
 }
 
-fn resolveStdFnCall(self: *TypeResolver, decl: MethodDef, args_key: []const u8) TypeInfo {
+fn resolveStdFnCall(
+    self: *TypeResolver,
+    decl: MethodDef,
+    self_type: TypeInfo,
+    args_key: []const u8,
+) TypeInfo {
     self.graph.addModulePublic(decl.module_path);
     const mod = self.graph.getModule(decl.module_path) orelse return .unknown;
     var buf: [1]Ast.Node.Index = undefined;
     const fn_proto = mod.tree.fullFnProto(&buf, decl.node) orelse return .unknown;
-    if (!isTypeReturningFn(&mod.tree, fn_proto)) return .unknown;
-    return self.typeInstance(decl.node, mod.path, args_key);
+    if (isTypeReturningFn(&mod.tree, fn_proto)) {
+        return self.typeInstance(decl.node, mod.path, args_key);
+    }
+    return self.resolveReturnType(&mod.tree, fn_proto, mod.path, self_type);
 }
 
 fn isTypeReturningFn(tree: *const Ast, fn_proto: Ast.full.FnProto) bool {
@@ -1642,7 +1682,7 @@ fn resolveCalledFn(
             const lhs_type = self.resolveNodeType(tree, data[0], module_path);
             switch (lhs_type) {
                 .user_type => |u| {
-                    if (std.mem.endsWith(u8, u.name, ".zig")) {
+                    if (u.kind == .module) {
                         self.graph.addModulePublic(u.module_path);
                         const mod = self.graph.getModule(u.module_path) orelse return null;
                         const node = findFnAtModuleRoot(&mod.tree, field_name) orelse return null;
@@ -1793,7 +1833,11 @@ fn descendStdScopeDepth(
     switch (tree.nodeTag(init_node)) {
         .builtin_call_two, .builtin_call_two_comma => {
             const main = tree.nodeMainToken(init_node);
-            if (!std.mem.eql(u8, tree.tokenSlice(main), "@import")) return null;
+            const builtin_name = tree.tokenSlice(main);
+            if (std.mem.eql(u8, builtin_name, "@This")) {
+                return .{ .module_path = mod.path };
+            }
+            if (!std.mem.eql(u8, builtin_name, "@import")) return null;
             var ib: [2]Ast.Node.Index = undefined;
             const params = tree.builtinCallParams(&ib, init_node) orelse return null;
             if (params.len == 0) return null;
@@ -1849,7 +1893,7 @@ fn stdScopeOfExpr(
         .user_type => |u| {
             self.graph.addModulePublic(u.module_path);
             const mod = self.graph.getModule(u.module_path) orelse return null;
-            if (std.mem.endsWith(u8, u.name, ".zig") or self.isRootSelfAlias(mod.path, u.name)) {
+            if (u.kind == .module or self.isRootSelfAlias(mod.path, u.name)) {
                 return .{ .module_path = mod.path };
             }
             const tn = self.findTypeDecl(&mod.tree, u.name) orelse return null;
@@ -1878,7 +1922,11 @@ fn resolveModuleRootDecl(
                 const init_node = var_decl.ast.init_node.unwrap() orelse continue;
                 // A container decl names a type in this module.
                 if (isContainerDecl(tree.nodeTag(init_node))) {
-                    return .{ .user_type = .{ .module_path = module_path, .name = name } };
+                    return .{ .user_type = .{
+                        .module_path = module_path,
+                        .name = name,
+                        .kind = .type_decl,
+                    } };
                 }
                 return self.resolveNodeType(tree, init_node, module_path);
             },
@@ -1962,6 +2010,12 @@ fn isThisCall(tree: *const Ast, node: Ast.Node.Index) bool {
 /// the file's own struct type, though the resolver spells them differently.
 pub fn sameType(self: *TypeResolver, a: TypeInfo, b: TypeInfo) bool {
     if (a.eql(b)) return true;
+    if (a == .std_type and b == .user_type) {
+        return self.stdTypeMatches(a.std_type.path, b.user_type);
+    }
+    if (a == .user_type and b == .std_type) {
+        return self.stdTypeMatches(b.std_type.path, a.user_type);
+    }
     const au = switch (a) {
         .user_type => |u| u,
         else => return false,
@@ -1971,14 +2025,30 @@ pub fn sameType(self: *TypeResolver, a: TypeInfo, b: TypeInfo) bool {
         else => return false,
     };
     if (!std.mem.eql(u8, au.module_path, bu.module_path)) return false;
-    if (std.mem.endsWith(u8, au.name, ".zig")) {
+    if (au.kind == .module) {
         return self.isRootSelfAlias(bu.module_path, bu.name);
     }
-    if (std.mem.endsWith(u8, bu.name, ".zig")) {
+    if (bu.kind == .module) {
         return self.isRootSelfAlias(au.module_path, au.name);
     }
     return self.isRootSelfAlias(au.module_path, au.name) and
         self.isRootSelfAlias(bu.module_path, bu.name);
+}
+
+/// A std path and a resolved declaration name the same type when the path
+/// leads to the same module and either its file-as-struct root or a named
+/// container in it.
+fn stdTypeMatches(self: *TypeResolver, path: []const u8, u: TypeInfo.UserType) bool {
+    const scope = self.resolveStdScopePath(path) orelse return false;
+    if (!std.mem.eql(u8, scope.module_path, u.module_path)) return false;
+    if (scope.container != null) {
+        const last = if (std.mem.findScalarLast(u8, path, '.')) |dot|
+            path[dot + 1 ..]
+        else
+            path;
+        return std.mem.eql(u8, last, u.name);
+    }
+    return self.isRootSelfAlias(scope.module_path, u.name);
 }
 
 fn isRootSelfAlias(self: *TypeResolver, module_path: []const u8, name: []const u8) bool {
@@ -2047,6 +2117,19 @@ fn resolveReturnNode(
             );
             return .{ .optional = .{ .child = self.ownType(child) } };
         },
+        .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
+            const ptr = tree.fullPtrType(node) orelse return .unknown;
+            const child = self.ownType(self.resolveReturnNode(
+                tree,
+                ptr.ast.child_type,
+                module_path,
+                self_type,
+            ));
+            if (tree.tokenTag(tree.nodeMainToken(node)) == .l_bracket) {
+                return .{ .slice = .{ .child = child } };
+            }
+            return .{ .pointer = .{ .child = child, .is_const = false } };
+        },
         .identifier => {
             if (self_type) |st| {
                 if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "Self")) {
@@ -2064,6 +2147,208 @@ fn resolveReturnNode(
         else => {},
     }
     return self.resolveNodeType(tree, node, module_path);
+}
+
+/// Resolves a type node with `Self`/`@This()` bound to `self_type`.
+pub fn typeNodeWithSelf(
+    self: *TypeResolver,
+    module_path: []const u8,
+    node: Ast.Node.Index,
+    self_type: ?TypeInfo,
+) TypeInfo {
+    const mod = self.graph.getModule(module_path) orelse return .unknown;
+    return self.resolveReturnNode(&mod.tree, node, module_path, self_type);
+}
+
+/// Resolves the return type of a function declaration, binding `Self` to its
+/// enclosing container when there is a named one.
+pub fn resolveFnReturnType(
+    self: *TypeResolver,
+    module_path: []const u8,
+    fn_node: Ast.Node.Index,
+) TypeInfo {
+    const mod = self.graph.getModule(module_path) orelse return .unknown;
+    const tree = &mod.tree;
+    var buf: [1]Ast.Node.Index = undefined;
+    const proto = tree.fullFnProto(&buf, fn_node) orelse return .unknown;
+    const self_type = self.containerTypeForNode(tree, fn_node, module_path);
+    return self.resolveReturnType(tree, proto, module_path, self_type);
+}
+
+/// The type of a field declared on `struct_type`, resolved to a TypeInfo.
+pub fn fieldType(self: *TypeResolver, struct_type: TypeInfo, field_name: []const u8) TypeInfo {
+    switch (struct_type) {
+        .user_type => |u| {
+            self.graph.addModulePublic(u.module_path);
+            const mod = self.graph.getModule(u.module_path) orelse return .unknown;
+            const tree = &mod.tree;
+            const is_root = u.kind == .module or self.isRootSelfAlias(mod.path, u.name);
+            const container = if (is_root) null else self.findTypeDecl(tree, u.name);
+            const field_node = findFieldNode(tree, container, field_name) orelse return .unknown;
+            return self.resolveFieldTypeNode(tree, field_node, mod.path, struct_type);
+        },
+        .type_instance => |inst| {
+            const mod = self.graph.getModule(inst.container_module_path) orelse return .unknown;
+            const field_node = findFieldNode(
+                &mod.tree,
+                inst.container_node,
+                field_name,
+            ) orelse return .unknown;
+            return self.resolveFieldTypeNode(&mod.tree, field_node, mod.path, struct_type);
+        },
+        else => return .unknown,
+    }
+}
+
+/// The type of a local variable or parameter named `name` at `target_node`.
+pub fn localValueType(
+    self: *TypeResolver,
+    module_path: []const u8,
+    target_node: Ast.Node.Index,
+    name: []const u8,
+) ?TypeInfo {
+    const mod = self.graph.getModule(module_path) orelse return null;
+    const tree = &mod.tree;
+    const target_token = tree.nodeMainToken(target_node);
+
+    var scope_node: ?Ast.Node.Index = null;
+    var best_span: Ast.TokenIndex = std.math.maxInt(Ast.TokenIndex);
+    for (0..tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        const tag = tree.nodeTag(node);
+        if (tag != .fn_decl and tag != .test_decl) continue;
+        const first = tree.firstToken(node);
+        const last = tree.lastToken(node);
+        if (target_token < first or target_token > last) continue;
+        const span = last - first;
+        if (span < best_span) {
+            best_span = span;
+            scope_node = node;
+        }
+    }
+    const scope = scope_node orelse return null;
+    const self_type = if (tree.nodeTag(scope) == .fn_decl)
+        self.containerTypeForNode(tree, scope, module_path)
+    else
+        null;
+
+    if (tree.nodeTag(scope) == .fn_decl) {
+        var fbuf: [1]Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&fbuf, scope) orelse return null;
+        var params = proto.iterate(tree);
+        while (params.next()) |param| {
+            const name_token = param.name_token orelse continue;
+            if (!std.mem.eql(u8, tree.tokenSlice(name_token), name)) continue;
+            const type_expr = param.type_expr orelse return null;
+            return self.resolveReturnNode(tree, type_expr, module_path, self_type);
+        }
+    }
+
+    const fn_first = tree.firstToken(scope);
+    const fn_last = tree.lastToken(scope);
+    var found: ?TypeInfo = null;
+    var found_token: Ast.TokenIndex = 0;
+    for (0..tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        switch (tree.nodeTag(node)) {
+            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
+                const first = tree.firstToken(node);
+                const last = tree.lastToken(node);
+                if (first < fn_first or last > fn_last) continue;
+                const vd = tree.fullVarDecl(node) orelse continue;
+                if (!std.mem.eql(u8, tree.tokenSlice(vd.ast.mut_token + 1), name)) continue;
+                if (first >= target_token or first < found_token) continue;
+                var info: TypeInfo = .unknown;
+                if (vd.ast.type_node.unwrap()) |type_node| {
+                    info = self.resolveReturnNode(tree, type_node, module_path, self_type);
+                } else if (vd.ast.init_node.unwrap()) |init_node| {
+                    info = self.resolveNodeType(tree, init_node, module_path);
+                }
+                if (info == .unknown) continue;
+                found = info;
+                found_token = first;
+            },
+            else => {},
+        }
+    }
+    return found;
+}
+
+fn containerTypeForNode(
+    self: *TypeResolver,
+    tree: *const Ast,
+    node: Ast.Node.Index,
+    module_path: []const u8,
+) ?TypeInfo {
+    _ = self;
+    const token = tree.nodeMainToken(node);
+    for (tree.rootDecls()) |decl| {
+        switch (tree.nodeTag(decl)) {
+            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
+                const vd = tree.fullVarDecl(decl) orelse continue;
+                const init_node = vd.ast.init_node.unwrap() orelse continue;
+                if (!isContainerDecl(tree.nodeTag(init_node))) continue;
+                const first = tree.firstToken(init_node);
+                const last = tree.lastToken(init_node);
+                if (token < first or token > last) continue;
+                const name_token = vd.ast.mut_token + 1;
+                return .{ .user_type = .{
+                    .module_path = module_path,
+                    .name = tree.tokenSlice(name_token),
+                    .kind = .type_decl,
+                } };
+            },
+            else => {},
+        }
+    }
+    // File-as-struct: the root type is named by `const Name = @This();`.
+    for (tree.rootDecls()) |decl| {
+        switch (tree.nodeTag(decl)) {
+            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
+                const vd = tree.fullVarDecl(decl) orelse continue;
+                const init_node = vd.ast.init_node.unwrap() orelse continue;
+                if (!isThisCall(tree, init_node)) continue;
+                return .{ .user_type = .{
+                    .module_path = module_path,
+                    .name = tree.tokenSlice(vd.ast.mut_token + 1),
+                    .kind = .type_decl,
+                } };
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn findFieldNode(
+    tree: *const Ast,
+    container: ?Ast.Node.Index,
+    field_name: []const u8,
+) ?Ast.Node.Index {
+    var buf: [2]Ast.Node.Index = undefined;
+    for (scopeDecls(tree, container, &buf)) |decl| {
+        switch (tree.nodeTag(decl)) {
+            .container_field_init, .container_field_align, .container_field => {
+                if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(decl)), field_name)) {
+                    return decl;
+                }
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn resolveFieldTypeNode(
+    self: *TypeResolver,
+    tree: *const Ast,
+    field_node: Ast.Node.Index,
+    module_path: []const u8,
+    self_type: TypeInfo,
+) TypeInfo {
+    const field = tree.fullContainerField(field_node) orelse return .unknown;
+    const type_node = field.ast.type_expr.unwrap() orelse return .unknown;
+    return self.resolveReturnNode(tree, type_node, module_path, self_type);
 }
 
 fn resolvePtrType(
@@ -2219,7 +2504,7 @@ fn fieldAccessIsTypeRef(
         .user_type => |u| {
             self.graph.addModulePublic(u.module_path);
             const mod = self.graph.getModule(u.module_path) orelse return false;
-            const is_module = std.mem.endsWith(u8, u.name, ".zig");
+            const is_module = u.kind == .module;
             const is_root = is_module or self.isRootSelfAlias(mod.path, u.name);
             const scope = if (is_root) null else self.findTypeDecl(&mod.tree, u.name);
             if (!is_root and scope == null) return false;
@@ -2267,7 +2552,7 @@ fn builtinCallIsTypeRef(_: *TypeResolver, tree: *const Ast, node: Ast.Node.Index
 test "resolve primitive types" {
     const source = "const x: u32 = 0;";
 
-    var tree = try Ast.parse(testing.allocator, source, .{});
+    var tree: Ast = try .parse(testing.allocator, source, .{});
     defer tree.deinit(testing.allocator);
 
     var tmp_dir = testing.tmpDir(.{});
@@ -2294,7 +2579,7 @@ test "resolve primitive types" {
 test "resolve bool literal" {
     const source = "const x = true;";
 
-    var tree = try Ast.parse(testing.allocator, source, .{});
+    var tree: Ast = try .parse(testing.allocator, source, .{});
     defer tree.deinit(testing.allocator);
 
     var tmp_dir = testing.tmpDir(.{});
@@ -2319,7 +2604,7 @@ test "resolve bool literal" {
 test "resolve import std" {
     const source = "const std = @import(\"std\");";
 
-    var tree = try Ast.parse(testing.allocator, source, .{});
+    var tree: Ast = try .parse(testing.allocator, source, .{});
     defer tree.deinit(testing.allocator);
 
     var tmp_dir = testing.tmpDir(.{});
@@ -2343,7 +2628,7 @@ test "resolve import std" {
 test "resolve function returns type" {
     const source = "fn MyType() type { return struct {}; }";
 
-    var tree = try Ast.parse(testing.allocator, source, .{});
+    var tree: Ast = try .parse(testing.allocator, source, .{});
     defer tree.deinit(testing.allocator);
 
     var tmp_dir = testing.tmpDir(.{});
@@ -2375,7 +2660,7 @@ test "resolve builtin type constructors" {
         "const T = @FieldType(struct { x: u32 }, \"x\");",
     };
     for (cases) |source| {
-        var tree = try Ast.parse(testing.allocator, source, .{});
+        var tree: Ast = try .parse(testing.allocator, source, .{});
         defer tree.deinit(testing.allocator);
 
         var tmp_dir = testing.tmpDir(.{});
@@ -2401,7 +2686,7 @@ test "resolve @typeInfo as value, not type" {
     // suppressed Z006 for PascalCase bindings like `const Info = ...`.
     const source = "const Info = @typeInfo(u8);";
 
-    var tree = try Ast.parse(testing.allocator, source, .{});
+    var tree: Ast = try .parse(testing.allocator, source, .{});
     defer tree.deinit(testing.allocator);
 
     var tmp_dir = testing.tmpDir(.{});
@@ -2424,7 +2709,7 @@ test "resolve @typeInfo as value, not type" {
 test "resolve number literal int" {
     const source = "const x = 42;";
 
-    var tree = try Ast.parse(testing.allocator, source, .{});
+    var tree: Ast = try .parse(testing.allocator, source, .{});
     defer tree.deinit(testing.allocator);
 
     var tmp_dir = testing.tmpDir(.{});
@@ -2449,7 +2734,7 @@ test "resolve number literal int" {
 test "resolve number literal float" {
     const source = "const x = 3.14;";
 
-    var tree = try Ast.parse(testing.allocator, source, .{});
+    var tree: Ast = try .parse(testing.allocator, source, .{});
     defer tree.deinit(testing.allocator);
 
     var tmp_dir = testing.tmpDir(.{});
@@ -2477,7 +2762,7 @@ test "resolve field access on std" {
         \\const fs = std.fs;
     ;
 
-    var tree = try Ast.parse(testing.allocator, source, .{});
+    var tree: Ast = try .parse(testing.allocator, source, .{});
     defer tree.deinit(testing.allocator);
 
     var tmp_dir = testing.tmpDir(.{});
@@ -2507,7 +2792,7 @@ test "resolve nested field access std.fs.File" {
         \\const File = std.fs.File;
     ;
 
-    var tree = try Ast.parse(testing.allocator, source, .{});
+    var tree: Ast = try .parse(testing.allocator, source, .{});
     defer tree.deinit(testing.allocator);
 
     var tmp_dir = testing.tmpDir(.{});
@@ -2537,7 +2822,7 @@ test "resolve field access on aliased std import" {
         \\const fs = stdlib.fs;
     ;
 
-    var tree = try Ast.parse(testing.allocator, source, .{});
+    var tree: Ast = try .parse(testing.allocator, source, .{});
     defer tree.deinit(testing.allocator);
 
     var tmp_dir = testing.tmpDir(.{});
@@ -2567,7 +2852,7 @@ test "resolve nested field access on aliased std import" {
         \\const File = stdlib.fs.File;
     ;
 
-    var tree = try Ast.parse(testing.allocator, source, .{});
+    var tree: Ast = try .parse(testing.allocator, source, .{});
     defer tree.deinit(testing.allocator);
 
     var tmp_dir = testing.tmpDir(.{});
@@ -2594,7 +2879,7 @@ test "resolve nested field access on aliased std import" {
 test "resolve string literal" {
     const source = "const s = \"hello\";";
 
-    var tree = try Ast.parse(testing.allocator, source, .{});
+    var tree: Ast = try .parse(testing.allocator, source, .{});
     defer tree.deinit(testing.allocator);
 
     var tmp_dir = testing.tmpDir(.{});
@@ -2618,7 +2903,7 @@ test "resolve string literal" {
 test "resolve function declaration" {
     const source = "fn foo() void {}";
 
-    var tree = try Ast.parse(testing.allocator, source, .{});
+    var tree: Ast = try .parse(testing.allocator, source, .{});
     defer tree.deinit(testing.allocator);
 
     var tmp_dir = testing.tmpDir(.{});
@@ -2662,7 +2947,11 @@ test "find method in user type" {
     var resolver: TypeResolver = .init(testing.allocator, &graph);
     defer resolver.deinit();
 
-    const user_type: TypeInfo = .{ .user_type = .{ .module_path = path, .name = "MyType" } };
+    const user_type: TypeInfo = .{ .user_type = .{
+        .module_path = path,
+        .name = "MyType",
+        .kind = .type_decl,
+    } };
     const method_def = resolver.findMethodDef(user_type, "getValue");
 
     try testing.expect(method_def != null);
@@ -2689,7 +2978,11 @@ test "find method not found returns null" {
     var resolver: TypeResolver = .init(testing.allocator, &graph);
     defer resolver.deinit();
 
-    const user_type: TypeInfo = .{ .user_type = .{ .module_path = path, .name = "MyType" } };
+    const user_type: TypeInfo = .{ .user_type = .{
+        .module_path = path,
+        .name = "MyType",
+        .kind = .type_decl,
+    } };
     const method_def = resolver.findMethodDef(user_type, "nonexistent");
 
     try testing.expect(method_def == null);

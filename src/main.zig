@@ -44,6 +44,8 @@ pub const Config = struct {
     check: bool = false,
     explain_rule: ?rules.Rule = null,
     list_rules: bool = false,
+    /// Environment for package module lookup. Set by `main`; null in tests.
+    environ_map: ?*const std.process.Environ.Map = null,
 };
 
 pub fn main(init: std.process.Init) !u8 {
@@ -60,7 +62,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     // `initAllocator`, not `init`: this ships a Windows build, and the
     // allocation-free POSIX constructor does not compile there.
-    var args = try cli.Args.initAllocator(init.minimal.args, allocator);
+    var args: cli.Args = try .initAllocator(init.minimal.args, allocator);
     defer args.deinit();
 
     var config = parseArgs(allocator, &args, stderr) catch |err| switch (err) {
@@ -68,13 +70,14 @@ pub fn main(init: std.process.Init) !u8 {
         error.InvalidArgs => return 1,
         else => return err,
     };
+    config.environ_map = init.environ_map;
 
     // Load config file from first CLI path (or current directory)
     const start_path = if (config.paths.len > 0) config.paths[0] else null;
     config.file_config = FileConfig.load(allocator, io, start_path) catch .{};
 
     if (config.lsp) {
-        try lsp_server.run(init.gpa, io);
+        try lsp_server.run(init.gpa, io, init.environ_map);
         return 0;
     }
 
@@ -419,7 +422,13 @@ fn lintDirectory(
 
     // Build module graph once using first file as root, then add all others
     const graph_start = if (timer) |t| timerRead(io, t) else 0;
-    var graph = ModuleGraph.init(allocator, io, files.items[0], zig_lib_path) catch {
+    var graph = ModuleGraph.initEnv(
+        allocator,
+        io,
+        files.items[0],
+        zig_lib_path,
+        config.environ_map,
+    ) catch {
         // Fall back to per-file linting without semantics
         if (config.verbose) {
             try writer.print(
@@ -574,7 +583,7 @@ fn lintFile(
     }
 
     const graph_start = if (timer) |t| timerRead(io, t) else 0;
-    var graph = ModuleGraph.init(allocator, io, path, zig_lib_path) catch {
+    var graph = ModuleGraph.initEnv(allocator, io, path, zig_lib_path, config.environ_map) catch {
         return lintFileSimple(allocator, io, path, config, use_color, project_root, writer);
     };
     defer graph.deinit();
@@ -711,7 +720,13 @@ fn fixOne(
 ) !void {
     // The graph is built before the fix passes so semantic rules such as
     // Z038 can offer their edits. Without it the pass is syntactic only.
-    var graph: ?ModuleGraph = ModuleGraph.init(allocator, io, path, zig_lib_path) catch null;
+    var graph: ?ModuleGraph = ModuleGraph.initEnv(
+        allocator,
+        io,
+        path,
+        zig_lib_path,
+        config.environ_map,
+    ) catch null;
     defer if (graph) |*g| g.deinit();
 
     const filter: fixer.Filter = .{
@@ -1100,7 +1115,7 @@ fn runZigFmt(allocator: Allocator, io: Io, input: []const u8, zon: bool) ![]u8 {
 test "fmt --stdin parses" {
     var buf: [256]u8 = undefined;
     var writer = Io.Writer.fixed(&buf);
-    var args = cli.Args.fromSlice(&.{ "fmt", "--stdin" });
+    var args: cli.Args = .fromSlice(&.{ "fmt", "--stdin" });
     const config = try parseArgs(testing.allocator, &args, &writer);
 
     try testing.expect(config.format);
@@ -1111,7 +1126,7 @@ test "fmt --stdin parses" {
 test "fmt keeps a path after the command" {
     var buf: [256]u8 = undefined;
     var writer = Io.Writer.fixed(&buf);
-    var args = cli.Args.fromSlice(&.{ "fmt", "src" });
+    var args: cli.Args = .fromSlice(&.{ "fmt", "src" });
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const config = try parseArgs(arena_state.allocator(), &args, &writer);
@@ -1297,7 +1312,7 @@ test "formatBuffer respects an ignored Z039" {
 test "fmt --check parses" {
     var buf: [256]u8 = undefined;
     var writer = Io.Writer.fixed(&buf);
-    var args = cli.Args.fromSlice(&.{ "fmt", "--check" });
+    var args: cli.Args = .fromSlice(&.{ "fmt", "--check" });
     const config = try parseArgs(testing.allocator, &args, &writer);
 
     try testing.expect(config.format);
@@ -1563,7 +1578,7 @@ test "parseLibDirFromZigEnv: missing field" {
 test "--explain parses a rule code" {
     var buf: [256]u8 = undefined;
     var writer = Io.Writer.fixed(&buf);
-    var args = cli.Args.fromSlice(&.{ "--explain", "Z024" });
+    var args: cli.Args = .fromSlice(&.{ "--explain", "Z024" });
     const config = try parseArgs(testing.allocator, &args, &writer);
 
     try testing.expectEqual(rules.Rule.Z024, config.explain_rule.?);
@@ -1577,7 +1592,7 @@ test "--explain without a code is an argument error" {
     try testing.expectError(
         error.InvalidArgs,
         blk: {
-            var args = cli.Args.fromSlice(&.{"--explain"});
+            var args: cli.Args = .fromSlice(&.{"--explain"});
             break :blk parseArgs(testing.allocator, &args, &writer);
         },
     );
@@ -1590,7 +1605,7 @@ test "--explain rejects an unknown rule code" {
     try testing.expectError(
         error.InvalidArgs,
         blk: {
-            var args = cli.Args.fromSlice(&.{ "--explain", "Z999" });
+            var args: cli.Args = .fromSlice(&.{ "--explain", "Z999" });
             break :blk parseArgs(testing.allocator, &args, &writer);
         },
     );
@@ -1599,7 +1614,7 @@ test "--explain rejects an unknown rule code" {
 test "--list-rules sets the flag" {
     var buf: [256]u8 = undefined;
     var writer = Io.Writer.fixed(&buf);
-    var args = cli.Args.fromSlice(&.{"--list-rules"});
+    var args: cli.Args = .fromSlice(&.{"--list-rules"});
     const config = try parseArgs(testing.allocator, &args, &writer);
 
     try testing.expect(config.list_rules);

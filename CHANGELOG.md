@@ -7,6 +7,14 @@ Changes a user of ziglint notices, newest first, in the
 
 ### Added
 
+- Z038 covers assignments, returns, and struct-literal fields when the target
+  type is the called type: `self.point = try Point.parse(text)`,
+  `return try Point.parse(text)`, and `.point = try Point.parse(text)` become
+  anonymous calls. The resolver now resolves local variables, parameters,
+  fields, optional and error-union targets, and std method return types.
+- Package imports resolve from `build.zig` modules and `build.zig.zon`
+  dependencies in `zig-pkg/` or the Zig package cache, so types imported from
+  another baskingspot package participate in semantic rules.
 - Z038 covers generic constructors: `Map(u16).init(...)`,
   `std.StaticStringMap(T).initComptime(...)`, and aliases to an instantiation
   (`const X = Map(u16); X.init(...)`) report and fix to

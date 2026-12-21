@@ -18,6 +18,16 @@ io: Io,
 zig_lib_path: ?[]const u8,
 root_dir: []const u8,
 modules: std.StringHashMapUnmanaged(Module),
+/// Environment for package lookup (`ZIG_LOCAL_PKG_DIR`, `HOME`). Null in
+/// tests and callers with no environment map; repo-local `zig-pkg/` still works.
+environ_map: ?*const std.process.Environ.Map,
+/// Module roots parsed from each project's `build.zig` and dependencies.
+project_maps: std.StringHashMapUnmanaged(ProjectMap),
+
+const ProjectMap = struct {
+    /// Module name -> canonical root source file.
+    modules: std.StringHashMapUnmanaged([]const u8),
+};
 
 pub const Module = struct {
     path: [:0]const u8,
@@ -32,6 +42,18 @@ pub fn init(
     root_source: []const u8,
     zig_lib_path: ?[]const u8,
 ) !ModuleGraph {
+    return initEnv(allocator, io, root_source, zig_lib_path, null);
+}
+
+/// `init` with an environment map, so package imports can find the Zig
+/// package cache (`ZIG_LOCAL_PKG_DIR`, `HOME`) while the root file is parsed.
+pub fn initEnv(
+    allocator: Allocator,
+    io: Io,
+    root_source: []const u8,
+    zig_lib_path: ?[]const u8,
+    environ_map: ?*const std.process.Environ.Map,
+) !ModuleGraph {
     const root_dir = Io.Dir.path.dirname(root_source) orelse ".";
 
     var graph: ModuleGraph = .{
@@ -40,6 +62,8 @@ pub fn init(
         .zig_lib_path = zig_lib_path,
         .root_dir = root_dir,
         .modules = .empty,
+        .environ_map = environ_map,
+        .project_maps = .empty,
     };
 
     try graph.addModule(root_source);
@@ -55,6 +79,17 @@ pub fn deinit(self: *ModuleGraph) void {
         self.allocator.free(mod.path);
     }
     self.modules.deinit(self.allocator);
+    var project_it = self.project_maps.iterator();
+    while (project_it.next()) |entry| {
+        self.allocator.free(entry.key_ptr.*);
+        var module_it = entry.value_ptr.modules.iterator();
+        while (module_it.next()) |module| {
+            self.allocator.free(module.key_ptr.*);
+            self.allocator.free(module.value_ptr.*);
+        }
+        entry.value_ptr.modules.deinit(self.allocator);
+    }
+    self.project_maps.deinit(self.allocator);
     self.* = undefined;
 }
 
@@ -81,7 +116,7 @@ pub fn setModuleSource(
 
     const owned = try self.allocator.dupeSentinel(u8, source, 0);
     errdefer self.allocator.free(owned);
-    const tree = try Ast.parse(self.allocator, owned, .{});
+    const tree: Ast = try .parse(self.allocator, owned, .{});
     if (mod.zir) |*zir| {
         zir.deinit(self.allocator);
         mod.zir = null;
@@ -279,7 +314,7 @@ fn checkForImport(
     }
 }
 
-fn resolveImportPath(
+pub fn resolveImportPath(
     self: *ModuleGraph,
     import_str: []const u8,
     module_path: []const u8,
@@ -312,7 +347,295 @@ fn resolveImportPath(
         return path;
     }
 
+    // A package module name declared in the nearest project's build.zig.
+    return self.lookupPackageModule(import_str, module_path);
+}
+
+const Tok = struct {
+    tag: std.zig.Token.Tag,
+    text: []const u8,
+};
+
+fn tokenString(tok: Tok) ?[]const u8 {
+    if (tok.tag != .string_literal or tok.text.len < 2 or tok.text[0] != '"') return null;
+    return tok.text[1 .. tok.text.len - 1];
+}
+
+fn tokenizeAll(self: *ModuleGraph, source: [:0]const u8) ![]Tok {
+    var tokens: std.ArrayList(Tok) = .empty;
+    errdefer tokens.deinit(self.allocator);
+    var tokenizer: std.zig.Tokenizer = .init(source);
+    while (true) {
+        const token = tokenizer.next();
+        if (token.tag == .eof) break;
+        try tokens.append(self.allocator, .{
+            .tag = token.tag,
+            .text = source[token.loc.start..token.loc.end],
+        });
+    }
+    return tokens.toOwnedSlice(self.allocator);
+}
+
+fn readSmallFile(self: *ModuleGraph, path: []const u8) ?[:0]u8 {
+    return Io.Dir.cwd().readFileAllocOptions(
+        self.io,
+        path,
+        self.allocator,
+        .limited(1024 * 1024),
+        .@"1",
+        0,
+    ) catch null;
+}
+
+fn findProjectRoot(self: *ModuleGraph, module_path: []const u8) !?[]u8 {
+    var current = Io.Dir.path.dirname(module_path) orelse return null;
+    while (true) {
+        const zon_path = try Io.Dir.path.join(self.allocator, &.{ current, "build.zig.zon" });
+        defer self.allocator.free(zon_path);
+        if (Io.Dir.cwd().access(self.io, zon_path, .{})) |_| {
+            const found = try self.allocator.dupe(u8, current);
+            return found;
+        } else |_| {}
+
+        const parent = Io.Dir.path.dirname(current) orelse break;
+        if (parent.len == 0 or std.mem.eql(u8, parent, current)) break;
+        current = parent;
+    }
     return null;
+}
+
+fn lookupPackageModule(
+    self: *ModuleGraph,
+    import_str: []const u8,
+    module_path: []const u8,
+) !?[]const u8 {
+    const root = try self.findProjectRoot(module_path) orelse return null;
+    defer self.allocator.free(root);
+    const project = try self.getProjectMap(root);
+    const path = project.modules.get(import_str) orelse return null;
+    const resolved = try self.allocator.dupe(u8, path);
+    return resolved;
+}
+
+fn getProjectMap(self: *ModuleGraph, root: []const u8) !*ProjectMap {
+    if (self.project_maps.getPtr(root)) |map| return map;
+
+    var map: ProjectMap = .{ .modules = .empty };
+    errdefer {
+        var it = map.modules.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            self.allocator.free(entry.value_ptr.*);
+        }
+        map.modules.deinit(self.allocator);
+    }
+
+    try self.addBuildModules(root, &map);
+    try self.addDependencyModules(root, &map);
+
+    const key = try self.allocator.dupe(u8, root);
+    errdefer self.allocator.free(key);
+    try self.project_maps.put(self.allocator, key, map);
+    return self.project_maps.getPtr(key).?;
+}
+
+/// Reads `addModule("name", .{ .root_source_file = b.path("...") })` calls from
+/// one build.zig and records the module roots in `map`. Existing entries win,
+/// so a project's own module beats a dependency's module of the same name.
+fn addBuildModules(self: *ModuleGraph, root: []const u8, map: *ProjectMap) !void {
+    const build_path = try Io.Dir.path.join(self.allocator, &.{ root, "build.zig" });
+    defer self.allocator.free(build_path);
+    const source = self.readSmallFile(build_path) orelse return;
+    defer self.allocator.free(source);
+    const tokens = try self.tokenizeAll(source);
+    defer self.allocator.free(tokens);
+
+    var i: usize = 0;
+    while (i + 3 < tokens.len) : (i += 1) {
+        if (tokens[i].tag != .identifier or
+            !std.mem.eql(u8, tokens[i].text, "addModule")) continue;
+        if (tokens[i + 1].tag != .l_paren) continue;
+        const module_name = tokenString(tokens[i + 2]) orelse continue;
+
+        var depth: usize = 1;
+        var j: usize = i + 3;
+        var wants_root = false;
+        var root_source: ?[]const u8 = null;
+        while (j < tokens.len and depth > 0) : (j += 1) {
+            const token = tokens[j];
+            if (token.tag == .l_paren) {
+                depth += 1;
+            } else if (token.tag == .r_paren) {
+                depth -= 1;
+                if (depth == 0) break;
+            }
+            if (token.tag == .identifier and
+                std.mem.eql(u8, token.text, "root_source_file"))
+            {
+                wants_root = true;
+            } else if (wants_root) {
+                if (tokenString(token)) |relative| {
+                    root_source = relative;
+                    wants_root = false;
+                }
+            }
+        }
+        i = j;
+
+        const relative = root_source orelse continue;
+        const joined = try Io.Dir.path.join(self.allocator, &.{ root, relative });
+        const absolute: []u8 = blk: {
+            if (Io.Dir.cwd().realPathFileAlloc(self.io, joined, self.allocator)) |canonical| {
+                defer self.allocator.free(canonical);
+                break :blk try self.allocator.dupe(u8, canonical);
+            } else |_| {
+                break :blk try self.allocator.dupe(u8, joined);
+            }
+        };
+        self.allocator.free(joined);
+        errdefer self.allocator.free(absolute);
+
+        const owned_name = try self.allocator.dupe(u8, module_name);
+        errdefer self.allocator.free(owned_name);
+        const entry = try map.modules.getOrPut(self.allocator, owned_name);
+        if (entry.found_existing) {
+            self.allocator.free(owned_name);
+            self.allocator.free(absolute);
+            continue;
+        }
+        entry.key_ptr.* = owned_name;
+        entry.value_ptr.* = absolute;
+    }
+}
+
+/// Adds the modules of each dependency in `build.zig.zon`. Dependencies are
+/// located by hash in the repo's `zig-pkg/`, `ZIG_LOCAL_PKG_DIR`, or the Zig
+/// package caches under `HOME`.
+fn addDependencyModules(self: *ModuleGraph, root: []const u8, map: *ProjectMap) !void {
+    const zon_path = try Io.Dir.path.join(self.allocator, &.{ root, "build.zig.zon" });
+    defer self.allocator.free(zon_path);
+    const source = self.readSmallFile(zon_path) orelse return;
+    defer self.allocator.free(source);
+    const tokens = try self.tokenizeAll(source);
+    defer self.allocator.free(tokens);
+
+    var i: usize = 0;
+    while (i + 4 < tokens.len) : (i += 1) {
+        const starts_deps = tokens[i].tag == .period and
+            tokens[i + 1].tag == .identifier and
+            std.mem.eql(u8, tokens[i + 1].text, "dependencies") and
+            tokens[i + 2].tag == .equal and
+            tokens[i + 3].tag == .period and
+            tokens[i + 4].tag == .l_brace;
+        if (!starts_deps) continue;
+        i += 5;
+
+        var depth: usize = 1;
+        while (i < tokens.len and depth > 0) {
+            const starts_entry = depth == 1 and i + 4 < tokens.len and
+                tokens[i].tag == .period and
+                tokens[i + 1].tag == .identifier and
+                tokens[i + 2].tag == .equal and
+                tokens[i + 3].tag == .period and
+                tokens[i + 4].tag == .l_brace;
+            if (!starts_entry) {
+                if (tokens[i].tag == .l_brace) depth += 1;
+                if (tokens[i].tag == .r_brace) depth -= 1;
+                i += 1;
+                continue;
+            }
+
+            const dep_name = tokens[i + 1].text;
+            i += 5;
+            var entry_depth: usize = 2;
+            var hash: ?[]const u8 = null;
+            var local_path: ?[]const u8 = null;
+            while (i < tokens.len and entry_depth > 1) : (i += 1) {
+                const token = tokens[i];
+                if (token.tag == .l_brace) entry_depth += 1;
+                if (token.tag == .r_brace) entry_depth -= 1;
+                if (i + 3 < tokens.len and tokens[i].tag == .period and
+                    tokens[i + 1].tag == .identifier and
+                    tokens[i + 2].tag == .equal)
+                {
+                    if (std.mem.eql(u8, tokens[i + 1].text, "hash")) {
+                        hash = tokenString(tokens[i + 3]);
+                    } else if (std.mem.eql(u8, tokens[i + 1].text, "path")) {
+                        local_path = tokenString(tokens[i + 3]);
+                    }
+                }
+            }
+
+            const dep_root = try self.dependencyDir(root, dep_name, hash, local_path);
+            if (dep_root) |dir| {
+                defer self.allocator.free(dir);
+                try self.addBuildModules(dir, map);
+            }
+        }
+        return;
+    }
+}
+
+fn dependencyDir(
+    self: *ModuleGraph,
+    project_root: []const u8,
+    dep_name: []const u8,
+    hash: ?[]const u8,
+    local_path: ?[]const u8,
+) !?[]const u8 {
+    if (local_path) |relative| {
+        const joined = try Io.Dir.path.join(self.allocator, &.{ project_root, relative });
+        if (self.dirExists(joined)) return joined;
+        self.allocator.free(joined);
+        return null;
+    }
+    const dep_hash = hash orelse return null;
+    _ = dep_name;
+
+    const local = try Io.Dir.path.join(self.allocator, &.{ project_root, "zig-pkg", dep_hash });
+    if (self.dirExists(local)) return local;
+    self.allocator.free(local);
+
+    if (self.environ_map) |env| {
+        if (env.get("ZIG_LOCAL_PKG_DIR")) |dir| {
+            const candidate = try Io.Dir.path.join(self.allocator, &.{ dir, dep_hash });
+            if (self.dirExists(candidate)) return candidate;
+            self.allocator.free(candidate);
+        }
+        if (env.get("ZIG_GLOBAL_CACHE_DIR")) |dir| {
+            const candidate = try Io.Dir.path.join(self.allocator, &.{ dir, "p", dep_hash });
+            if (self.dirExists(candidate)) return candidate;
+            self.allocator.free(candidate);
+        }
+        if (env.get("HOME")) |home| {
+            const local_cache = try Io.Dir.path.join(
+                self.allocator,
+                &.{ home, ".cache", "zig-pkg", dep_hash },
+            );
+            if (self.dirExists(local_cache)) return local_cache;
+            self.allocator.free(local_cache);
+
+            const global_cache = try Io.Dir.path.join(
+                self.allocator,
+                &.{ home, ".cache", "zig", "p", dep_hash },
+            );
+            if (self.dirExists(global_cache)) return global_cache;
+            self.allocator.free(global_cache);
+        }
+    }
+
+    const project_cache = try Io.Dir.path.join(
+        self.allocator,
+        &.{ project_root, ".zig-cache", "p", dep_hash },
+    );
+    if (self.dirExists(project_cache)) return project_cache;
+    self.allocator.free(project_cache);
+    return null;
+}
+
+fn dirExists(self: *ModuleGraph, path: []const u8) bool {
+    Io.Dir.cwd().access(self.io, path, .{}) catch return false;
+    return true;
 }
 
 pub fn moduleCount(self: *const ModuleGraph) usize {
@@ -502,3 +825,48 @@ test "no duplicate modules" {
 //     try std.testing.expectEqual(1, graph.moduleCount());
 //     try std.testing.expectEqual(0, graph.zirCount());
 // }
+
+test "resolve package import from build.zig.zon dependency" {
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    try tmp_dir.dir.createDirPath(testing.io, "zig-pkg/dep-0.1.0-testhash/src");
+    try tmp_dir.dir.writeFile(testing.io, .{
+        .sub_path = "zig-pkg/dep-0.1.0-testhash/build.zig",
+        .data = "const std = @import(\"std\");\n" ++
+            "pub fn build(b: *std.Build) void {\n" ++
+            "    _ = b.addModule(\"dep\", .{ .root_source_file = b.path(\"src/root.zig\") });\n" ++
+            "}\n",
+    });
+    try tmp_dir.dir.writeFile(testing.io, .{
+        .sub_path = "zig-pkg/dep-0.1.0-testhash/src/root.zig",
+        .data = "pub const Thing = struct {};\n",
+    });
+    try tmp_dir.dir.writeFile(testing.io, .{
+        .sub_path = "build.zig.zon",
+        .data =
+        \\.{
+        \\    .name = .app,
+        \\    .version = "0.0.0",
+        \\    .dependencies = .{
+        \\        .dep = .{
+        \\            .url = "https://example.com/dep.tar.gz",
+        \\            .hash = "dep-0.1.0-testhash",
+        \\        },
+        \\    },
+        \\}
+        \\
+        ,
+    });
+    try tmp_dir.dir.writeFile(testing.io, .{
+        .sub_path = "main.zig",
+        .data = "const dep = @import(\"dep\");\npub fn f() void { _ = dep.Thing; }\n",
+    });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "main.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+
+    try testing.expectEqual(2, graph.moduleCount());
+}

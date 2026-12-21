@@ -105,12 +105,14 @@ pub const Handler = struct {
     offset_encoding: protocol.offsets.Encoding,
     zig_lib_path: ?[]const u8,
     root_path: ?[]const u8,
+    environ_map: ?*const std.process.Environ.Map,
 
     pub fn init(
         allocator: Allocator,
         io: Io,
         transport: *protocol.Transport,
         zig_lib_path: ?[]const u8,
+        environ_map: ?*const std.process.Environ.Map,
     ) Handler {
         return .{
             .allocator = allocator,
@@ -120,6 +122,7 @@ pub const Handler = struct {
             .offset_encoding = .@"utf-16",
             .zig_lib_path = zig_lib_path,
             .root_path = null,
+            .environ_map = environ_map,
         };
     }
 
@@ -385,7 +388,13 @@ pub const Handler = struct {
             return;
         }
 
-        var linted = lintDocument(arena, self.io, document, self.zig_lib_path);
+        var linted = lintDocument(
+            arena,
+            self.io,
+            document,
+            self.zig_lib_path,
+            self.environ_map,
+        );
         defer linted.deinit();
         linted.linter.lint();
 
@@ -455,7 +464,13 @@ pub const Handler = struct {
 
         var maybe_graph: ?*ModuleGraph = null;
         if (document.path.len != 0) {
-            if (createGraph(arena, self.io, document.path, self.zig_lib_path)) |graph| {
+            if (createGraph(
+                arena,
+                self.io,
+                document.path,
+                self.zig_lib_path,
+                self.environ_map,
+            )) |graph| {
                 if (graph.setModuleSource(document.path, document.text)) |_| {
                     maybe_graph = graph;
                 } else |_| {}
@@ -484,7 +499,13 @@ pub const Handler = struct {
         requested_range: protocol.types.Range,
         actions: *std.ArrayList(protocol.types.CodeAction.Result),
     ) !void {
-        var linted = lintDocument(arena, self.io, document, self.zig_lib_path);
+        var linted = lintDocument(
+            arena,
+            self.io,
+            document,
+            self.zig_lib_path,
+            self.environ_map,
+        );
         defer linted.deinit();
         linted.linter.lint();
 
@@ -541,11 +562,15 @@ pub const Handler = struct {
     }
 };
 
-pub fn run(allocator: Allocator, io: Io) !void {
+pub fn run(
+    allocator: Allocator,
+    io: Io,
+    environ_map: ?*const std.process.Environ.Map,
+) !void {
     var read_buffer: [4096]u8 = undefined;
     var stdio: protocol.Transport.Stdio = .init(&read_buffer, Io.File.stdin(), Io.File.stdout());
     const zig_lib_path = zig_env.detect(allocator, io) catch null;
-    var handler: Handler = .init(allocator, io, &stdio.transport, zig_lib_path);
+    var handler: Handler = .init(allocator, io, &stdio.transport, zig_lib_path, environ_map);
     defer handler.deinit();
 
     try protocol.basic_server.run(io, allocator, &stdio.transport, &handler, std.log.err);
@@ -567,12 +592,18 @@ const Linted = struct {
     }
 };
 
-fn lintDocument(arena: Allocator, io: Io, document: *Document, zig_lib_path: ?[]const u8) Linted {
+fn lintDocument(
+    arena: Allocator,
+    io: Io,
+    document: *Document,
+    zig_lib_path: ?[]const u8,
+    environ_map: ?*const std.process.Environ.Map,
+) Linted {
     var graph: ?*ModuleGraph = null;
     var resolver: ?*TypeResolver = null;
 
     if (document.path.len != 0) {
-        graph = createGraph(arena, io, document.path, zig_lib_path);
+        graph = createGraph(arena, io, document.path, zig_lib_path, environ_map);
         if (graph) |module_graph| {
             const type_resolver = arena.create(TypeResolver) catch null;
             if (type_resolver) |resolver_value| {
@@ -602,9 +633,10 @@ fn createGraph(
     io: Io,
     path: []const u8,
     zig_lib_path: ?[]const u8,
+    environ_map: ?*const std.process.Environ.Map,
 ) ?*ModuleGraph {
     const graph = arena.create(ModuleGraph) catch return null;
-    graph.* = ModuleGraph.init(arena, io, path, zig_lib_path) catch return null;
+    graph.* = ModuleGraph.initEnv(arena, io, path, zig_lib_path, environ_map) catch return null;
     return graph;
 }
 

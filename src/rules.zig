@@ -394,19 +394,23 @@ pub const Rule = enum(u16) {
                 "unused container declaration {s}'{s}'{s}",
                 .{ y, context, r },
             ),
-            // context is "name\x00type" format
+            // context is "name\x00type" for declarations, or just "type"
+            // when the call is an assignment, return, or struct field value.
             .Z038 => {
-                const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
-                const name = context[0..sep];
-                const type_name = if (sep < context.len)
-                    context[sep + 1 ..]
-                else
-                    "the receiver type";
-                try writer.print(
-                    "prefer type annotation {s}'{s}'{s} with an anonymous method call " ++
-                        "for {s}'{s}'{s}",
-                    .{ m, type_name, r, y, name, r },
-                );
+                if (std.mem.findScalar(u8, context, 0)) |sep| {
+                    const name = context[0..sep];
+                    const type_name = context[sep + 1 ..];
+                    try writer.print(
+                        "prefer type annotation {s}'{s}'{s} with an anonymous method call " ++
+                            "for {s}'{s}'{s}",
+                        .{ m, type_name, r, y, name, r },
+                    );
+                } else {
+                    try writer.print(
+                        "prefer an anonymous method call for type {s}'{s}'{s}",
+                        .{ m, context, r },
+                    );
+                }
             },
             .Z039 => try writer.writeAll("import block is not sorted"),
         }
@@ -786,6 +790,18 @@ test "Z034 recommends writeAll for literal prints" {
 
     try testing.expectEqualStrings(
         "print() has no format placeholders and empty args; use writeAll() instead",
+        output.written(),
+    );
+}
+
+test "Z038 recommends an anonymous call when no annotation is added" {
+    var output: Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+
+    try Rule.Z038.writeMessage(&output.writer, "Foo", false);
+
+    try testing.expectEqualStrings(
+        "prefer an anonymous method call for type 'Foo'",
         output.written(),
     );
 }

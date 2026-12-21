@@ -2980,33 +2980,38 @@ fn checkAnonymousMethodCalls(self: *Linter) void {
                 if (var_decl.ast.type_node != .none) continue;
                 const init_node = var_decl.ast.init_node.unwrap() orelse continue;
                 const name_token = var_decl.ast.mut_token + 1;
-                const name = self.tree.tokenSlice(name_token);
-                self.checkAnonymousMethodCall(name, var_decl, init_node);
+                if (std.mem.eql(u8, self.tree.tokenSlice(name_token), "_")) continue;
+                const info = self.anonymousCallInfo(init_node) orelse continue;
+                self.reportAnonymousCall(info, var_decl.ast.mut_token, name_token);
             },
+            .assign => self.checkAnonymousAssignment(node),
+            .@"return" => self.checkAnonymousReturn(node),
+            .struct_init_one,
+            .struct_init_one_comma,
+            .struct_init_dot_two,
+            .struct_init_dot_two_comma,
+            .struct_init_dot,
+            .struct_init_dot_comma,
+            .struct_init,
+            .struct_init_comma,
+            => self.checkAnonymousStructInit(node),
             else => {},
         }
     }
 }
 
-/// Z038: `const x = Foo.init(...)` or `const x = try Foo.init(...)` when
-/// `Foo.init` returns `Foo`, or an error union whose payload is `Foo`. The
-/// annotation moves the type to the declaration and the call becomes
-/// `.init(...)`. Both halves are proven by the resolver: a value receiver
-/// (`x.init()`) and a method that returns another type are not reported.
-///
-/// The fallible rewrite is only correct for a bare `try`. A `catch` or
-/// `orelse` operand gets no result type from its surrounding declaration, so
-/// `var x: Foo = .init() catch ...` does not compile. Those stay as written.
-fn checkAnonymousMethodCall(
-    self: *Linter,
-    name: []const u8,
-    var_decl: Ast.full.VarDecl,
-    init_node: Ast.Node.Index,
-) void {
-    if (!self.config.isRuleEnabled(.Z038)) return;
-    if (std.mem.eql(u8, name, "_")) return;
-    const resolver = self.type_resolver orelse return;
-    const mod_path = self.module_path orelse return;
+const AnonymousCall = struct {
+    receiver_node: Ast.Node.Index,
+    fn_expr: Ast.Node.Index,
+    receiver_type: TypeResolver.TypeInfo,
+    type_source: []const u8,
+};
+
+/// Proves that `init_node` is a call `T.method(...)`, or `try T.method(...)`,
+/// where the method returns `T` (or an error union whose payload is `T`).
+fn anonymousCallInfo(self: *Linter, init_node: Ast.Node.Index) ?AnonymousCall {
+    const resolver = self.type_resolver orelse return null;
+    const mod_path = self.module_path orelse return null;
 
     var call_node = init_node;
     var is_try = false;
@@ -3016,47 +3021,273 @@ fn checkAnonymousMethodCall(
     }
 
     var buf: [1]Ast.Node.Index = undefined;
-    const call = self.tree.fullCall(&buf, call_node) orelse return;
+    const call = self.tree.fullCall(&buf, call_node) orelse return null;
     const fn_expr = call.ast.fn_expr;
-    if (self.tree.nodeTag(fn_expr) != .field_access) return;
+    if (self.tree.nodeTag(fn_expr) != .field_access) return null;
 
     const receiver_node = self.tree.nodeData(fn_expr).node_and_token[0];
-    if (!resolver.isTypeRef(mod_path, receiver_node)) return;
+    if (!resolver.isTypeRef(mod_path, receiver_node)) return null;
 
     const receiver_type = resolver.typeOf(mod_path, receiver_node);
-    if (receiver_type == .unknown) return;
+    if (receiver_type == .unknown) return null;
     const return_type = resolver.typeOf(mod_path, call_node);
-    if (return_type == .unknown) return;
+    if (return_type == .unknown) return null;
 
     if (is_try) {
         switch (return_type) {
             .error_union => |eu| {
-                const payload = eu.payload orelse return;
-                if (!resolver.sameType(receiver_type, payload.*)) return;
+                const payload = eu.payload orelse return null;
+                if (!resolver.sameType(receiver_type, payload.*)) return null;
             },
-            else => return,
+            else => return null,
         }
-    } else if (!resolver.sameType(receiver_type, return_type)) return;
+    } else if (!resolver.sameType(receiver_type, return_type)) return null;
 
-    const type_source = self.getNodeSource(receiver_node);
-    const context = self.allocator.print("{s}\x00{s}", .{ name, type_source }) catch return;
-    self.trackContext(context);
-    const loc = self.tree.tokenLocation(0, var_decl.ast.mut_token);
-    self.reportWithFixes(loc, .Z038, context, self.anonymousMethodFixes(
-        var_decl.ast.mut_token + 1,
-        fn_expr,
-        receiver_node,
-        type_source,
-    ));
+    return .{
+        .receiver_node = receiver_node,
+        .fn_expr = fn_expr,
+        .receiver_type = receiver_type,
+        .type_source = self.getNodeSource(receiver_node),
+    };
 }
 
-/// Z038's fix adds `: T` after the variable name and replaces `T.` in
-/// `T.init(...)` with `.`. The two edits are only correct together, so a
-/// receiver path that spans lines or carries a comment between its tokens
-/// gets the report without a fix.
+fn reportAnonymousCall(
+    self: *Linter,
+    info: AnonymousCall,
+    loc_token: Ast.TokenIndex,
+    name_token: ?Ast.TokenIndex,
+) void {
+    const loc = self.tree.tokenLocation(0, loc_token);
+    const fixes = self.anonymousMethodFixes(
+        name_token,
+        info.fn_expr,
+        info.receiver_node,
+        info.type_source,
+    );
+    if (name_token) |nt| {
+        const name = self.tree.tokenSlice(nt);
+        const context = self.allocator.print(
+            "{s}\x00{s}",
+            .{ name, info.type_source },
+        ) catch return;
+        self.trackContext(context);
+        self.reportWithFixes(loc, .Z038, context, fixes);
+    } else {
+        self.reportWithFixes(loc, .Z038, info.type_source, fixes);
+    }
+}
+
+fn checkAnonymousAssignment(self: *Linter, node: Ast.Node.Index) void {
+    const data = self.tree.nodeData(node).node_and_node;
+    const lhs = data[0];
+    const rhs = data[1];
+    if (self.tree.nodeTag(lhs) == .identifier) {
+        const name = self.tree.tokenSlice(self.tree.nodeMainToken(lhs));
+        if (std.mem.eql(u8, name, "_")) return;
+    }
+    const info = self.anonymousCallInfo(rhs) orelse return;
+    const target_type = self.lvalueType(lhs) orelse return;
+    const resolver = self.type_resolver orelse return;
+    if (!resolver.sameType(unwrapTargetType(target_type), info.receiver_type)) return;
+    self.reportAnonymousCall(info, self.tree.firstToken(lhs), null);
+}
+
+fn checkAnonymousReturn(self: *Linter, node: Ast.Node.Index) void {
+    const expr = self.tree.nodeData(node).opt_node.unwrap() orelse return;
+    const info = self.anonymousCallInfo(expr) orelse return;
+    const fn_node = self.enclosingFnNode(node) orelse return;
+    const resolver = self.type_resolver orelse return;
+    const mod_path = self.module_path orelse return;
+    const ret_type = unwrapTargetType(resolver.resolveFnReturnType(mod_path, fn_node));
+    if (ret_type == .unknown) return;
+    if (!resolver.sameType(ret_type, info.receiver_type)) return;
+    self.reportAnonymousCall(info, self.tree.nodeMainToken(node), null);
+}
+
+fn checkAnonymousStructInit(self: *Linter, node: Ast.Node.Index) void {
+    var buf: [2]Ast.Node.Index = undefined;
+    const si = self.tree.fullStructInit(&buf, node) orelse return;
+    if (si.ast.fields.len == 0) return;
+    const resolver = self.type_resolver orelse return;
+    const expected = self.expectedValueType(node) orelse return;
+    for (si.ast.fields) |field_expr| {
+        const info = self.anonymousCallInfo(field_expr) orelse continue;
+        const field = self.structInitFieldName(field_expr) orelse continue;
+        const field_type = resolver.fieldType(expected, field.name);
+        const effective = unwrapTargetType(field_type);
+        if (effective == .unknown) continue;
+        if (!resolver.sameType(effective, info.receiver_type)) continue;
+        self.reportAnonymousCall(info, self.tree.firstToken(field_expr), null);
+    }
+}
+
+fn structInitFieldName(self: *Linter, expr: Ast.Node.Index) ?struct {
+    name: []const u8,
+    token: Ast.TokenIndex,
+} {
+    const first = self.tree.firstToken(expr);
+    if (first < 3) return null;
+    if (self.tree.tokenTag(first - 1) != .equal) return null;
+    if (self.tree.tokenTag(first - 2) != .identifier) return null;
+    if (self.tree.tokenTag(first - 3) != .period) return null;
+    const token = first - 2;
+    return .{ .name = self.tree.tokenSlice(token), .token = token };
+}
+
+fn expectedValueType(self: *Linter, node: Ast.Node.Index) ?TypeResolver.TypeInfo {
+    const resolver = self.type_resolver orelse return null;
+    const mod_path = self.module_path orelse return null;
+    const parent = self.parent_map[@backingInt(node)].unwrap() orelse {
+        const struct_parent = self.findStructInitParent(node) orelse return null;
+        const field = self.structInitFieldName(node) orelse return null;
+        const outer = self.expectedValueType(struct_parent) orelse return null;
+        const info = unwrapTargetType(resolver.fieldType(outer, field.name));
+        return if (info == .unknown) null else info;
+    };
+
+    switch (self.tree.nodeTag(parent)) {
+        .grouped_expression, .@"try" => return self.expectedValueType(parent),
+        .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
+            const vd = self.tree.fullVarDecl(parent) orelse return null;
+            if (vd.ast.init_node.unwrap() != node) return null;
+            const type_node = vd.ast.type_node.unwrap() orelse return null;
+            const info = resolver.typeNodeWithSelf(mod_path, type_node, null);
+            return if (info == .unknown) null else info;
+        },
+        .@"return" => {
+            const fn_node = self.enclosingFnNode(parent) orelse return null;
+            const ret = unwrapTargetType(resolver.resolveFnReturnType(mod_path, fn_node));
+            return if (ret == .unknown) null else ret;
+        },
+        .assign => {
+            const data = self.tree.nodeData(parent).node_and_node;
+            if (data[1] != node) return null;
+            return self.lvalueType(data[0]);
+        },
+        .struct_init_one,
+        .struct_init_one_comma,
+        .struct_init_dot_two,
+        .struct_init_dot_two_comma,
+        .struct_init_dot,
+        .struct_init_dot_comma,
+        .struct_init,
+        .struct_init_comma,
+        => {
+            const field = self.structInitFieldName(node) orelse return null;
+            const outer = self.expectedValueType(parent) orelse return null;
+            const info = unwrapTargetType(resolver.fieldType(outer, field.name));
+            return if (info == .unknown) null else info;
+        },
+        else => return null,
+    }
+}
+
+fn findStructInitParent(self: *Linter, child: Ast.Node.Index) ?Ast.Node.Index {
+    for (0..self.tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        switch (self.tree.nodeTag(node)) {
+            .struct_init_one,
+            .struct_init_one_comma,
+            .struct_init_dot_two,
+            .struct_init_dot_two_comma,
+            .struct_init_dot,
+            .struct_init_dot_comma,
+            .struct_init,
+            .struct_init_comma,
+            => {
+                var buf: [2]Ast.Node.Index = undefined;
+                const si = self.tree.fullStructInit(&buf, node) orelse continue;
+                for (si.ast.fields) |field| {
+                    if (field == child) return node;
+                }
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn lvalueType(self: *Linter, node: Ast.Node.Index) ?TypeResolver.TypeInfo {
+    const resolver = self.type_resolver orelse return null;
+    const mod_path = self.module_path orelse return null;
+    switch (self.tree.nodeTag(node)) {
+        .identifier => {
+            const name = self.tree.tokenSlice(self.tree.nodeMainToken(node));
+            if (resolver.localValueType(mod_path, node, name)) |info| {
+                return if (info == .unknown) null else info;
+            }
+            const info = resolver.typeOf(mod_path, node);
+            return if (info == .unknown) null else info;
+        },
+        .field_access => {
+            const data = self.tree.nodeData(node).node_and_token;
+            const base = self.lvalueType(data[0]) orelse return null;
+            const structure = derefOnce(base);
+            if (structure == .unknown) return null;
+            const field_name = self.tree.tokenSlice(data[1]);
+            const info = resolver.fieldType(structure, field_name);
+            return if (info == .unknown) null else info;
+        },
+        .deref => {
+            const base = self.lvalueType(self.tree.nodeData(node).node) orelse return null;
+            const info = derefOnce(base);
+            return if (info == .unknown) null else info;
+        },
+        .array_access => {
+            const data = self.tree.nodeData(node).node_and_node;
+            const base = self.lvalueType(data[0]) orelse return null;
+            return switch (base) {
+                .pointer => |p| if (p.child) |c| c.* else null,
+                .slice => |s| if (s.child) |c| c.* else null,
+                .array => |a| if (a.child) |c| c.* else null,
+                else => null,
+            };
+        },
+        .grouped_expression => return self.lvalueType(
+            self.tree.nodeData(node).node_and_token[0],
+        ),
+        else => return null,
+    }
+}
+
+fn derefOnce(info: TypeResolver.TypeInfo) TypeResolver.TypeInfo {
+    return switch (info) {
+        .pointer => |p| if (p.child) |child| child.* else .unknown,
+        else => info,
+    };
+}
+
+/// The declaration target may be an error union or optional: `.init` still
+/// resolves against the payload/child type (`var x: ?Foo = .init(...)`,
+/// `fn f() !?Foo { return .init(...); }` compile). Pointers do not, so they
+/// stay wrapped.
+fn unwrapTargetType(info: TypeResolver.TypeInfo) TypeResolver.TypeInfo {
+    var current = info;
+    while (true) {
+        current = switch (current) {
+            .error_union => |eu| (eu.payload orelse return .unknown).*,
+            .optional => |o| (o.child orelse return .unknown).*,
+            else => return current,
+        };
+    }
+}
+
+fn enclosingFnNode(self: *Linter, node: Ast.Node.Index) ?Ast.Node.Index {
+    var current = node;
+    while (self.parent_map[@backingInt(current)].unwrap()) |parent| {
+        if (self.tree.nodeTag(parent) == .fn_decl) return parent;
+        current = parent;
+    }
+    return null;
+}
+
+/// Z038's fix adds `: T` after the variable name when the call initializes a
+/// declaration, and replaces `T.` in `T.init(...)` with `.`. The edits are
+/// only correct together, so a receiver path that spans lines or carries a
+/// comment between its tokens gets the report without a fix.
 fn anonymousMethodFixes(
     self: *Linter,
-    name_token: Ast.TokenIndex,
+    name_token: ?Ast.TokenIndex,
     fn_expr: Ast.Node.Index,
     receiver_node: Ast.Node.Index,
     type_source: []const u8,
@@ -3080,24 +3311,27 @@ fn anonymousMethodFixes(
     if (std.mem.find(u8, path_source, "//") != null or
         std.mem.find(u8, path_source, "/*") != null) return &.{};
 
-    const name_start = self.tree.tokenStart(name_token);
-    const name_end = name_start + self.tree.tokenSlice(name_token).len;
-    const annotation = self.allocator.print(": {s}", .{type_source}) catch return &.{};
-    self.trackContext(annotation);
-
-    const edits = [2]Fix{
-        .{
+    var edits: [2]Fix = undefined;
+    var count: usize = 0;
+    if (name_token) |nt| {
+        const name_start = self.tree.tokenStart(nt);
+        const name_end = name_start + self.tree.tokenSlice(nt).len;
+        const annotation = self.allocator.print(": {s}", .{type_source}) catch return &.{};
+        self.trackContext(annotation);
+        edits[count] = .{
             .start = @intCast(name_end),
             .end = @intCast(name_end),
             .replacement = annotation,
-        },
-        .{
-            .start = @intCast(receiver_start),
-            .end = @intCast(field_start),
-            .replacement = ".",
-        },
+        };
+        count += 1;
+    }
+    edits[count] = .{
+        .start = @intCast(receiver_start),
+        .end = @intCast(field_start),
+        .replacement = ".",
     };
-    return self.ownFixes(&edits);
+    count += 1;
+    return self.ownFixes(edits[0..count]);
 }
 
 fn checkRedundantAsInVarDecl(self: *Linter, var_decl: Ast.full.VarDecl) void {
@@ -12074,6 +12308,66 @@ test "Z038: fix adds the annotation and the anonymous call" {
         return;
     }
     return error.MissingDiagnostic;
+}
+
+test "Z038: detect assignment, return, and struct field calls" {
+    try testing.expectEqual(5, try lintWithSemantics(.Z038,
+        \\const Foo = struct {
+        \\    x: u32,
+        \\    pub fn init(x: u32) !Foo { return .{ .x = x }; }
+        \\};
+        \\const Holder = struct {
+        \\    foo: Foo = undefined,
+        \\    pub fn set(self: *Holder) !void {
+        \\        self.foo = try Foo.init(1);
+        \\    }
+        \\};
+        \\fn ret() !Foo {
+        \\    return try Foo.init(2);
+        \\}
+        \\const Conf = struct {
+        \\    foo: Foo,
+        \\    pub fn make() !Conf {
+        \\        return .{ .foo = try Foo.init(3) };
+        \\    }
+        \\};
+        \\fn local() !void {
+        \\    var f: Foo = undefined;
+        \\    f = try Foo.init(4);
+        \\    _ = &f;
+        \\}
+        \\fn deref(p: *Foo) !void {
+        \\    p.* = try Foo.init(5);
+        \\}
+    ));
+}
+
+test "Z038: allow assignment, return, and field targets of another type" {
+    try testing.expectEqual(0, try lintWithSemantics(.Z038,
+        \\const Foo = struct {
+        \\    pub fn init() !Foo { return .{}; }
+        \\};
+        \\const Other = struct {
+        \\    x: u32,
+        \\    pub fn set(self: *Other) !void {
+        \\        self.x = try Foo.init();
+        \\    }
+        \\};
+        \\fn wrong() !u32 {
+        \\    return try Foo.init();
+        \\}
+        \\const Conf = struct {
+        \\    x: u32,
+        \\    pub fn make() !Conf {
+        \\        return .{ .x = try Foo.init() };
+        \\    }
+        \\};
+        \\fn local() !void {
+        \\    var n: u32 = 0;
+        \\    n = try Foo.init();
+        \\    _ = &n;
+        \\}
+    ));
 }
 
 test "Z038: allow a discarded result" {

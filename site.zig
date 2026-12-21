@@ -32,7 +32,7 @@ pub fn main(init: std.process.Init) !void {
     const rules_dir = args[1];
     const content_dir = args[2];
 
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 

@@ -119,7 +119,8 @@ pub fn fixSource(
         if (filter.semantics) |sem| {
             module_path = sem.module_path;
             if (sem.graph.setModuleSource(sem.module_path, current)) |_| {
-                maybe_resolver = TypeResolver.init(arena, sem.graph);
+                if (sem.graph.getModule(sem.module_path)) |mod| module_path = mod.path;
+                maybe_resolver = .init(arena, sem.graph);
             } else |_| {}
         }
 
@@ -1013,6 +1014,75 @@ test "fixSource: Z038 fixes a generic constructor" {
         \\    var box: Box(u16) = try .init(1);
         \\    _ = &box;
         \\}
+        \\
+    , fixed);
+}
+
+test "fixSource: Z038 fixes assignment, return, and struct field calls" {
+    const source =
+        \\const Foo = struct {
+        \\    x: u32,
+        \\    pub fn init(x: u32) !Foo {
+        \\        return .{ .x = x };
+        \\    }
+        \\};
+        \\const Holder = struct {
+        \\    foo: Foo = undefined,
+        \\    pub fn set(self: *Holder) !void {
+        \\        self.foo = try Foo.init(1);
+        \\    }
+        \\};
+        \\fn ret() !Foo {
+        \\    return try Foo.init(2);
+        \\}
+        \\const Conf = struct {
+        \\    foo: Foo,
+        \\    pub fn make() !Conf {
+        \\        return .{ .foo = try Foo.init(3) };
+        \\    }
+        \\};
+        \\
+    ;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+
+    const config: Config = .{};
+    const filter: Filter = .{
+        .config = &config,
+        .semantics = .{ .graph = &graph, .module_path = path },
+    };
+    var stats: Stats = .{};
+    const fixed = (try fixSource(testing.allocator, source, filter, &stats)).?;
+    defer testing.allocator.free(fixed);
+
+    try testing.expectEqualStrings(
+        \\const Foo = struct {
+        \\    x: u32,
+        \\    pub fn init(x: u32) !Foo {
+        \\        return .{ .x = x };
+        \\    }
+        \\};
+        \\const Holder = struct {
+        \\    foo: Foo = undefined,
+        \\    pub fn set(self: *Holder) !void {
+        \\        self.foo = try .init(1);
+        \\    }
+        \\};
+        \\fn ret() !Foo {
+        \\    return try .init(2);
+        \\}
+        \\const Conf = struct {
+        \\    foo: Foo,
+        \\    pub fn make() !Conf {
+        \\        return .{ .foo = try .init(3) };
+        \\    }
+        \\};
         \\
     , fixed);
 }
