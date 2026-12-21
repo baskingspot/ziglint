@@ -3137,6 +3137,26 @@ fn structInitFieldName(self: *Linter, expr: Ast.Node.Index) ?struct {
 fn expectedValueType(self: *Linter, node: Ast.Node.Index) ?TypeResolver.TypeInfo {
     const resolver = self.type_resolver orelse return null;
     const mod_path = self.module_path orelse return null;
+    switch (self.tree.nodeTag(node)) {
+        .struct_init_one,
+        .struct_init_one_comma,
+        .struct_init_dot_two,
+        .struct_init_dot_two_comma,
+        .struct_init_dot,
+        .struct_init_dot_comma,
+        .struct_init,
+        .struct_init_comma,
+        => {
+            var struct_buf: [2]Ast.Node.Index = undefined;
+            if (self.tree.fullStructInit(&struct_buf, node)) |struct_init| {
+                if (struct_init.ast.type_expr.unwrap()) |type_expr| {
+                    const info = resolver.typeNodeWithSelf(mod_path, type_expr, null);
+                    if (info != .unknown) return info;
+                }
+            }
+        },
+        else => {},
+    }
     const parent = self.parent_map[@backingInt(node)].unwrap() orelse {
         const struct_parent = self.findStructInitParent(node) orelse return null;
         const field = self.structInitFieldName(node) orelse return null;
@@ -12338,6 +12358,19 @@ test "Z038: detect assignment, return, and struct field calls" {
         \\}
         \\fn deref(p: *Foo) !void {
         \\    p.* = try Foo.init(5);
+        \\}
+    ));
+}
+
+test "Z038: detect a field in an explicitly typed struct literal" {
+    try testing.expectEqual(1, try lintWithSemantics(.Z038,
+        \\const Bar = struct {
+        \\    pub fn parse() !Bar { return .{}; }
+        \\};
+        \\const Thing = struct { bar: Bar };
+        \\fn make() !void {
+        \\    var a = Thing{ .bar = try Bar.parse() };
+        \\    _ = &a;
         \\}
     ));
 }
