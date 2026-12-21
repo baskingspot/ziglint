@@ -331,6 +331,7 @@ pub fn lint(self: *Linter) void {
     self.checkInlineImports();
     self.checkCatchReturnAll();
     self.checkEmptyCatchAll();
+    self.checkAnonymousMethodCalls();
     self.checkInstanceDeclAccess();
     self.checkPrintLiteralArgs();
     self.checkTestingExpect();
@@ -2929,7 +2930,6 @@ fn checkVarDecl(self: *Linter, node: Ast.Node.Index) void {
                 const loc = self.tree.tokenLocation(0, var_decl.ast.mut_token);
                 self.report(loc, .Z004, context);
             }
-            self.checkAnonymousMethodCall(name, var_decl, init_node);
         }
     }
 
@@ -2965,6 +2965,27 @@ fn checkVarDecl(self: *Linter, node: Ast.Node.Index) void {
 
     self.checkDupeImport(var_decl, name_token, node);
     self.checkRedundantAsInVarDecl(var_decl);
+}
+
+/// Z038 scans every declaration in the tree rather than riding `checkVarDecl`:
+/// the AST walk does not descend into `return struct { ... }`, so a
+/// constructor inside a generic type's method would otherwise be invisible.
+fn checkAnonymousMethodCalls(self: *Linter) void {
+    if (!self.config.isRuleEnabled(.Z038)) return;
+    for (0..self.tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        switch (self.tree.nodeTag(node)) {
+            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
+                const var_decl = self.tree.fullVarDecl(node) orelse continue;
+                if (var_decl.ast.type_node != .none) continue;
+                const init_node = var_decl.ast.init_node.unwrap() orelse continue;
+                const name_token = var_decl.ast.mut_token + 1;
+                const name = self.tree.tokenSlice(name_token);
+                self.checkAnonymousMethodCall(name, var_decl, init_node);
+            },
+            else => {},
+        }
+    }
 }
 
 /// Z038: `const x = Foo.init(...)` or `const x = try Foo.init(...)` when
@@ -11848,6 +11869,104 @@ test "Z038: detect a constructor returning Self" {
         \\    _ = &foo;
         \\}
     ));
+}
+
+test "Z038: detect a constructor returning Self in a named error union" {
+    try testing.expectEqual(1, try lintWithSemantics(.Z038,
+        \\const E = error{Boom};
+        \\const Foo = struct {
+        \\    const Self = @This();
+        \\    pub fn init() E!Self { return .{}; }
+        \\};
+        \\fn make() void {
+        \\    var foo = Foo.init() catch return;
+        \\    _ = &foo;
+        \\}
+        \\fn unused() E!void {
+        \\    var foo = try Foo.init();
+        \\    _ = &foo;
+        \\}
+    ));
+}
+
+test "Z038: detect a generic constructor" {
+    try testing.expectEqual(1, try lintWithSemantics(.Z038,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        value: T,
+        \\        pub fn init(value: T) !Self { return .{ .value = value }; }
+        \\    };
+        \\}
+        \\fn make() !void {
+        \\    var box = try Box(u32).init(1);
+        \\    _ = &box;
+        \\}
+    ));
+}
+
+test "Z038: detect a generic constructor through aliases" {
+    try testing.expectEqual(2, try lintWithSemantics(.Z038,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        value: T,
+        \\        pub fn init(value: T) Self { return .{ .value = value }; }
+        \\    };
+        \\}
+        \\const BoxU32 = Box(u32);
+        \\fn make() void {
+        \\    const Local = Box(u16);
+        \\    var a = BoxU32.init(1);
+        \\    var b = Local.init(2);
+        \\    _ = &a;
+        \\    _ = &b;
+        \\}
+    ));
+}
+
+test "Z038: detect a std generic constructor" {
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    try tmp_dir.dir.createDirPath(testing.io, "lib/std");
+    try tmp_dir.dir.writeFile(testing.io, .{
+        .sub_path = "lib/std/std.zig",
+        .data = "pub const static_string_map = @import(\"static_string_map.zig\");\n" ++
+            "pub const StaticStringMap = static_string_map.StaticStringMap;\n",
+    });
+    try tmp_dir.dir.writeFile(testing.io, .{
+        .sub_path = "lib/std/static_string_map.zig",
+        .data = "pub fn StaticStringMap(comptime V: type) type {\n" ++
+            "    return struct {\n" ++
+            "        const Self = @This();\n" ++
+            "        v: V,\n" ++
+            "        pub fn init(v: V) !Self { return .{ .v = v }; }\n" ++
+            "    };\n" ++
+            "}\n",
+    });
+    const source =
+        \\const std = @import("std");
+        \\fn make() !void {
+        \\    var m = try std.StaticStringMap(u8).init(1);
+        \\    _ = &m;
+        \\}
+    ;
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "main.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "main.zig", testing.allocator);
+    defer testing.allocator.free(path);
+    const lib_path = try tmp_dir.dir.realPathFileAlloc(testing.io, "lib", testing.allocator);
+    defer testing.allocator.free(lib_path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, lib_path);
+    defer graph.deinit();
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+
+    var linter: Linter = .initWithSemantics(testing.allocator, source, path, &resolver, path, null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z038));
 }
 
 test "Z038: detect a file-as-struct constructor" {

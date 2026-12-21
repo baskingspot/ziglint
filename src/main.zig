@@ -744,7 +744,7 @@ fn writeDiagnostics(
     writer: *Io.Writer,
 ) !usize {
     var count: usize = 0;
-    var rule_counts = std.AutoHashMap(rules.Rule, usize).init(std.heap.page_allocator);
+    var rule_counts: std.AutoHashMap(rules.Rule, usize) = .init(std.heap.page_allocator);
     defer rule_counts.deinit();
 
     for (diagnostics) |diag| {

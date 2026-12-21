@@ -7,6 +7,13 @@ Changes a user of ziglint notices, newest first, in the
 
 ### Added
 
+- Z038 covers generic constructors: `Map(u16).init(...)`,
+  `std.StaticStringMap(T).initComptime(...)`, and aliases to an instantiation
+  (`const X = Map(u16); X.init(...)`) report and fix to
+  `const x: X = .init(...)`. The resolver follows a type function to the
+  container it returns, loads std modules on demand, and resolves a local type
+  alias by its enclosing declaration. `Self` and `@This()` now resolve through
+  named error unions (`Error!Self`) and optionals.
 - Z038 covers fallible constructors: `const x = try T.init(...)` reports when
   the error union's payload is `T`, and `ziglint --fix` writes
   `const x: T = try .init(...)`. `Self` and `@This()` return types resolve to

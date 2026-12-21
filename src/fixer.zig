@@ -963,3 +963,56 @@ test "fixSource: Z038 adds the type annotation and the anonymous call" {
         \\
     , fixed);
 }
+
+test "fixSource: Z038 fixes a generic constructor" {
+    const source =
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        value: T,
+        \\        pub fn init(value: T) !Self {
+        \\            return .{ .value = value };
+        \\        }
+        \\    };
+        \\}
+        \\fn make() !void {
+        \\    var box = try Box(u16).init(1);
+        \\    _ = &box;
+        \\}
+        \\
+    ;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+
+    const config: Config = .{};
+    const filter: Filter = .{
+        .config = &config,
+        .semantics = .{ .graph = &graph, .module_path = path },
+    };
+    var stats: Stats = .{};
+    const fixed = (try fixSource(testing.allocator, source, filter, &stats)).?;
+    defer testing.allocator.free(fixed);
+
+    try testing.expectEqualStrings(
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        value: T,
+        \\        pub fn init(value: T) !Self {
+        \\            return .{ .value = value };
+        \\        }
+        \\    };
+        \\}
+        \\fn make() !void {
+        \\    var box: Box(u16) = try .init(1);
+        \\    _ = &box;
+        \\}
+        \\
+    , fixed);
+}
