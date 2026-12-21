@@ -2967,10 +2967,15 @@ fn checkVarDecl(self: *Linter, node: Ast.Node.Index) void {
     self.checkRedundantAsInVarDecl(var_decl);
 }
 
-/// Z038: `const x = Foo.init(...)` when `Foo.init` returns `Foo`. The
+/// Z038: `const x = Foo.init(...)` or `const x = try Foo.init(...)` when
+/// `Foo.init` returns `Foo`, or an error union whose payload is `Foo`. The
 /// annotation moves the type to the declaration and the call becomes
 /// `.init(...)`. Both halves are proven by the resolver: a value receiver
 /// (`x.init()`) and a method that returns another type are not reported.
+///
+/// The fallible rewrite is only correct for a bare `try`. A `catch` or
+/// `orelse` operand gets no result type from its surrounding declaration, so
+/// `var x: Foo = .init() catch ...` does not compile. Those stay as written.
 fn checkAnonymousMethodCall(
     self: *Linter,
     name: []const u8,
@@ -2982,8 +2987,15 @@ fn checkAnonymousMethodCall(
     const resolver = self.type_resolver orelse return;
     const mod_path = self.module_path orelse return;
 
+    var call_node = init_node;
+    var is_try = false;
+    if (self.tree.nodeTag(init_node) == .@"try") {
+        call_node = self.tree.nodeData(init_node).node;
+        is_try = true;
+    }
+
     var buf: [1]Ast.Node.Index = undefined;
-    const call = self.tree.fullCall(&buf, init_node) orelse return;
+    const call = self.tree.fullCall(&buf, call_node) orelse return;
     const fn_expr = call.ast.fn_expr;
     if (self.tree.nodeTag(fn_expr) != .field_access) return;
 
@@ -2992,15 +3004,79 @@ fn checkAnonymousMethodCall(
 
     const receiver_type = resolver.typeOf(mod_path, receiver_node);
     if (receiver_type == .unknown) return;
-    const return_type = resolver.typeOf(mod_path, init_node);
+    const return_type = resolver.typeOf(mod_path, call_node);
     if (return_type == .unknown) return;
-    if (!receiver_type.eql(return_type)) return;
+
+    if (is_try) {
+        switch (return_type) {
+            .error_union => |eu| {
+                const payload = eu.payload orelse return;
+                if (!resolver.sameType(receiver_type, payload.*)) return;
+            },
+            else => return,
+        }
+    } else if (!resolver.sameType(receiver_type, return_type)) return;
 
     const type_source = self.getNodeSource(receiver_node);
     const context = self.allocator.print("{s}\x00{s}", .{ name, type_source }) catch return;
     self.trackContext(context);
     const loc = self.tree.tokenLocation(0, var_decl.ast.mut_token);
-    self.report(loc, .Z038, context);
+    self.reportWithFixes(loc, .Z038, context, self.anonymousMethodFixes(
+        var_decl.ast.mut_token + 1,
+        fn_expr,
+        receiver_node,
+        type_source,
+    ));
+}
+
+/// Z038's fix adds `: T` after the variable name and replaces `T.` in
+/// `T.init(...)` with `.`. The two edits are only correct together, so a
+/// receiver path that spans lines or carries a comment between its tokens
+/// gets the report without a fix.
+fn anonymousMethodFixes(
+    self: *Linter,
+    name_token: Ast.TokenIndex,
+    fn_expr: Ast.Node.Index,
+    receiver_node: Ast.Node.Index,
+    type_source: []const u8,
+) []const Fix {
+    const field_token = self.tree.nodeData(fn_expr).node_and_token[1];
+    if (std.mem.findScalar(u8, type_source, '\n') != null) return &.{};
+
+    const first_token = self.tree.firstToken(receiver_node);
+    if (self.tree.tokenLocation(0, first_token).line !=
+        self.tree.tokenLocation(0, field_token).line) return &.{};
+
+    const last_token = self.tree.lastToken(receiver_node);
+    const receiver_end = self.tree.tokenStart(last_token) +
+        self.tree.tokenSlice(last_token).len;
+    const field_start = self.tree.tokenStart(field_token);
+    if (field_start < receiver_end) return &.{};
+    if (!std.mem.eql(u8, self.source[receiver_end..field_start], ".")) return &.{};
+
+    const receiver_start = self.tree.tokenStart(first_token);
+    const path_source = self.source[receiver_start..field_start];
+    if (std.mem.find(u8, path_source, "//") != null or
+        std.mem.find(u8, path_source, "/*") != null) return &.{};
+
+    const name_start = self.tree.tokenStart(name_token);
+    const name_end = name_start + self.tree.tokenSlice(name_token).len;
+    const annotation = self.allocator.print(": {s}", .{type_source}) catch return &.{};
+    self.trackContext(annotation);
+
+    const edits = [2]Fix{
+        .{
+            .start = @intCast(name_end),
+            .end = @intCast(name_end),
+            .replacement = annotation,
+        },
+        .{
+            .start = @intCast(receiver_start),
+            .end = @intCast(field_start),
+            .replacement = ".",
+        },
+    };
+    return self.ownFixes(&edits);
 }
 
 fn checkRedundantAsInVarDecl(self: *Linter, var_decl: Ast.full.VarDecl) void {
@@ -5879,7 +5955,7 @@ test "Z012: member-of-module type alias is imported, not private" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "reducers.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
     var resolver: TypeResolver = .init(testing.allocator, &graph);
     defer resolver.deinit();
@@ -5930,7 +6006,7 @@ test "Z012: bare module-name import falls back to syntax" {
     );
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
     var resolver: TypeResolver = .init(testing.allocator, &graph);
     defer resolver.deinit();
@@ -5979,7 +6055,7 @@ test "Z006: resolver sees camelCase type-fn call as type alias" {
     const main_path = try tmp_dir.dir.realPathFileAlloc(testing.io, "main.zig", testing.allocator);
     defer testing.allocator.free(main_path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, main_path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, main_path, null);
     defer graph.deinit();
     var resolver: TypeResolver = .init(testing.allocator, &graph);
     defer resolver.deinit();
@@ -6895,7 +6971,7 @@ test "Z010: allow merged error set members in return" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
     var resolver: TypeResolver = .init(testing.allocator, &graph);
     defer resolver.deinit();
@@ -6951,7 +7027,7 @@ test "Z010: only enum values, not struct integer constants" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
     var resolver: TypeResolver = .init(testing.allocator, &graph);
     defer resolver.deinit();
@@ -6984,7 +7060,7 @@ test "Z011: detect deprecated method call" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -7027,7 +7103,7 @@ test "Z011: no warning for non-deprecated method" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -7080,7 +7156,7 @@ test "Z011: detect deprecated direct function call" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -7118,7 +7194,7 @@ test "Z011: detect deprecated function alias" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -7157,7 +7233,7 @@ test "Z011: detect deprecated type function" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -7197,7 +7273,7 @@ test "Z011: detect deprecated type function alias" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -7265,7 +7341,7 @@ test "Z011: detect deprecated stdlib function (ArrayListUnmanaged)" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, zig_lib_path);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, zig_lib_path);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -7328,7 +7404,7 @@ test "Z011: detect deprecated stdlib namespace" {
     const zig_lib_path = try tmp_dir.dir.realPathFileAlloc(testing.io, "lib", testing.allocator);
     defer testing.allocator.free(zig_lib_path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, zig_lib_path);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, zig_lib_path);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -7381,7 +7457,7 @@ test "Z011: detect deprecated method on a parameter receiver" {
     const zig_lib_path = try tmp_dir.dir.realPathFileAlloc(testing.io, "lib", testing.allocator);
     defer testing.allocator.free(zig_lib_path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, zig_lib_path);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, zig_lib_path);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -7488,7 +7564,7 @@ test "Z011: detect deprecated stdlib function alias" {
     const zig_lib_path = try tmp_dir.dir.realPathFileAlloc(testing.io, "lib", testing.allocator);
     defer testing.allocator.free(zig_lib_path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, zig_lib_path);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, zig_lib_path);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -7545,7 +7621,7 @@ test "Z011: detect deprecated method on a stdlib type declared in an imported mo
     const zig_lib_path = try tmp_dir.dir.realPathFileAlloc(testing.io, "lib", testing.allocator);
     defer testing.allocator.free(zig_lib_path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, zig_lib_path);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, zig_lib_path);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -7613,7 +7689,7 @@ test "Z011: detect deprecated type function in type positions" {
     const zig_lib_path = try tmp_dir.dir.realPathFileAlloc(testing.io, "lib", testing.allocator);
     defer testing.allocator.free(zig_lib_path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, zig_lib_path);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, zig_lib_path);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -7810,7 +7886,7 @@ test "Z011: deprecated stdlib corpus - real Zig 0.15.2 deprecations" {
         const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
         defer testing.allocator.free(path);
 
-        var graph = try ModuleGraph.init(testing.allocator, testing.io, path, zig_lib_path);
+        var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, zig_lib_path);
         defer graph.deinit();
 
         var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -8293,7 +8369,7 @@ fn lintWithSemantics(rule: rules.Rule, source: [:0]const u8) !usize {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
     var resolver: TypeResolver = .init(testing.allocator, &graph);
     defer resolver.deinit();
@@ -9353,7 +9429,7 @@ test "Z023: argument order - aliased Allocator" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -9386,7 +9462,7 @@ test "Z023: argument order - aliased Io" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -9453,7 +9529,7 @@ test "Z023: receiver param with struct name is ok (semantic)" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -9484,7 +9560,7 @@ test "Z023: file-as-struct receiver is ok (semantic)" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "Terminal.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -9973,7 +10049,7 @@ test "Z027: flag instance accessing const" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -10013,7 +10089,7 @@ test "Z027: flag instance accessing static fn" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -10055,7 +10131,7 @@ test "Z027: allow instance method call" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -10091,7 +10167,7 @@ test "Z027: allow field access" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -10127,7 +10203,7 @@ test "Z027: allow type-level access" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -10186,7 +10262,7 @@ test "Z027: allow method with Self receiver" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -10225,7 +10301,7 @@ test "Z027: allow method with named type receiver" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -10316,7 +10392,7 @@ test "Z029: detect redundant @as in method call arg" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -11694,7 +11770,7 @@ test "Z038: diagnostic names the variable and the explicit type" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
     var resolver: TypeResolver = .init(testing.allocator, &graph);
     defer resolver.deinit();
@@ -11736,16 +11812,149 @@ test "Z038: allow a call on a value rather than a type" {
     ));
 }
 
-test "Z038: allow a constructor returning an error union" {
+test "Z038: detect a constructor returning an error union" {
+    try testing.expectEqual(1, try lintWithSemantics(.Z038,
+        \\const Foo = struct {
+        \\    pub fn init() !Foo { return .{}; }
+        \\};
+        \\fn make() !void {
+        \\    var foo = try Foo.init();
+        \\    _ = &foo;
+        \\}
+    ));
+}
+
+test "Z038: detect a constructor returning a named error union" {
+    try testing.expectEqual(1, try lintWithSemantics(.Z038,
+        \\const Error = error{Boom};
+        \\const Foo = struct {
+        \\    pub fn init() Error!Foo { return .{}; }
+        \\};
+        \\fn make() Error!void {
+        \\    const foo = try Foo.init();
+        \\    _ = foo;
+        \\}
+    ));
+}
+
+test "Z038: detect a constructor returning Self" {
+    try testing.expectEqual(1, try lintWithSemantics(.Z038,
+        \\const Foo = struct {
+        \\    const Self = @This();
+        \\    pub fn init() !Self { return .{}; }
+        \\};
+        \\fn make() !void {
+        \\    var foo = try Foo.init();
+        \\    _ = &foo;
+        \\}
+    ));
+}
+
+test "Z038: detect a file-as-struct constructor" {
+    try testing.expectEqual(1, try lintWithSemantics(.Z038,
+        \\const Foo = @This();
+        \\pub fn init() !Foo { return .{}; }
+        \\fn make() !void {
+        \\    var foo = try Foo.init();
+        \\    _ = &foo;
+        \\}
+    ));
+}
+
+test "Z038: detect a constructor on an imported file-as-struct" {
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    try tmp_dir.dir.writeFile(testing.io, .{
+        .sub_path = "foo.zig",
+        .data = "const Foo = @This();\npub fn init() !Foo { return .{}; }\n",
+    });
+    try tmp_dir.dir.writeFile(testing.io, .{
+        .sub_path = "main.zig",
+        .data = "const foo = @import(\"foo.zig\");\n" ++
+            "fn make() !void { var x = try foo.init(); _ = &x; }\n",
+    });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "main.zig", testing.allocator);
+    defer testing.allocator.free(path);
+    const source = try tmp_dir.dir.readFileAllocOptions(
+        testing.io,
+        "main.zig",
+        testing.allocator,
+        .unlimited,
+        .@"1",
+        0,
+    );
+    defer testing.allocator.free(source);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+
+    var linter: Linter = .initWithSemantics(testing.allocator, source, path, &resolver, path, null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z038));
+}
+
+test "Z038: allow a fallible call wrapped in catch" {
+    // `const foo: Foo = .init() catch ...` does not compile: the catch
+    // operand gets no result type, so the decl literal has nothing to
+    // resolve against.
     try testing.expectEqual(0, try lintWithSemantics(.Z038,
         \\const Foo = struct {
         \\    pub fn init() !Foo { return .{}; }
         \\};
         \\fn make() void {
-        \\    const foo = Foo.init();
+        \\    const foo = Foo.init() catch Foo{};
         \\    _ = foo;
         \\}
     ));
+}
+
+test "Z038: allow try when the payload is another type" {
+    try testing.expectEqual(0, try lintWithSemantics(.Z038,
+        \\const Foo = struct {
+        \\    pub fn init() !u32 { return 0; }
+        \\};
+        \\fn make() !void {
+        \\    const n = try Foo.init();
+        \\    _ = n;
+        \\}
+    ));
+}
+
+test "Z038: fix adds the annotation and the anonymous call" {
+    const source =
+        \\const Foo = struct {
+        \\    pub fn init() !Foo { return .{}; }
+        \\};
+        \\fn make() !void {
+        \\    var foo = try Foo.init();
+        \\    _ = &foo;
+        \\}
+    ;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+
+    var linter: Linter = .initWithSemantics(testing.allocator, source, path, &resolver, path, null);
+    defer linter.deinit();
+    linter.lint();
+
+    for (linter.diagnostics.items) |diagnostic| {
+        if (diagnostic.rule != .Z038) continue;
+        try testing.expectEqual(2, diagnostic.fixes.len);
+        return;
+    }
+    return error.MissingDiagnostic;
 }
 
 test "Z038: allow a discarded result" {

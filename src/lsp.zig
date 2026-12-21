@@ -436,7 +436,7 @@ pub const Handler = struct {
     ) !?protocol.types.WorkspaceEdit {
         if (!document.config.isRuleEnabled(.Z039)) return null;
 
-        var config = Config.onlyRule(.Z039);
+        var config: Config = .onlyRule(.Z039);
         var stats: fixer.Stats = .{};
         const fixed = try fixer.fixSource(arena, document.text, .{ .config = &config }, &stats);
         const text = fixed orelse return null;
@@ -453,8 +453,24 @@ pub const Handler = struct {
         var config = document.config;
         config.setRuleEnabled(.Z039, false);
 
+        var maybe_graph: ?*ModuleGraph = null;
+        if (document.path.len != 0) {
+            if (createGraph(arena, self.io, document.path, self.zig_lib_path)) |graph| {
+                if (graph.setModuleSource(document.path, document.text)) |_| {
+                    maybe_graph = graph;
+                } else |_| {}
+            }
+        }
+
+        const filter: fixer.Filter = .{
+            .config = &config,
+            .semantics = if (maybe_graph) |graph|
+                .{ .graph = graph, .module_path = document.path }
+            else
+                null,
+        };
         var stats: fixer.Stats = .{};
-        const fixed = try fixer.fixSource(arena, document.text, .{ .config = &config }, &stats);
+        const fixed = try fixer.fixSource(arena, document.text, filter, &stats);
         const text = fixed orelse return null;
         if (std.mem.eql(u8, text, document.text)) return null;
         const edit = try self.fullEdit(arena, document, text);

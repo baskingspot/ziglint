@@ -822,7 +822,14 @@ fn resolveNodeType(
             node,
             module_path,
         ),
-        .error_union => .{ .error_union = .{ .payload = null } },
+        .error_union => blk: {
+            const nodes = tree.nodeData(node).node_and_node;
+            break :blk .{ .error_union = .{ .payload = self.ownType(self.resolveNodeType(
+                tree,
+                nodes[1],
+                module_path,
+            )) } };
+        },
         .error_set_decl, .merge_error_sets => .error_set,
         .array_type, .array_type_sentinel => .{ .array = .{ .child = null, .len = null } },
         else => .unknown,
@@ -1299,7 +1306,7 @@ fn resolveCallByName(
         const fn_proto = tree.fullFnProto(&buf, decl_node) orelse continue;
         const name_token = fn_proto.name_token orelse continue;
         if (!std.mem.eql(u8, tree.tokenSlice(name_token), fn_name)) continue;
-        return self.resolveReturnType(tree, fn_proto, module_path);
+        return self.resolveReturnType(tree, fn_proto, module_path, null);
     }
     return .unknown;
 }
@@ -1321,13 +1328,19 @@ fn resolveMethodCall(
             const mod_tree = &mod.tree;
             // A ".zig" name marks a module import: the fn lives at module root
             // (`mod.someFn(...)`), not inside a named container.
-            const fn_node = if (std.mem.endsWith(u8, u.name, ".zig"))
+            const is_module = std.mem.endsWith(u8, u.name, ".zig");
+            const fn_node = if (is_module)
                 findFnAtModuleRoot(mod_tree, method_name) orelse return .unknown
             else
                 self.findFnInType(mod_tree, u.name, method_name) orelse return .unknown;
             var buf: [1]Ast.Node.Index = undefined;
             const fn_proto = mod_tree.fullFnProto(&buf, fn_node) orelse return .unknown;
-            return self.resolveReturnType(mod_tree, fn_proto, u.module_path);
+            return self.resolveReturnType(
+                mod_tree,
+                fn_proto,
+                u.module_path,
+                if (is_module) null else u.name,
+            );
         },
         else => {},
     }
@@ -1396,6 +1409,11 @@ fn findFnInType(
                 const name_token = var_decl.ast.mut_token + 1;
                 if (!std.mem.eql(u8, tree.tokenSlice(name_token), type_name)) continue;
                 const init_node = var_decl.ast.init_node.unwrap() orelse continue;
+                // `const Name = @This();` at the file root makes the file a
+                // struct whose methods are the root functions.
+                if (isThisCall(tree, init_node)) {
+                    return findFnAtModuleRoot(tree, fn_name);
+                }
                 if (!isContainerDecl(tree.nodeTag(init_node))) continue;
 
                 var members_buf: [2]Ast.Node.Index = undefined;
@@ -1416,11 +1434,66 @@ fn findFnInType(
     return null;
 }
 
+fn isThisCall(tree: *const Ast, node: Ast.Node.Index) bool {
+    return switch (tree.nodeTag(node)) {
+        .builtin_call_two, .builtin_call_two_comma => std.mem.eql(
+            u8,
+            tree.tokenSlice(tree.nodeMainToken(node)),
+            "@This",
+        ),
+        else => false,
+    };
+}
+
+/// True when two resolved types name the same type. A module import
+/// (`@import("x.zig")`) and a file-root `const X = @This();` alias both name
+/// the file's own struct type, though the resolver spells them differently.
+pub fn sameType(self: *TypeResolver, a: TypeInfo, b: TypeInfo) bool {
+    if (a.eql(b)) return true;
+    const au = switch (a) {
+        .user_type => |u| u,
+        else => return false,
+    };
+    const bu = switch (b) {
+        .user_type => |u| u,
+        else => return false,
+    };
+    if (!std.mem.eql(u8, au.module_path, bu.module_path)) return false;
+    if (std.mem.endsWith(u8, au.name, ".zig")) {
+        return self.isRootSelfAlias(bu.module_path, bu.name);
+    }
+    if (std.mem.endsWith(u8, bu.name, ".zig")) {
+        return self.isRootSelfAlias(au.module_path, au.name);
+    }
+    return self.isRootSelfAlias(au.module_path, au.name) and
+        self.isRootSelfAlias(bu.module_path, bu.name);
+}
+
+fn isRootSelfAlias(self: *TypeResolver, module_path: []const u8, name: []const u8) bool {
+    const mod = self.graph.getModule(module_path) orelse return false;
+    const tree = &mod.tree;
+    for (tree.rootDecls()) |decl_node| {
+        switch (tree.nodeTag(decl_node)) {
+            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
+                const var_decl = tree.fullVarDecl(decl_node) orelse continue;
+                if (!std.mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token + 1), name)) {
+                    continue;
+                }
+                const init_node = var_decl.ast.init_node.unwrap() orelse return false;
+                return isThisCall(tree, init_node);
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
 fn resolveReturnType(
     self: *TypeResolver,
     tree: *const Ast,
     fn_proto: Ast.full.FnProto,
     module_path: []const u8,
+    container_name: ?[]const u8,
 ) TypeInfo {
     const ret_node = fn_proto.ast.return_type.unwrap() orelse return .unknown;
 
@@ -1428,15 +1501,40 @@ fn resolveReturnType(
     // record it in the AST, so `fn f() !Foo` reaches here as the node for
     // `Foo`. The token before the return type is the only trace of it.
     const first = tree.firstToken(ret_node);
+    const payload = self.resolveReturnNode(tree, ret_node, module_path, container_name);
     if (first > 0 and tree.tokenTag(first - 1) == .bang) {
-        return .{ .error_union = .{ .payload = self.ownType(self.resolveNodeType(
-            tree,
-            ret_node,
-            module_path,
-        )) } };
+        return .{ .error_union = .{ .payload = self.ownType(payload) } };
     }
 
-    return self.resolveNodeType(tree, ret_node, module_path);
+    return payload;
+}
+
+/// Resolves a return type node. Inside a container, `Self` and `@This()` name
+/// that container, so `pub fn init() Self` and `pub fn init() !Self` prove
+/// the type they return.
+fn resolveReturnNode(
+    self: *TypeResolver,
+    tree: *const Ast,
+    node: Ast.Node.Index,
+    module_path: []const u8,
+    container_name: ?[]const u8,
+) TypeInfo {
+    if (container_name) |container| {
+        switch (tree.nodeTag(node)) {
+            .identifier => {
+                if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "Self")) {
+                    return .{ .user_type = .{ .module_path = module_path, .name = container } };
+                }
+            },
+            .builtin_call_two, .builtin_call_two_comma => {
+                if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@This")) {
+                    return .{ .user_type = .{ .module_path = module_path, .name = container } };
+                }
+            },
+            else => {},
+        }
+    }
+    return self.resolveNodeType(tree, node, module_path);
 }
 
 fn resolvePtrType(
@@ -1596,7 +1694,7 @@ test "resolve primitive types" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -1623,7 +1721,7 @@ test "resolve bool literal" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -1648,7 +1746,7 @@ test "resolve import std" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -1672,7 +1770,7 @@ test "resolve function returns type" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -1704,7 +1802,7 @@ test "resolve builtin type constructors" {
         const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
         defer testing.allocator.free(path);
 
-        var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+        var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
         defer graph.deinit();
 
         var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -1730,7 +1828,7 @@ test "resolve @typeInfo as value, not type" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -1753,7 +1851,7 @@ test "resolve number literal int" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -1778,7 +1876,7 @@ test "resolve number literal float" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -1806,7 +1904,7 @@ test "resolve field access on std" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -1836,7 +1934,7 @@ test "resolve nested field access std.fs.File" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -1866,7 +1964,7 @@ test "resolve field access on aliased std import" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -1896,7 +1994,7 @@ test "resolve nested field access on aliased std import" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -1923,7 +2021,7 @@ test "resolve string literal" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -1947,7 +2045,7 @@ test "resolve function declaration" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -1975,7 +2073,7 @@ test "find method in user type" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -2002,7 +2100,7 @@ test "find method not found returns null" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -2023,7 +2121,7 @@ test "find method in std_type without zig_lib_path returns null" {
     defer testing.allocator.free(path);
 
     // No zig_lib_path, so stdlib can't be resolved
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -2050,7 +2148,7 @@ test "resolve function call return type" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -2077,7 +2175,7 @@ test "resolve function call returning bool" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -2108,7 +2206,7 @@ test "resolve method call return type" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -2135,7 +2233,7 @@ test "resolve type-returning function call" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -2158,7 +2256,7 @@ test "resolve unknown function call" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -2179,7 +2277,7 @@ test "isTypeRef: struct declaration" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -2202,7 +2300,7 @@ test "isTypeRef: instance with type annotation" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -2223,7 +2321,7 @@ test "isTypeRef: primitive typed variable" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -2243,7 +2341,7 @@ test "isTypeRef: explicit type annotation" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -2263,7 +2361,7 @@ test "isTypeRef: enum declaration" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -2288,7 +2386,7 @@ test "isTypeRef: function call returning type" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -2313,7 +2411,7 @@ test "isTypeRef: function call returning value" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -2336,7 +2434,7 @@ test "isTypeRef: identifier resolving to struct" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -2362,7 +2460,7 @@ test "isTypeRef: identifier resolving to instance" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -2390,7 +2488,7 @@ test "findFnInCurrentModule: type function" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -2413,7 +2511,7 @@ test "findFnInCurrentModule: direct function" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);
@@ -2437,7 +2535,7 @@ test "findFnInCurrentModule: const alias to function" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     var resolver: TypeResolver = .init(testing.allocator, &graph);

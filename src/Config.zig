@@ -219,7 +219,7 @@ test "set rule enabled" {
 }
 
 test "onlyRule enables one rule" {
-    const config = Config.onlyRule(.Z039);
+    const config: Config = .onlyRule(.Z039);
     try testing.expect(config.isRuleEnabled(.Z039));
     try testing.expect(!config.isRuleEnabled(.Z001));
     try testing.expect(!config.isRuleEnabled(.Z033));

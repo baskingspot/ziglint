@@ -5,6 +5,21 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+### Added
+
+- Z038 covers fallible constructors: `const x = try T.init(...)` reports when
+  the error union's payload is `T`, and `ziglint --fix` writes
+  `const x: T = try .init(...)`. `Self` and `@This()` return types resolve to
+  their container. A call wrapped in `catch` or `orelse` gets no result type
+  from the declaration, so it is left alone.
+
+### Fixed
+
+- `ziglint --fix` runs the semantic rules, so a diagnostic that needs the type
+  resolver, such as Z038, now carries its edits.
+- The module graph follows member imports (`@import("x.zig").X`), so linting
+  a file on its own resolves the same declarations as linting its directory.
+
 ## [0.11.1] - 2026-12-14
 
 ### Fixed

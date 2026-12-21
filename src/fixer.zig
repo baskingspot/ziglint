@@ -15,7 +15,9 @@ const Ast = std.zig.Ast;
 
 const Config = @import("Config.zig");
 const Linter = @import("Linter.zig");
+const ModuleGraph = @import("ModuleGraph.zig");
 const rules = @import("rules.zig");
+const TypeResolver = @import("TypeResolver.zig");
 
 /// Each pass strictly reduces the number of breakable spots, so this is a
 /// backstop against a rule that keeps re-fixing its own output, not a budget.
@@ -40,6 +42,9 @@ pub const Stats = struct {
 pub const Filter = struct {
     config: *const Config,
     ignored_rules: []const rules.Rule = &.{},
+    /// When set, fix passes run the semantic rules too. The fixer refreshes
+    /// the module's tree from the text it is editing on every pass.
+    semantics: ?Semantics = null,
 
     pub fn allows(self: Filter, rule: rules.Rule) bool {
         for (self.ignored_rules) |ignored| {
@@ -47,6 +52,14 @@ pub const Filter = struct {
         }
         return self.config.isRuleEnabled(rule);
     }
+};
+
+/// What a fix pass needs to resolve types: a loaded module graph and the
+/// module the fixed source belongs to.
+// ast-grep-ignore: public-struct-field-default -- a pair, both required by the caller
+pub const Semantics = struct {
+    graph: *ModuleGraph,
+    module_path: []const u8,
 };
 
 /// Fixes `path` in place. Returns stats; `changed` tells the caller whether
@@ -101,7 +114,19 @@ pub fn fixSource(
 
     var current: [:0]const u8 = source;
     while (stats.passes < max_passes) {
-        var linter: Linter = .init(arena, current, "", &filter.config.*);
+        var maybe_resolver: ?TypeResolver = null;
+        var module_path: []const u8 = "";
+        if (filter.semantics) |sem| {
+            module_path = sem.module_path;
+            if (sem.graph.setModuleSource(sem.module_path, current)) |_| {
+                maybe_resolver = TypeResolver.init(arena, sem.graph);
+            } else |_| {}
+        }
+
+        var linter: Linter = if (maybe_resolver) |*resolver|
+            .initWithSemantics(arena, current, "", resolver, module_path, &filter.config.*)
+        else
+            .init(arena, current, "", &filter.config.*);
         defer linter.deinit();
         linter.lint();
 
@@ -892,4 +917,49 @@ test "fixSource: escaped braces are not rewritten to writeAll" {
         \\
     ;
     try testing.expectEqual(null, try fixWith(config, source));
+}
+
+test "fixSource: Z038 adds the type annotation and the anonymous call" {
+    const source =
+        \\const Foo = struct {
+        \\    pub fn init() !Foo {
+        \\        return .{};
+        \\    }
+        \\};
+        \\fn make() !void {
+        \\    var foo = try Foo.init();
+        \\    _ = &foo;
+        \\}
+        \\
+    ;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+
+    const config: Config = .{};
+    const filter: Filter = .{
+        .config = &config,
+        .semantics = .{ .graph = &graph, .module_path = path },
+    };
+    var stats: Stats = .{};
+    const fixed = (try fixSource(testing.allocator, source, filter, &stats)).?;
+    defer testing.allocator.free(fixed);
+
+    try testing.expectEqualStrings(
+        \\const Foo = struct {
+        \\    pub fn init() !Foo {
+        \\        return .{};
+        \\    }
+        \\};
+        \\fn make() !void {
+        \\    var foo: Foo = try .init();
+        \\    _ = &foo;
+        \\}
+        \\
+    , fixed);
 }

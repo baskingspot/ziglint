@@ -400,7 +400,7 @@ fn lintDirectory(
     // Fix before the module graph is built so it reads the final sources.
     if (config.fix) {
         for (files.items) |file_path| {
-            try fixOne(allocator, io, file_path, config, project_root, writer);
+            try fixOne(allocator, io, file_path, zig_lib_path, config, project_root, writer);
         }
     }
 
@@ -561,7 +561,7 @@ fn lintFile(
     project_root: ?[]const u8,
     writer: *Io.Writer,
 ) !usize {
-    if (config.fix) try fixOne(allocator, io, path, config, project_root, writer);
+    if (config.fix) try fixOne(allocator, io, path, zig_lib_path, config, project_root, writer);
 
     const timer = timerStart(io, config.verbose);
 
@@ -704,13 +704,23 @@ fn fixOne(
     allocator: Allocator,
     io: Io,
     path: []const u8,
+    zig_lib_path: ?[]const u8,
     config: *const Config,
     project_root: ?[]const u8,
     writer: *Io.Writer,
 ) !void {
+    // The graph is built before the fix passes so semantic rules such as
+    // Z038 can offer their edits. Without it the pass is syntactic only.
+    var graph: ?ModuleGraph = ModuleGraph.init(allocator, io, path, zig_lib_path) catch null;
+    defer if (graph) |*g| g.deinit();
+
     const filter: fixer.Filter = .{
         .config = &config.file_config,
         .ignored_rules = config.ignored_rules,
+        .semantics = if (graph) |*g|
+            .{ .graph = g, .module_path = path }
+        else
+            null,
     };
 
     const stats = fixer.fixFile(allocator, io, path, filter) catch |err| {
@@ -817,7 +827,7 @@ fn formatBuffer(
     defer if (sorted) |text| allocator.free(text);
 
     if (sort_imports) {
-        var rule_config = FileConfig.onlyRule(.Z039);
+        var rule_config: FileConfig = .onlyRule(.Z039);
         if (!file_config.isRuleEnabled(.Z039)) rule_config.setRuleEnabled(.Z039, false);
 
         var stats: fixer.Stats = .{};

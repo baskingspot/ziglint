@@ -63,6 +63,35 @@ pub fn addModulePublic(self: *ModuleGraph, path: []const u8) void {
     self.addModule(path) catch {};
 }
 
+/// Replaces the parsed source of an already-loaded module. The fixer calls
+/// this between passes so the resolver sees the text it is editing, not the
+/// copy on disk. The caller keeps ownership of `source`.
+pub fn setModuleSource(
+    self: *ModuleGraph,
+    module_path: []const u8,
+    source: [:0]const u8,
+) !void {
+    const canonical = try Io.Dir.cwd().realPathFileAlloc(
+        self.io,
+        module_path,
+        self.allocator,
+    );
+    defer self.allocator.free(canonical);
+    const mod = self.modules.getPtr(canonical) orelse return error.UnknownModule;
+
+    const owned = try self.allocator.dupeSentinel(u8, source, 0);
+    errdefer self.allocator.free(owned);
+    const tree = try Ast.parse(self.allocator, owned, .{});
+    if (mod.zir) |*zir| {
+        zir.deinit(self.allocator);
+        mod.zir = null;
+    }
+    mod.tree.deinit(self.allocator);
+    self.allocator.free(mod.source);
+    mod.source = owned;
+    mod.tree = tree;
+}
+
 fn addModule(self: *ModuleGraph, path: []const u8) !void {
     const canonical = try Io.Dir.cwd().realPathFileAlloc(self.io, path, self.allocator);
 
@@ -190,6 +219,39 @@ fn checkForImport(
     imports: *std.ArrayList([]const u8),
 ) !void {
     const tag = tree.nodeTag(node);
+
+    // A member import reaches the file through a field access or a call:
+    // `const X = @import("x.zig").X;`. Checking only the outer node missed
+    // every import spelled this way.
+    switch (tag) {
+        .field_access => {
+            try self.checkForImport(
+                tree,
+                tree.nodeData(node).node_and_token[0],
+                module_path,
+                imports,
+            );
+            return;
+        },
+        .call, .call_comma, .call_one, .call_one_comma => {
+            var buf: [1]Ast.Node.Index = undefined;
+            if (tree.fullCall(&buf, node)) |call| {
+                try self.checkForImport(tree, call.ast.fn_expr, module_path, imports);
+            }
+            return;
+        },
+        .grouped_expression => {
+            try self.checkForImport(
+                tree,
+                tree.nodeData(node).node_and_token[0],
+                module_path,
+                imports,
+            );
+            return;
+        },
+        else => {},
+    }
+
     if (tag != .builtin_call_two and tag != .builtin_call_two_comma and
         tag != .builtin_call and tag != .builtin_call_comma)
     {
@@ -291,7 +353,7 @@ test "parse simple module" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "main.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     try testing.expectEqual(1, graph.moduleCount());
@@ -313,7 +375,32 @@ test "resolve relative import" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "main.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+
+    try testing.expectEqual(2, graph.moduleCount());
+}
+
+test "resolve member import" {
+    // `@import("thing.zig").Thing` reaches the file through a field access.
+    // Walking only direct `@import` initializers left the module out of the
+    // graph when the file was linted on its own.
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    try tmp_dir.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "main.zig", .data = "const Thing = @import(\"thing.zig\").Thing;" },
+    );
+    try tmp_dir.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "thing.zig", .data = "pub const Thing = struct {};" },
+    );
+
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "main.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     try testing.expectEqual(2, graph.moduleCount());
@@ -331,7 +418,7 @@ test "handle missing import gracefully" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "main.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     try testing.expectEqual(1, graph.moduleCount());
@@ -357,7 +444,7 @@ test "no duplicate modules" {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "main.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph = try ModuleGraph.init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
     defer graph.deinit();
 
     // main.zig, other.zig, shared.zig - no duplicates
