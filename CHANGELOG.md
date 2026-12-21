@@ -5,6 +5,16 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+### Fixed
+
+- Z010 covers type-qualified decl literals when the expected type is the
+  receiver type: `var rtt: Rtt = Rtt.init` and `return Rtt.init` report and fix
+  to `.init`. Annotated declarations also report explicit struct init such as
+  `const point: Point = Point{ .x = 1 }`.
+- Z038 reports method calls in declarations that already have a type
+  annotation, such as `var point: Point = Point.init(1, 2)`, and fixes to
+  `var point: Point = .init(1, 2)` without adding a second annotation.
+
 ## [0.12.0] - 2026-12-21
 
 ### Added

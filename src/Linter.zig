@@ -2912,6 +2912,12 @@ fn checkVarDecl(self: *Linter, node: Ast.Node.Index) void {
         }
     }
 
+    if (var_decl.ast.type_node != .none) {
+        if (var_decl.ast.init_node.unwrap()) |init_node| {
+            self.checkRedundantType(init_node, true);
+        }
+    }
+
     if (var_decl.ast.type_node == .none) {
         if (var_decl.ast.init_node.unwrap()) |init_node| {
             if (isExplicitStructInit(self.tree.nodeTag(init_node))) {
@@ -2977,12 +2983,25 @@ fn checkAnonymousMethodCalls(self: *Linter) void {
         switch (self.tree.nodeTag(node)) {
             .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
                 const var_decl = self.tree.fullVarDecl(node) orelse continue;
-                if (var_decl.ast.type_node != .none) continue;
                 const init_node = var_decl.ast.init_node.unwrap() orelse continue;
                 const name_token = var_decl.ast.mut_token + 1;
                 if (std.mem.eql(u8, self.tree.tokenSlice(name_token), "_")) continue;
                 const info = self.anonymousCallInfo(init_node) orelse continue;
-                self.reportAnonymousCall(info, var_decl.ast.mut_token, name_token);
+                if (var_decl.ast.type_node.unwrap()) |type_node| {
+                    const resolver = self.type_resolver orelse continue;
+                    const mod_path = self.module_path orelse continue;
+                    const declared = resolver.typeNodeInContext(
+                        mod_path,
+                        type_node,
+                        node,
+                    );
+                    const target = unwrapTargetType(declared);
+                    if (target == .unknown) continue;
+                    if (!resolver.sameType(target, info.receiver_type)) continue;
+                    self.reportAnonymousCall(info, self.tree.firstToken(init_node), null);
+                } else {
+                    self.reportAnonymousCall(info, var_decl.ast.mut_token, name_token);
+                }
             },
             .assign => self.checkAnonymousAssignment(node),
             .@"return" => self.checkAnonymousReturn(node),
@@ -3171,7 +3190,7 @@ fn expectedValueType(self: *Linter, node: Ast.Node.Index) ?TypeResolver.TypeInfo
             const vd = self.tree.fullVarDecl(parent) orelse return null;
             if (vd.ast.init_node.unwrap() != node) return null;
             const type_node = vd.ast.type_node.unwrap() orelse return null;
-            const info = resolver.typeNodeWithSelf(mod_path, type_node, null);
+            const info = resolver.typeNodeInContext(mod_path, type_node, parent);
             return if (info == .unknown) null else info;
         },
         .@"return" => {
@@ -3299,6 +3318,37 @@ fn enclosingFnNode(self: *Linter, node: Ast.Node.Index) ?Ast.Node.Index {
         current = parent;
     }
     return null;
+}
+
+/// Z010's fix replaces the receiver path in `Type.value` with `.value`. It
+/// refuses edits across lines or comments, where deleting the path would be
+/// ambiguous for the fixer.
+fn declLiteralFixes(
+    self: *Linter,
+    receiver_node: Ast.Node.Index,
+    field_token: Ast.TokenIndex,
+) []const Fix {
+    const first_token = self.tree.firstToken(receiver_node);
+    const last_token = self.tree.lastToken(receiver_node);
+    if (self.tree.tokenLocation(0, first_token).line !=
+        self.tree.tokenLocation(0, field_token).line) return &.{};
+
+    const receiver_end = self.tree.tokenStart(last_token) +
+        self.tree.tokenSlice(last_token).len;
+    const field_start = self.tree.tokenStart(field_token);
+    if (field_start < receiver_end) return &.{};
+    if (!std.mem.eql(u8, self.source[receiver_end..field_start], ".")) return &.{};
+
+    const receiver_start = self.tree.tokenStart(first_token);
+    const path_source = self.source[receiver_start..field_start];
+    if (std.mem.find(u8, path_source, "//") != null or
+        std.mem.find(u8, path_source, "/*") != null) return &.{};
+
+    return self.ownFixes(&.{.{
+        .start = @intCast(receiver_start),
+        .end = @intCast(field_start),
+        .replacement = ".",
+    }});
 }
 
 /// Z038's fix adds `: T` after the variable name when the call initializes a
@@ -4910,19 +4960,33 @@ fn checkRedundantType(self: *Linter, node: Ast.Node.Index, check_field_access: b
         if (self.tree.nodeTag(lhs) != .identifier) return;
         const lhs_name = self.tree.tokenSlice(self.tree.nodeMainToken(lhs));
         if (!isPascalCase(lhs_name)) return;
+        const field_token = data[1];
+        const field_name = self.tree.tokenSlice(field_token);
 
-        // A type-qualified value is only redundant when the value is an enum
-        // literal. A struct namespace can also hold integer constants, and
-        // `.field` cannot name those. With no semantic resolver, keep the old
-        // syntactic check for standalone unit tests.
+        // With a resolver, require the qualified value to be a valid anonymous
+        // form for the expected type. An enum member needs the enum as the
+        // expected type. A struct constant is a decl literal only when the
+        // receiver is the expected type and the constant is declared in that
+        // type with the same type; `Ssa.no_tie` in a `u32` result stays
+        // qualified because the namespace of `u32` does not contain `no_tie`.
+        // Without a resolver, keep the old syntactic check for standalone
+        // unit tests.
         if (self.type_resolver) |resolver| {
-            if (self.module_path) |mod_path| {
-                if (!resolver.isEnumType(mod_path, lhs)) return;
+            const mod_path = self.module_path orelse return;
+            if (!resolver.isTypeRef(mod_path, lhs)) return;
+            const receiver_type = resolver.typeOf(mod_path, lhs);
+            if (receiver_type == .unknown) return;
+            const expected = self.expectedValueType(node) orelse return;
+            const target = unwrapTargetType(expected);
+            if (target == .unknown) return;
+            if (!resolver.sameType(receiver_type, target)) return;
+            if (!resolver.isEnumType(mod_path, lhs)) {
+                const decl_type = resolver.declLiteralType(receiver_type, field_name);
+                if (decl_type == .unknown) return;
+                if (!resolver.sameType(decl_type, receiver_type)) return;
             }
         }
 
-        const field_token = data[1];
-        const field_name = self.tree.tokenSlice(field_token);
         const loc = self.tree.tokenLocation(0, self.tree.nodeMainToken(lhs));
         // Full expression is "Type.field"
         const full_expr = truncateExpr(self.getNodeSource(node));
@@ -4931,7 +4995,7 @@ fn checkRedundantType(self: *Linter, node: Ast.Node.Index, check_field_access: b
             self.allocator.free(msg);
             return;
         };
-        self.report(loc, .Z010, msg);
+        self.reportWithFixes(loc, .Z010, msg, self.declLiteralFixes(lhs, field_token));
     }
 }
 
@@ -7311,6 +7375,81 @@ test "Z010: only enum values, not struct integer constants" {
     defer linter.deinit();
     linter.lint();
     try testing.expectEqual(1, linter.diagnosticCount(.Z010));
+}
+
+test "Z010: decl literal in an annotated declaration" {
+    try testing.expectEqual(1, try lintWithSemantics(.Z010,
+        \\const Rtt = struct {
+        \\    x: u32,
+        \\    pub const init: Rtt = .{ .x = 0 };
+        \\};
+        \\pub fn example() void {
+        \\    var rtt: Rtt = Rtt.init;
+        \\    _ = &rtt;
+        \\}
+    ));
+}
+
+test "Z010: decl literal in a return" {
+    try testing.expectEqual(1, try lintWithSemantics(.Z010,
+        \\const Rtt = struct {
+        \\    x: u32,
+        \\    pub const init: Rtt = .{ .x = 0 };
+        \\};
+        \\pub fn example() Rtt {
+        \\    return Rtt.init;
+        \\}
+    ));
+}
+
+test "Z010: allow a struct constant of a different type" {
+    try testing.expectEqual(0, try lintWithSemantics(.Z010,
+        \\const Ssa = struct {
+        \\    pub const no_tie: u32 = 0;
+        \\};
+        \\pub fn limit() u32 {
+        \\    return Ssa.no_tie;
+        \\}
+    ));
+}
+
+test "Z010: decl literal fix removes the receiver path" {
+    const source =
+        \\const Rtt = struct {
+        \\    x: u32,
+        \\    pub const init: Rtt = .{ .x = 0 };
+        \\};
+        \\pub fn example() void {
+        \\    var rtt: Rtt = Rtt.init;
+        \\    _ = &rtt;
+        \\}
+    ;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+
+    var linter: Linter = .initWithSemantics(testing.allocator, source, path, &resolver, path, null);
+    defer linter.deinit();
+    linter.lint();
+
+    for (linter.diagnostics.items) |diagnostic| {
+        if (diagnostic.rule != .Z010) continue;
+        try testing.expectEqual(1, diagnostic.fixes.len);
+        try testing.expectEqualStrings(".", diagnostic.fixes[0].replacement);
+        try testing.expectEqualStrings(
+            "Rtt.",
+            source[diagnostic.fixes[0].start..diagnostic.fixes[0].end],
+        );
+        return;
+    }
+    return error.MissingDiagnostic;
 }
 
 test "Z011: detect deprecated method call" {
@@ -12325,6 +12464,40 @@ test "Z038: fix adds the annotation and the anonymous call" {
     for (linter.diagnostics.items) |diagnostic| {
         if (diagnostic.rule != .Z038) continue;
         try testing.expectEqual(2, diagnostic.fixes.len);
+        return;
+    }
+    return error.MissingDiagnostic;
+}
+
+test "Z038: fix an annotated declaration without adding an annotation" {
+    const source =
+        \\const Foo = struct {
+        \\    pub fn init() Foo { return .{}; }
+        \\};
+        \\fn make() void {
+        \\    var foo: Foo = Foo.init();
+        \\    _ = &foo;
+        \\}
+    ;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+
+    var linter: Linter = .initWithSemantics(testing.allocator, source, path, &resolver, path, null);
+    defer linter.deinit();
+    linter.lint();
+
+    for (linter.diagnostics.items) |diagnostic| {
+        if (diagnostic.rule != .Z038) continue;
+        try testing.expectEqual(1, diagnostic.fixes.len);
+        try testing.expectEqualStrings(".", diagnostic.fixes[0].replacement);
         return;
     }
     return error.MissingDiagnostic;

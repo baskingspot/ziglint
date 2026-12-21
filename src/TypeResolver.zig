@@ -2149,6 +2149,19 @@ fn resolveReturnNode(
     return self.resolveNodeType(tree, node, module_path);
 }
 
+/// Resolves a type node with `Self`/`@This()` bound to the container that
+/// encloses `context_node`.
+pub fn typeNodeInContext(
+    self: *TypeResolver,
+    module_path: []const u8,
+    node: Ast.Node.Index,
+    context_node: Ast.Node.Index,
+) TypeInfo {
+    const mod = self.graph.getModule(module_path) orelse return .unknown;
+    const self_type = self.containerTypeForNode(&mod.tree, context_node, module_path);
+    return self.resolveReturnNode(&mod.tree, node, module_path, self_type);
+}
+
 /// Resolves a type node with `Self`/`@This()` bound to `self_type`.
 pub fn typeNodeWithSelf(
     self: *TypeResolver,
@@ -2198,6 +2211,67 @@ pub fn fieldType(self: *TypeResolver, struct_type: TypeInfo, field_name: []const
         },
         else => return .unknown,
     }
+}
+
+/// The type of a container-level `const` declaration, when it is a valid
+/// target for a decl literal. `Type.init` can become `.init` only when `init`
+/// is a `const` declared in `Type` and its type is `Type` itself. A container
+/// can also hold constants of other types (`Ssa.no_tie: u32`), which keep the
+/// qualified path because the expected type's namespace does not name them.
+pub fn declLiteralType(
+    self: *TypeResolver,
+    receiver_type: TypeInfo,
+    decl_name: []const u8,
+) TypeInfo {
+    switch (receiver_type) {
+        .user_type => |u| {
+            self.graph.addModulePublic(u.module_path);
+            const mod = self.graph.getModule(u.module_path) orelse return .unknown;
+            const tree = &mod.tree;
+            const is_root = u.kind == .module or self.isRootSelfAlias(mod.path, u.name);
+            const container = if (is_root) null else self.findTypeDecl(tree, u.name);
+            return self.resolveConstDeclType(
+                tree,
+                container,
+                mod.path,
+                decl_name,
+                receiver_type,
+            );
+        },
+        .type_instance => |inst| {
+            self.graph.addModulePublic(inst.container_module_path);
+            const mod = self.graph.getModule(inst.container_module_path) orelse
+                return .unknown;
+            return self.resolveConstDeclType(
+                &mod.tree,
+                inst.container_node,
+                mod.path,
+                decl_name,
+                receiver_type,
+            );
+        },
+        else => return .unknown,
+    }
+}
+
+fn resolveConstDeclType(
+    self: *TypeResolver,
+    tree: *const Ast,
+    container: ?Ast.Node.Index,
+    module_path: []const u8,
+    decl_name: []const u8,
+    self_type: TypeInfo,
+) TypeInfo {
+    const decl = findDeclNodeInScope(tree, container, decl_name) orelse return .unknown;
+    const var_decl = tree.fullVarDecl(decl) orelse return .unknown;
+    if (!std.mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token), "const")) {
+        return .unknown;
+    }
+    if (var_decl.ast.type_node.unwrap()) |type_node| {
+        return self.resolveReturnNode(tree, type_node, module_path, self_type);
+    }
+    const init_node = var_decl.ast.init_node.unwrap() orelse return .unknown;
+    return self.resolveReturnNode(tree, init_node, module_path, self_type);
 }
 
 /// The type of a local variable or parameter named `name` at `target_node`.
