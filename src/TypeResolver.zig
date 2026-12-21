@@ -2280,7 +2280,6 @@ fn containerTypeForNode(
     node: Ast.Node.Index,
     module_path: []const u8,
 ) ?TypeInfo {
-    _ = self;
     const token = tree.nodeMainToken(node);
     for (tree.rootDecls()) |decl| {
         switch (tree.nodeTag(decl)) {
@@ -2316,6 +2315,33 @@ fn containerTypeForNode(
             },
             else => {},
         }
+    }
+
+    // A method of a container returned by a type function:
+    // `fn Storage(...) type { return struct { ... }; }`. Bind `Self` to a
+    // symbolic instance of that type function; field lookup and method
+    // resolution only need the returned container. The empty argument key is
+    // deliberately not equal to any concrete call site.
+    for (0..tree.nodes.len) |i| {
+        const candidate: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        if (tree.nodeTag(candidate) != .fn_decl) continue;
+        var fn_buf: [1]Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&fn_buf, candidate) orelse continue;
+        if (!isTypeReturningFn(tree, proto)) continue;
+        const container = self.findReturnedContainer(module_path, candidate, 0) orelse continue;
+        if (!std.mem.eql(u8, container.module_path, module_path)) continue;
+        const container_first = tree.firstToken(container.node);
+        const container_last = tree.lastToken(container.node);
+        if (token < container_first or token > container_last) continue;
+        const name_token = proto.name_token orelse continue;
+        return .{ .type_instance = .{
+            .module_path = module_path,
+            .name = tree.tokenSlice(name_token),
+            .fn_node = candidate,
+            .args_key = "",
+            .container_module_path = container.module_path,
+            .container_node = container.node,
+        } };
     }
     return null;
 }
