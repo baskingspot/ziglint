@@ -5,6 +5,8 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-21
+
 ### Added
 
 - Z038 covers assignments, returns, and struct-literal fields when the target
