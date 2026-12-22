@@ -5,17 +5,22 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-22
+
 ### Added
 
 - Z040 reports a PascalCase file that has no top-level fields, the inverse of
   Z009. A file with top-level fields is a type and takes a PascalCase name. A
-  file without them is a namespace and takes a lowercase name.
+  file without them is a namespace and takes a lowercase name. The rule is on
+  by default, so existing trees can report new findings.
 
 ### Fixed
 
 - Directory walks skip `zig-pkg/`, as they already skip `zig-cache/` and
   `zig-out/`. Fetched package dependencies are no longer linted or formatted
   unless passed directly.
+- Z009, Z021, and Z040 count an aligned top-level field such as
+  `foo: u32 align(4),` as a file-as-struct field.
 - Z010 covers type-qualified decl literals when the expected type is the
   receiver type: `var rtt: Rtt = Rtt.init` and `return Rtt.init` report and fix
   to `.init`. Annotated declarations also report explicit struct init such as
