@@ -13,6 +13,9 @@ Changes a user of ziglint notices, newest first, in the
 
 ### Fixed
 
+- Directory walks skip `zig-pkg/`, as they already skip `zig-cache/` and
+  `zig-out/`. Fetched package dependencies are no longer linted or formatted
+  unless passed directly.
 - Z010 covers type-qualified decl literals when the expected type is the
   receiver type: `var rtt: Rtt = Rtt.init` and `return Rtt.init` report and fix
   to `.init`. Annotated declarations also report explicit struct init such as

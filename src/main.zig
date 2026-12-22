@@ -524,6 +524,7 @@ fn shouldSkip(path: []const u8, gitignore: ?[]const u8) bool {
         if (std.mem.startsWith(u8, component, ".")) return true;
         if (std.mem.eql(u8, component, "zig-cache")) return true;
         if (std.mem.eql(u8, component, "zig-out")) return true;
+        if (std.mem.eql(u8, component, "zig-pkg")) return true;
     }
 
     if (gitignore) |patterns| {
@@ -1555,6 +1556,48 @@ test "directory that cannot be opened counts as a failure" {
         &writer,
     );
     try testing.expectEqual(@as(usize, 1), issues);
+}
+
+test "shouldSkip ignores zig-pkg and build output" {
+    try testing.expect(shouldSkip("zig-cache/tmp/a.zig", null));
+    try testing.expect(shouldSkip("zig-out/bin/a.zig", null));
+    try testing.expect(shouldSkip("zig-pkg/translate_c-0.1.0/src/root.zig", null));
+    try testing.expect(shouldSkip("packages/zig-pkg/aro/src/root.zig", null));
+    try testing.expect(!shouldSkip("src/main.zig", null));
+    try testing.expect(!shouldSkip("src/zig-pkg.zig", null));
+}
+
+test "lintDirectory skips zig-pkg without a config" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "zig-pkg/dep/src");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "zig-pkg/dep/src/bad.zig",
+        .data = "pub fn BadName() void {}\n",
+    });
+    const path = try testing.allocator.print(
+        ".zig-cache/tmp/{s}",
+        .{tmp.sub_path},
+    );
+    defer testing.allocator.free(path);
+
+    var buffer: [256]u8 = undefined;
+    var writer = Io.Writer.fixed(&buffer);
+    const config: Config = .{};
+    try testing.expectEqual(
+        @as(usize, 0),
+        try lintDirectory(
+            testing.allocator,
+            testing.io,
+            path,
+            null,
+            &config,
+            false,
+            null,
+            &writer,
+        ),
+    );
+    try testing.expectEqualStrings("", writer.buffered());
 }
 
 test "parseLibDirFromZigEnv" {

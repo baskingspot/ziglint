@@ -75,6 +75,9 @@ otherwise, so a CI job is one line. Pass paths to override the config:
 ziglint src build.zig
 ```
 
+Directory walks skip hidden paths, `zig-cache`, `zig-out`, and `zig-pkg`, and
+paths matched by the root `.gitignore`.
+
 ## Fix it
 
 `--fix` applies the edits rules can make on their own, then reports what is
