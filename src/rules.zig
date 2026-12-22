@@ -48,6 +48,7 @@ pub const Rule = enum(u16) {
     Z037 = 37,
     Z038 = 38,
     Z039 = 39,
+    Z040 = 40,
 
     /// Returns the config struct type for this rule.
     /// All config types have `enabled: bool` (default varies per rule).
@@ -413,6 +414,10 @@ pub const Rule = enum(u16) {
                 }
             },
             .Z039 => try writer.writeAll("import block is not sorted"),
+            .Z040 => try writer.print(
+                "file {s}'{s}'{s} has no top-level fields and should be lowercase",
+                .{ y, context, r },
+            ),
         }
     }
 };

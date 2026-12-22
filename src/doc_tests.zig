@@ -5,9 +5,11 @@
 //!
 //! Code blocks with `// expect: Z001` comments should trigger that rule.
 //! Code blocks without expect comments should produce no diagnostics.
+//! A `// file: Name.zig` comment names the file the example runs as.
 
 const std = @import("std");
 const print = std.debug.print;
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
@@ -24,6 +26,7 @@ const DocTest = struct {
     expected_rules: []const rules.Rule,
     compile_probe: ?[]const u8,
     line_in_doc: usize,
+    filename: []const u8,
 };
 
 const ParsedDoc = struct {
@@ -64,10 +67,17 @@ fn parseMarkdown(allocator: Allocator, content: []const u8) !ParsedDoc {
         if (std.mem.findPos(u8, content, code_start, "\n```")) |end| {
             const code = content[code_start..end];
 
-            // Parse expected rules from `// expect: ZXXX` comments
+            // Parse expected rules from `// expect: ZXXX` comments and the
+            // optional file name from `// file: Name.zig`.
             var expected: std.ArrayList(rules.Rule) = .empty;
+            var filename: []const u8 = "doc_test.zig";
             var code_lines = std.mem.splitScalar(u8, code, '\n');
             while (code_lines.next()) |code_line| {
+                const source_line = std.mem.trim(u8, code_line, " \t");
+                if (std.mem.startsWith(u8, source_line, "// file: ")) {
+                    const name = std.mem.trim(u8, source_line["// file: ".len..], " \t");
+                    if (name.len > 0) filename = name;
+                }
                 if (std.mem.find(u8, code_line, "// expect:")) |expect_pos| {
                     var expect_str = code_line[expect_pos + 10 ..];
                     expect_str = std.mem.trim(u8, expect_str, " ");
@@ -99,6 +109,7 @@ fn parseMarkdown(allocator: Allocator, content: []const u8) !ParsedDoc {
                 .expected_rules = try expected.toOwnedSlice(allocator),
                 .compile_probe = compile_probe,
                 .line_in_doc = line_num,
+                .filename = filename,
             });
 
             pos = end + 4;
@@ -125,8 +136,9 @@ fn runDocTest(
     @memcpy(source, doc_test.code);
 
     // Write to temp file for semantic analysis
-    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "doc_test.zig", .data = source });
-    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "doc_test.zig", allocator);
+    const filename = Io.Dir.path.basename(doc_test.filename);
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = filename, .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, filename, allocator);
     defer allocator.free(path);
 
     // Try to create ModuleGraph for semantic analysis (may fail for invalid code)
@@ -185,7 +197,7 @@ fn runDocTest(
         defer allocator.free(compile_source);
         try tmp_dir.dir.writeFile(
             testing.io,
-            .{ .sub_path = "doc_test.zig", .data = compile_source },
+            .{ .sub_path = filename, .data = compile_source },
         );
 
         try tmp_dir.dir.createDirPath(testing.io, "zig-cache");
@@ -250,6 +262,22 @@ test "parse compile test probe" {
 
     try testing.expectEqual(1, doc.tests.len);
     try testing.expectEqualStrings("example();", doc.tests[0].compile_probe.?);
+}
+
+test "parse file directive names the example" {
+    const doc = try parseMarkdown(testing.allocator,
+        \\```zig
+        \\// file: Config.zig
+        \\const x = 1;
+        \\```
+    );
+    defer {
+        for (doc.tests) |doc_test| testing.allocator.free(doc_test.expected_rules);
+        testing.allocator.free(doc.tests);
+    }
+
+    try testing.expectEqual(1, doc.tests.len);
+    try testing.expectEqualStrings("Config.zig", doc.tests[0].filename);
 }
 
 test "doc tests" {

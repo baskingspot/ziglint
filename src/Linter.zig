@@ -1227,8 +1227,9 @@ fn checkInlineImports(self: *Linter) void {
 fn hasTopLevelFields(self: *Linter) bool {
     for (self.tree.rootDecls()) |node| {
         const tag = self.tree.nodeTag(node);
-        if (tag == .container_field_init or tag == .container_field) {
-            return true;
+        switch (tag) {
+            .container_field_init, .container_field_align, .container_field => return true,
+            else => {},
         }
     }
     return false;
@@ -1398,27 +1399,22 @@ fn findEnclosingContainer(self: *Linter, start_node: Ast.Node.Index) Ast.Node.Op
 }
 
 fn checkFileAsStruct(self: *Linter) void {
-    // Check if file has top-level fields (container fields at root level)
-    var has_top_level_fields = false;
-    for (self.tree.rootDecls()) |node| {
-        const tag = self.tree.nodeTag(node);
-        if (tag == .container_field_init or tag == .container_field) {
-            has_top_level_fields = true;
-            break;
-        }
-    }
-
-    if (!has_top_level_fields) return;
-
-    // File has top-level fields, check if filename is PascalCase
     const basename = Io.Dir.path.basename(self.path);
     const name = if (std.mem.endsWith(u8, basename, ".zig"))
         basename[0 .. basename.len - 4]
     else
         basename;
 
-    if (!isPascalCase(name)) {
-        self.report(.{ .line = 0, .column = 0, .line_start = 0, .line_end = 0 }, .Z009, basename);
+    // A file with top-level fields is a struct type, and a struct type is
+    // PascalCase. A file without fields is a namespace, so its name is
+    // lowercase. The name must agree with the shape either way.
+    const has_fields = self.hasTopLevelFields();
+    const pascal = isPascalCase(name);
+    const loc: Ast.Location = .{ .line = 0, .column = 0, .line_start = 0, .line_end = 0 };
+    if (has_fields and !pascal) {
+        self.report(loc, .Z009, basename);
+    } else if (!has_fields and pascal) {
+        self.report(loc, .Z040, basename);
     }
 }
 
@@ -7218,6 +7214,29 @@ test "Z009: file without top-level fields can be lowercase" {
     defer linter.deinit();
     linter.lint();
     try testing.expectEqual(0, linter.diagnosticCount(.Z009));
+    try testing.expectEqual(0, linter.diagnosticCount(.Z040));
+}
+
+test "Z009: aligned top-level field counts as a file struct" {
+    var linter: Linter = .init(testing.allocator, "foo: u32 align(4) = 0,", "my_module.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z009));
+}
+
+test "Z040: PascalCase file without top-level fields needs lowercase" {
+    var linter: Linter = .init(testing.allocator, "const x: u32 = 0;", "MyModule.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z040));
+    try testing.expectEqual(0, linter.diagnosticCount(.Z009));
+}
+
+test "Z040: PascalCase file with top-level fields is ok" {
+    var linter: Linter = .init(testing.allocator, "foo: u32 = 0,", "MyModule.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z040));
 }
 
 test "Z010: detect explicit struct in return" {

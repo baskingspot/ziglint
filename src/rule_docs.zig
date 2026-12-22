@@ -57,7 +57,8 @@ pub fn parseFrontmatter(raw: []const u8) Frontmatter {
 /// Writes the documentation body for terminal display.
 ///
 /// Drops the frontmatter, the leading title heading (the caller prints its own
-/// header), and `// expect:` annotations, which exist only for the doc tests.
+/// header), and `// expect:` and `// file:` annotations, which exist only for
+/// the doc tests.
 pub fn writeBody(writer: *Io.Writer, raw: []const u8) !void {
     var body = raw;
     if (frontmatterBlock(raw)) |block| {
@@ -79,6 +80,7 @@ pub fn writeBody(writer: *Io.Writer, raw: []const u8) !void {
         // Test metadata, not documentation.
         const trimmed = std.mem.trimStart(u8, line, " ");
         if (std.mem.startsWith(u8, trimmed, "// expect:")) continue;
+        if (std.mem.startsWith(u8, trimmed, "// file:")) continue;
         try writer.print("{s}\n", .{line});
     }
 }
@@ -98,7 +100,7 @@ test "parseFrontmatter reads rule, title, enabled" {
     try testing.expectEqual(false, meta.enabled.?);
 }
 
-test "writeBody drops frontmatter, heading, and expect annotations" {
+test "writeBody drops frontmatter, heading, and test annotations" {
     var buf: [512]u8 = undefined;
     var writer = Io.Writer.fixed(&buf);
 
@@ -114,6 +116,7 @@ test "writeBody drops frontmatter, heading, and expect annotations" {
         \\Detects long lines.
         \\
         \\```zig
+        \\// file: Example.zig
         \\// expect: Z024
         \\const x = 1;
         \\```

@@ -5,6 +5,12 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+### Added
+
+- Z040 reports a PascalCase file that has no top-level fields, the inverse of
+  Z009. A file with top-level fields is a type and takes a PascalCase name. A
+  file without them is a namespace and takes a lowercase name.
+
 ### Fixed
 
 - Z010 covers type-qualified decl literals when the expected type is the
