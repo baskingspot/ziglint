@@ -5,6 +5,8 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-24
+
 ### Fixed
 
 - Doc tests run each example in its own directory, so case-insensitive
