@@ -128,8 +128,13 @@ fn runDocTest(
     allocator: Allocator,
     doc_path: []const u8,
     doc_test: DocTest,
-    tmp_dir: *testing.TmpDir,
 ) !void {
+    // Each example gets its own directory. Two examples can name files that
+    // differ only in case (config.zig and Config.zig), and a case-insensitive
+    // filesystem would resolve the second to the first.
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
     // Linter expects sentinel-terminated source
     const source = try allocator.allocSentinel(u8, doc_test.code.len, 0);
     defer allocator.free(source);
@@ -228,10 +233,6 @@ fn runDocTest(
 }
 
 pub fn runAllDocTests(allocator: Allocator) !void {
-    // Create temp directory for semantic analysis
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
     // Docs are embedded at compile time, so a rule without a doc file fails the
     // build and no doc can be skipped at test time.
     const info = @typeInfo(rules.Rule).@"enum";
@@ -243,7 +244,7 @@ pub fn runAllDocTests(allocator: Allocator) !void {
         }
 
         for (doc.tests) |doc_test| {
-            try runDocTest(allocator, rule_docs.path(name), doc_test, &tmp_dir);
+            try runDocTest(allocator, rule_docs.path(name), doc_test);
         }
     }
 }

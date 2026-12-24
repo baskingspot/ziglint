@@ -5,6 +5,11 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+### Fixed
+
+- Doc tests run each example in its own directory, so case-insensitive
+  filesystems no longer reuse `config.zig` for a later `Config.zig` example.
+
 ## [0.13.0] - 2026-12-22
 
 ### Added
