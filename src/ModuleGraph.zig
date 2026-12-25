@@ -17,7 +17,9 @@ allocator: Allocator,
 io: Io,
 zig_lib_path: ?[]const u8,
 root_dir: []const u8,
-modules: std.StringHashMapUnmanaged(Module),
+/// Each module is its own allocation: the resolver keeps pointers to a
+/// module's tree while it loads others, which grows this map.
+modules: std.StringHashMapUnmanaged(*Module),
 /// Environment for package lookup (`ZIG_LOCAL_PKG_DIR`, `HOME`). Null in
 /// tests and callers with no environment map; repo-local `zig-pkg/` still works.
 environ_map: ?*const std.process.Environ.Map,
@@ -72,11 +74,13 @@ pub fn initEnv(
 
 pub fn deinit(self: *ModuleGraph) void {
     var iter = self.modules.valueIterator();
-    while (iter.next()) |mod| {
+    while (iter.next()) |entry| {
+        const mod = entry.*;
         if (mod.zir) |*zir| zir.deinit(self.allocator);
         mod.tree.deinit(self.allocator);
         self.allocator.free(mod.source);
         self.allocator.free(mod.path);
+        self.allocator.destroy(mod);
     }
     self.modules.deinit(self.allocator);
     var project_it = self.project_maps.iterator();
@@ -112,7 +116,7 @@ pub fn setModuleSource(
         self.allocator,
     );
     defer self.allocator.free(canonical);
-    const mod = self.modules.getPtr(canonical) orelse return error.UnknownModule;
+    const mod = self.modules.get(canonical) orelse return error.UnknownModule;
 
     const owned = try self.allocator.dupeSentinel(u8, source, 0);
     errdefer self.allocator.free(owned);
@@ -171,12 +175,14 @@ fn addModule(self: *ModuleGraph, path: []const u8) !void {
     //     null;
     const zir: ?Zir = null;
 
-    try self.modules.put(self.allocator, canonical, .{
+    const mod = try self.allocator.create(Module);
+    mod.* = .{
         .path = canonical,
         .source = source,
         .tree = tree,
         .zir = zir,
-    });
+    };
+    try self.modules.put(self.allocator, canonical, mod);
 
     // Recursively add imported modules
     const imports = try self.extractImports(&tree, canonical);
@@ -649,14 +655,14 @@ pub fn getModule(self: *const ModuleGraph, path: []const u8) ?*const Module {
         self.allocator,
     ) catch return null;
     defer self.allocator.free(canonical);
-    return self.modules.getPtr(canonical);
+    return self.modules.get(canonical);
 }
 
 pub fn zirCount(self: *const ModuleGraph) usize {
     var count: usize = 0;
     var iter = self.modules.valueIterator();
     while (iter.next()) |mod| {
-        if (mod.zir != null) count += 1;
+        if (mod.*.zir != null) count += 1;
     }
     return count;
 }

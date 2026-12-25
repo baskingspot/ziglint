@@ -3136,6 +3136,46 @@ test "resolve function call return type" {
     try testing.expectEqual(TypeInfo.Primitive.u32, type_info.primitive);
 }
 
+// The resolver reads the calling module's tree again after the return type
+// loaded another module, which here grows the module map.
+test "resolve function call whose return type loads a module" {
+    const source =
+        \\fn open() !@import("late.zig") {}
+        \\const x = open();
+    ;
+
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "late.zig", .data = "a: u8" });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    // The graph loads the imports of files in the zig lib directory late.
+    const dir = Io.Dir.path.dirname(path).?;
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, dir);
+    defer graph.deinit();
+    while (graph.modules.available > 0) {
+        var name_buf: [16]u8 = undefined;
+        const name = try std.mem.print(&name_buf, "{d}.zig", .{graph.moduleCount()});
+        try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = name, .data = "" });
+        const filler = try tmp_dir.dir.realPathFileAlloc(testing.io, name, testing.allocator);
+        defer testing.allocator.free(filler);
+        graph.addModulePublic(filler);
+    }
+
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+
+    const capacity = graph.modules.capacity();
+    const root_decls = graph.getModule(path).?.tree.rootDecls();
+    const type_info = resolver.typeOf(path, root_decls[1]);
+    try testing.expect(graph.modules.capacity() > capacity);
+    try testing.expect(type_info == .error_union);
+    try testing.expect(type_info.error_union.payload.?.* == .user_type);
+}
+
 test "resolve function call returning bool" {
     const source =
         \\fn isValid() bool {

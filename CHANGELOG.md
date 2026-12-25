@@ -5,6 +5,11 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+### Fixed
+
+- ziglint no longer crashes when a function's return type makes it load
+  another file at the wrong moment. Linting its own source did so on macOS.
+
 ## [0.13.1] - 2026-12-24
 
 ### Fixed
