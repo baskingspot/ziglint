@@ -1,6 +1,6 @@
 .{
     .name = .ziglint,
-    .version = "0.13.1",
+    .version = "0.13.2",
     .fingerprint = 0x4b7deecc2ff046b7,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{

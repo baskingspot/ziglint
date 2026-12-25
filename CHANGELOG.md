@@ -5,6 +5,8 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-25
+
 ### Fixed
 
 - ziglint no longer crashes when a function's return type makes it load
