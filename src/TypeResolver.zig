@@ -370,6 +370,108 @@ pub fn findStdlibAliasDecl(
     return null;
 }
 
+/// Finds a root declaration by name without following aliases. Unlike
+/// `findFnInCurrentModule`, this returns consts and types as well as
+/// functions, which non-call deprecation checks need.
+pub fn findModuleDecl(
+    self: *TypeResolver,
+    module_path: []const u8,
+    name: []const u8,
+) ?MethodDef {
+    self.graph.addModulePublic(module_path);
+    const mod = self.graph.getModule(module_path) orelse return null;
+    const tree = &mod.tree;
+
+    for (tree.rootDecls()) |decl| {
+        const tag = tree.nodeTag(decl);
+        switch (tag) {
+            .fn_decl => {
+                var buf: [1]Ast.Node.Index = undefined;
+                const fn_proto = tree.fullFnProto(&buf, decl) orelse continue;
+                const name_token = fn_proto.name_token orelse continue;
+                if (!std.mem.eql(u8, tree.tokenSlice(name_token), name)) continue;
+            },
+            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
+                const var_decl = tree.fullVarDecl(decl) orelse continue;
+                if (!std.mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token + 1), name)) continue;
+            },
+            else => continue,
+        }
+        return methodDefForDecl(tree, decl, mod.path);
+    }
+    return null;
+}
+
+/// Finds the declaration a field access names, without following aliases.
+///
+/// Used by deprecation checks for non-call references such as
+/// `std.debug.runtime_safety`, where the reference is the field access itself
+/// and the declaration may be a const or type rather than a method.
+pub fn findFieldAccessDecl(
+    self: *TypeResolver,
+    module_path: []const u8,
+    node: Ast.Node.Index,
+) ?MethodDef {
+    const mod = self.graph.getModule(module_path) orelse return null;
+    const tree = &mod.tree;
+    if (tree.nodeTag(node) != .field_access) return null;
+
+    const data = tree.nodeData(node).node_and_token;
+    const lhs_type = self.resolveNodeType(tree, data[0], module_path);
+    const field_name = tree.tokenSlice(data[1]);
+
+    const scope: StdScope = switch (lhs_type) {
+        .std_type => |s| self.resolveStdScopePath(s.path) orelse return null,
+        .user_type => |u| blk: {
+            self.graph.addModulePublic(u.module_path);
+            const target_mod = self.graph.getModule(u.module_path) orelse return null;
+            if (u.kind == .module or self.isRootSelfAlias(target_mod.path, u.name)) {
+                break :blk .{ .module_path = target_mod.path };
+            }
+            const type_node = self.findTypeDecl(&target_mod.tree, u.name) orelse return null;
+            break :blk .{ .module_path = target_mod.path, .container = type_node };
+        },
+        .type_instance => |inst| .{
+            .module_path = inst.container_module_path,
+            .container = inst.container_node,
+        },
+        else => return null,
+    };
+
+    self.graph.addModulePublic(scope.module_path);
+    const target_mod = self.graph.getModule(scope.module_path) orelse return null;
+    const decl = findDeclNodeInScope(&target_mod.tree, scope.container, field_name) orelse
+        return null;
+    return methodDefForDecl(&target_mod.tree, decl, target_mod.path);
+}
+
+fn methodDefForDecl(
+    tree: *const Ast,
+    decl: Ast.Node.Index,
+    module_path: []const u8,
+) ?MethodDef {
+    const name_token = switch (tree.nodeTag(decl)) {
+        .fn_decl => blk: {
+            var buf: [1]Ast.Node.Index = undefined;
+            const fn_proto = tree.fullFnProto(&buf, decl) orelse return null;
+            break :blk fn_proto.name_token orelse return null;
+        },
+        .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => blk: {
+            const var_decl = tree.fullVarDecl(decl) orelse return null;
+            break :blk var_decl.ast.mut_token + 1;
+        },
+        else => return null,
+    };
+    const loc = tree.tokenLocation(0, name_token);
+    return .{
+        .module_path = module_path,
+        .node = decl,
+        .name_token = name_token,
+        .line = @intCast(loc.line),
+        .column = @intCast(loc.column),
+    };
+}
+
 /// Finds a declaration node by name without following aliases.
 fn findDeclNodeByName(
     self: *TypeResolver,
