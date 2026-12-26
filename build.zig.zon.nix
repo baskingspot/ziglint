@@ -47,10 +47,10 @@ let
       rev = "ec93c34e2d4a4abcfea52d95ee795940d92936c2";
       hash = "sha256-+I9enntNdqAJ2vp6CpMypYM0QG1iqiS9viRG2hxe/00=";
     };
-    "stdx-0.10.0-CcWegm2UGACWmASE5OlTYptLDigU1dXf1qcrBuZW6Lm7" = fetchzip {
+    "stdx-0.11.0-CcWegjHbGAAN1ghNnJlXKWPI3Hv_2E1Tk9AUE9uJIuUR" = fetchzip {
       name = "stdx";
-      url = "https://baskingspot.dev/stdx/v0.10.0.tar.gz";
-      hash = "sha256-/VOCSpvWroLEMNBtlF+rChreSOBS7R6Pl2leJUFPrH4=";
+      url = "https://baskingspot.dev/stdx/v0.11.0.tar.gz";
+      hash = "sha256-kzJx3iqQ7vEukvgpoTD2Mh3DS5nt4B9ReXWpoceQ4W8=";
     };
     "testingx-0.5.0-ib95-9FWAwAzwy03e-h52udEnWkVzuV-gCFJTp1IQ5rV" = fetchzip {
       name = "testingx";
