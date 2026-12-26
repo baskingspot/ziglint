@@ -52,7 +52,7 @@ pub fn main(init: std.process.Init) !u8 {
     const allocator = init.arena.allocator();
     const io = init.io;
 
-    const stderr_file = Io.File.stderr();
+    const stderr_file: Io.File = .stderr();
     const use_color = detectColorSupport(io, stderr_file, init.environ_map);
 
     var stderr_buf: [4096]u8 = undefined;
@@ -191,7 +191,7 @@ fn makeRelativePath(path: []const u8, project_root: ?[]const u8) []const u8 {
 
 fn timerStart(io: Io, enabled: bool) ?Io.Clock.Timestamp {
     if (!enabled) return null;
-    return Io.Clock.Timestamp.now(io, .awake);
+    return .now(io, .awake);
 }
 
 fn timerRead(io: Io, timer: Io.Clock.Timestamp) u64 {
@@ -813,7 +813,7 @@ fn writeDiagnostics(
 
 /// Prints `--explain` / `--list-rules` output to stdout and returns the exit code.
 fn printRuleHelp(io: Io, config: *const Config, environ_map: *const std.process.Environ.Map) !u8 {
-    const stdout_file = Io.File.stdout();
+    const stdout_file: Io.File = .stdout();
     const use_color = detectColorSupport(io, stdout_file, environ_map);
 
     var buf: [8192]u8 = undefined;
@@ -1115,7 +1115,7 @@ fn runZigFmt(allocator: Allocator, io: Io, input: []const u8, zon: bool) ![]u8 {
 
 test "fmt --stdin parses" {
     var buf: [256]u8 = undefined;
-    var writer = Io.Writer.fixed(&buf);
+    var writer: Io.Writer = .fixed(&buf);
     var args: cli.Args = .fromSlice(&.{ "fmt", "--stdin" });
     const config = try parseArgs(testing.allocator, &args, &writer);
 
@@ -1126,7 +1126,7 @@ test "fmt --stdin parses" {
 
 test "fmt keeps a path after the command" {
     var buf: [256]u8 = undefined;
-    var writer = Io.Writer.fixed(&buf);
+    var writer: Io.Writer = .fixed(&buf);
     var args: cli.Args = .fromSlice(&.{ "fmt", "src" });
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1312,7 +1312,7 @@ test "formatBuffer respects an ignored Z039" {
 
 test "fmt --check parses" {
     var buf: [256]u8 = undefined;
-    var writer = Io.Writer.fixed(&buf);
+    var writer: Io.Writer = .fixed(&buf);
     var args: cli.Args = .fromSlice(&.{ "fmt", "--check" });
     const config = try parseArgs(testing.allocator, &args, &writer);
 
@@ -1511,7 +1511,7 @@ test {
 
 test "inaccessible source path counts as a failure" {
     var buffer: [256]u8 = undefined;
-    var writer = Io.Writer.fixed(&buffer);
+    var writer: Io.Writer = .fixed(&buffer);
     const issues = try lintPath(
         testing.allocator,
         testing.io,
@@ -1527,7 +1527,7 @@ test "inaccessible source path counts as a failure" {
 
 test "unreadable file counts as a failure" {
     var buffer: [256]u8 = undefined;
-    var writer = Io.Writer.fixed(&buffer);
+    var writer: Io.Writer = .fixed(&buffer);
     // `/dev/null` is a character device, so nothing can exist below it: the
     // read fails after a path lookup that would otherwise look fine.
     const issues = try lintFileSimple(
@@ -1544,7 +1544,7 @@ test "unreadable file counts as a failure" {
 
 test "directory that cannot be opened counts as a failure" {
     var buffer: [256]u8 = undefined;
-    var writer = Io.Writer.fixed(&buffer);
+    var writer: Io.Writer = .fixed(&buffer);
     const issues = try lintDirectory(
         testing.allocator,
         testing.io,
@@ -1582,7 +1582,7 @@ test "lintDirectory skips zig-pkg without a config" {
     defer testing.allocator.free(path);
 
     var buffer: [256]u8 = undefined;
-    var writer = Io.Writer.fixed(&buffer);
+    var writer: Io.Writer = .fixed(&buffer);
     const config: Config = .{};
     try testing.expectEqual(
         @as(usize, 0),
@@ -1620,7 +1620,7 @@ test "parseLibDirFromZigEnv: missing field" {
 
 test "--explain parses a rule code" {
     var buf: [256]u8 = undefined;
-    var writer = Io.Writer.fixed(&buf);
+    var writer: Io.Writer = .fixed(&buf);
     var args: cli.Args = .fromSlice(&.{ "--explain", "Z024" });
     const config = try parseArgs(testing.allocator, &args, &writer);
 
@@ -1630,7 +1630,7 @@ test "--explain parses a rule code" {
 
 test "--explain without a code is an argument error" {
     var buf: [256]u8 = undefined;
-    var writer = Io.Writer.fixed(&buf);
+    var writer: Io.Writer = .fixed(&buf);
 
     try testing.expectError(
         error.InvalidArgs,
@@ -1643,7 +1643,7 @@ test "--explain without a code is an argument error" {
 
 test "--explain rejects an unknown rule code" {
     var buf: [256]u8 = undefined;
-    var writer = Io.Writer.fixed(&buf);
+    var writer: Io.Writer = .fixed(&buf);
 
     try testing.expectError(
         error.InvalidArgs,
@@ -1656,7 +1656,7 @@ test "--explain rejects an unknown rule code" {
 
 test "--list-rules sets the flag" {
     var buf: [256]u8 = undefined;
-    var writer = Io.Writer.fixed(&buf);
+    var writer: Io.Writer = .fixed(&buf);
     var args: cli.Args = .fromSlice(&.{"--list-rules"});
     const config = try parseArgs(testing.allocator, &args, &writer);
 

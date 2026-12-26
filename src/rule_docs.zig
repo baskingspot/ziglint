@@ -102,7 +102,7 @@ test "parseFrontmatter reads rule, title, enabled" {
 
 test "writeBody drops frontmatter, heading, and test annotations" {
     var buf: [512]u8 = undefined;
-    var writer = Io.Writer.fixed(&buf);
+    var writer: Io.Writer = .fixed(&buf);
 
     try writeBody(&writer,
         \\---

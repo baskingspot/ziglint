@@ -107,7 +107,7 @@ test "printRule shows the title and the project override" {
     config.rules.Z024.max_length = 255;
 
     var buf: [4096]u8 = undefined;
-    var writer = Io.Writer.fixed(&buf);
+    var writer: Io.Writer = .fixed(&buf);
     try printRule(&writer, .Z024, &config, false);
 
     const output = writer.buffered();
@@ -120,7 +120,7 @@ test "printRule omits overrides at their default" {
     const config: FileConfig = .{};
 
     var buf: [4096]u8 = undefined;
-    var writer = Io.Writer.fixed(&buf);
+    var writer: Io.Writer = .fixed(&buf);
     try printRule(&writer, .Z024, &config, false);
 
     try testing.expect(std.mem.find(u8, writer.buffered(), "max_length: ") == null);
@@ -130,7 +130,7 @@ test "printRule reports a disabled-by-default rule" {
     const config: FileConfig = .{};
 
     var buf: [4096]u8 = undefined;
-    var writer = Io.Writer.fixed(&buf);
+    var writer: Io.Writer = .fixed(&buf);
     try printRule(&writer, .Z033, &config, false);
 
     try testing.expect(std.mem.find(u8, writer.buffered(), "disabled by default") != null);
@@ -138,7 +138,7 @@ test "printRule reports a disabled-by-default rule" {
 
 test "printIndex lists every rule" {
     var buf: [8192]u8 = undefined;
-    var writer = Io.Writer.fixed(&buf);
+    var writer: Io.Writer = .fixed(&buf);
     try printIndex(&writer, false);
 
     const output = writer.buffered();

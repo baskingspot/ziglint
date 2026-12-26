@@ -21,6 +21,9 @@ graph: *ModuleGraph,
 /// TypeInfos owned by pointer, slice, and optional children. Method lookup
 /// unwraps them, so they must name the pointee instead of being null.
 owned_types: std.ArrayList(*TypeInfo),
+/// Joined std paths for aliases such as `Io.Timestamp`, owned for the
+/// resolver's lifetime.
+owned_paths: std.ArrayList([]u8),
 /// Guards `resolveLocalAlias` against a self-referential decl chain.
 local_alias_depth: u8,
 
@@ -197,6 +200,7 @@ pub fn init(allocator: Allocator, graph: *ModuleGraph) TypeResolver {
         .allocator = allocator,
         .graph = graph,
         .owned_types = .empty,
+        .owned_paths = .empty,
         .local_alias_depth = 0,
     };
 }
@@ -212,6 +216,8 @@ pub const MethodDef = struct {
 pub fn deinit(self: *TypeResolver) void {
     for (self.owned_types.items) |info| self.allocator.destroy(info);
     self.owned_types.deinit(self.allocator);
+    for (self.owned_paths.items) |path| self.allocator.free(path);
+    self.owned_paths.deinit(self.allocator);
     self.* = undefined;
 }
 
@@ -359,7 +365,7 @@ pub fn findStdlibAliasDecl(
 
         // buildStdTypePath answers empty when the chain does not start at
         // `std` or one of its aliases.
-        const path = self.buildStdTypePath(tree, init_node);
+        const path = self.buildStdTypePath(tree, init_node, module_path);
         if (path.len == 0) return null;
 
         const dot = std.mem.findScalarLast(u8, path, '.');
@@ -1142,10 +1148,10 @@ fn resolveFieldAccess(
             if (s.path.len == 0) {
                 return .{ .std_type = .{ .path = field_name } };
             }
-            // Concatenate paths - we store these as slices into source, so we
-            // need to build a path string. For now, return the accumulated path
-            // by looking at the full field access chain.
-            const full_path = self.buildStdTypePath(tree, node);
+            // Build the full path from the receiver chain; an aliased std
+            // root such as `Io` in `Io.Timestamp` is joined by its resolved
+            // std path rather than its source name.
+            const full_path = self.buildStdTypePath(tree, node, module_path);
             return .{ .std_type = .{ .path = full_path } };
         },
         .user_type => |u| {
@@ -1168,7 +1174,7 @@ fn resolveFieldAccess(
                 }
             }
             // Accessing a field on a user type - could be a nested type
-            const full_path = self.buildStdTypePath(tree, node);
+            const full_path = self.buildStdTypePath(tree, node, module_path);
             return .{ .std_type = .{ .path = full_path } };
         },
         .type_instance => |inst| {
@@ -1221,84 +1227,84 @@ fn resolveMemberDecl(
 }
 
 /// Builds the full path for a std type by walking up the field access chain.
-/// For `std.fs.File`, returns "fs.File".
-fn buildStdTypePath(self: *TypeResolver, tree: *const Ast, node: Ast.Node.Index) []const u8 {
-    var parts: [16][]const u8 = undefined;
+/// For `std.fs.File`, returns "fs.File". A root alias such as `Io` in
+/// `const Io = std.Io;` contributes the std path it resolved to, so
+/// `Io.Timestamp` returns "Io.Timestamp".
+fn buildStdTypePath(
+    self: *TypeResolver,
+    tree: *const Ast,
+    node: Ast.Node.Index,
+    module_path: []const u8,
+) []const u8 {
+    var field_tokens: [16]Ast.TokenIndex = undefined;
     var count: usize = 0;
-
     var current = node;
-    while (count < 16) {
-        const tag = tree.nodeTag(current);
-        if (tag != .field_access) break;
-
+    while (count < 16 and tree.nodeTag(current) == .field_access) {
         const data = tree.nodeData(current).node_and_token;
-        const field_token = data[1];
-        parts[count] = tree.tokenSlice(field_token);
+        field_tokens[count] = data[1];
         count += 1;
         current = data[0];
     }
-
     if (count == 0) return "";
 
-    // Check if root resolves to std (either named "std" or aliased from @import("std"))
-    const root_tag = tree.nodeTag(current);
-    if (root_tag == .identifier) {
+    // A root named `std` or bound directly to `@import("std")` has no prefix;
+    // any other root must resolve to a std type, and contributes its path.
+    var base: []const u8 = "";
+    const root_is_std = if (tree.nodeTag(current) == .identifier) blk: {
         const root_name = tree.tokenSlice(tree.nodeMainToken(current));
-        if (!std.mem.eql(u8, root_name, "std") and !self.isStdImportAlias(tree, root_name)) {
-            return "";
+        break :blk std.mem.eql(u8, root_name, "std") or
+            self.isStdImportAlias(tree, root_name);
+    } else false;
+    if (!root_is_std) {
+        switch (self.resolveNodeType(tree, current, module_path)) {
+            .std_type => |s| base = s.path,
+            else => return "",
         }
     }
 
-    // Reverse and join - parts are in reverse order
-    // For simplicity, just return the last part which is the type name
-    // The full path is used for resolution
-    if (count >= 1) {
-        // Build path from parts in reverse order, skipping the type name at index 0
-        // e.g., for std.fs.File: parts = ["File", "fs"], we want "fs.File"
-        // For now, return the joined path from the source directly
-        // Since we can't easily allocate, we'll use a different approach:
-        // Return the full path by computing byte range in source
-        const first_token = tree.nodeMainToken(node);
-        const last_data = tree.nodeData(node).node_and_token;
-        _ = last_data;
-
-        // Find the start of the path after the std alias
-        var start_node = node;
-        while (tree.nodeTag(start_node) == .field_access) {
-            const d = tree.nodeData(start_node).node_and_token;
-            const lhs = d[0];
-            if (tree.nodeTag(lhs) == .identifier) {
-                const lhs_name = tree.tokenSlice(tree.nodeMainToken(lhs));
-                if (std.mem.eql(u8, lhs_name, "std") or self.isStdImportAlias(tree, lhs_name)) {
-                    break;
-                }
-            }
-            start_node = lhs;
-        }
-
-        // Get the token after the std alias
-        if (tree.nodeTag(start_node) == .field_access) {
-            const start_data = tree.nodeData(start_node).node_and_token;
-            const start_field_token = start_data[1];
-            const end_field_token = first_token;
-            _ = end_field_token;
-
-            // Get byte positions
-            const start_loc = tree.tokenLocation(0, start_field_token);
-            const end_token_data = tree.nodeData(node).node_and_token;
-            const end_loc = tree.tokenLocation(0, end_token_data[1]);
-            const end_slice = tree.tokenSlice(end_token_data[1]);
-
-            const start_byte = start_loc.line_start + start_loc.column;
-            const end_byte = end_loc.line_start + end_loc.column + end_slice.len;
-
-            if (end_byte > start_byte and end_byte <= tree.source.len) {
-                return tree.source[start_byte..end_byte];
-            }
-        }
+    if (base.len > 0) {
+        return self.joinStdTypePath(base, tree, field_tokens[0..count]) orelse "";
     }
 
-    return parts[0];
+    // Direct std root: slice the field chain out of the source, from the
+    // innermost field token to the end of the outermost.
+    const inner = tree.tokenStart(field_tokens[count - 1]);
+    const outer_token = field_tokens[0];
+    const outer = tree.tokenStart(outer_token) + tree.tokenSlice(outer_token).len;
+    if (outer > inner and outer <= tree.source.len) {
+        return tree.source[inner..outer];
+    }
+    return "";
+}
+
+/// Joins a std path prefix and the field chain in root-to-leaf order, owning
+/// the result for the resolver's lifetime.
+fn joinStdTypePath(
+    self: *TypeResolver,
+    base: []const u8,
+    tree: *const Ast,
+    field_tokens: []const Ast.TokenIndex,
+) ?[]const u8 {
+    var len = base.len;
+    for (field_tokens) |token| len += 1 + tree.tokenSlice(token).len;
+
+    const path = self.allocator.alloc(u8, len) catch return null;
+    @memcpy(path[0..base.len], base);
+    var offset = base.len;
+    var i = field_tokens.len;
+    while (i > 0) {
+        i -= 1;
+        path[offset] = '.';
+        offset += 1;
+        const field = tree.tokenSlice(field_tokens[i]);
+        @memcpy(path[offset .. offset + field.len], field);
+        offset += field.len;
+    }
+    self.owned_paths.append(self.allocator, path) catch {
+        self.allocator.free(path);
+        return null;
+    };
+    return path;
 }
 
 /// Checks if an identifier is bound to @import("std").

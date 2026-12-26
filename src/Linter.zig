@@ -271,8 +271,8 @@ pub fn deinit(self: *Linter) void {
 pub fn lint(self: *Linter) void {
     var timer: ?Io.Clock.Timestamp = null;
     if (self.verbose and self.io != null) {
-        timer = Io.Clock.Timestamp.now(self.io.?, .awake);
-        self.rule_timer = Io.Clock.Timestamp.now(self.io.?, .awake);
+        timer = .now(self.io.?, .awake);
+        self.rule_timer = .now(self.io.?, .awake);
     } else {
         self.rule_timer = null;
     }
@@ -12379,6 +12379,198 @@ test "Z038: detect a std generic constructor" {
     defer linter.deinit();
     linter.lint();
     try testing.expectEqual(1, linter.diagnosticCount(.Z038));
+}
+
+/// Writes a minimal stdlib whose `std.Io` has `Timestamp` constructors, like
+/// Zig's own `std.Io`. Returns the library root; caller frees it.
+fn writeIoStdlib(tmp_dir: *testing.TmpDir) ![:0]u8 {
+    try tmp_dir.dir.createDirPath(testing.io, "lib/std");
+    try tmp_dir.dir.writeFile(testing.io, .{
+        .sub_path = "lib/std/std.zig",
+        .data = "pub const Io = @import(\"Io.zig\");\n",
+    });
+    try tmp_dir.dir.writeFile(testing.io, .{
+        .sub_path = "lib/std/Io.zig",
+        .data =
+        \\const Io = @This();
+        \\
+        \\pub const Clock = enum { awake };
+        \\
+        \\pub const Timestamp = struct {
+        \\    nanoseconds: i96,
+        \\
+        \\    pub fn now(io: Io, clock: Clock) Timestamp {
+        \\        _ = io;
+        \\        _ = clock;
+        \\        return .{ .nanoseconds = 0 };
+        \\    }
+        \\
+        \\    pub fn fromNanoseconds(x: i96) Timestamp {
+        \\        return .{ .nanoseconds = x };
+        \\    }
+        \\};
+        \\
+        ,
+    });
+    return tmp_dir.dir.realPathFileAlloc(testing.io, "lib", testing.allocator);
+}
+
+/// Splices a diagnostic's edits into `source` in start order, for checking
+/// the exact text a fix produces.
+fn applyDiagnosticFixes(
+    allocator: Allocator,
+    source: []const u8,
+    fixes: []const Fix,
+) ![]u8 {
+    const sorted = try allocator.dupe(Fix, fixes);
+    defer allocator.free(sorted);
+    std.mem.sort(Fix, sorted, {}, fixStartsBefore);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var cursor: usize = 0;
+    for (sorted) |fix| {
+        const start: usize = @intCast(fix.start);
+        const end: usize = @intCast(fix.end);
+        try out.appendSlice(allocator, source[cursor..start]);
+        try out.appendSlice(allocator, fix.replacement);
+        cursor = end;
+    }
+    try out.appendSlice(allocator, source[cursor..]);
+    return out.toOwnedSlice(allocator);
+}
+
+test "Z038: detect a constructor on a std re-export alias" {
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const lib_path = try writeIoStdlib(&tmp_dir);
+    defer testing.allocator.free(lib_path);
+
+    const source =
+        \\const std = @import("std");
+        \\const Io = std.Io;
+        \\
+        \\pub fn example(io: Io) void {
+        \\    const t2 = Io.Timestamp.now(io, .awake);
+        \\    const t3 = Io.Timestamp.fromNanoseconds(5);
+        \\    _ = t2;
+        \\    _ = t3;
+        \\}
+    ;
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, lib_path);
+    defer graph.deinit();
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+
+    var linter: Linter = .initWithSemantics(testing.allocator, source, path, &resolver, path, null);
+    defer linter.deinit();
+    linter.lint();
+
+    try testing.expectEqual(2, linter.diagnosticCount(.Z038));
+    var saw_now = false;
+    var saw_from_nanoseconds = false;
+    for (linter.diagnostics.items) |diagnostic| {
+        if (diagnostic.rule != .Z038) continue;
+        if (std.mem.eql(u8, diagnostic.context, "t2\x00Io.Timestamp")) saw_now = true;
+        if (std.mem.eql(u8, diagnostic.context, "t3\x00Io.Timestamp")) {
+            saw_from_nanoseconds = true;
+        }
+    }
+    try testing.expect(saw_now);
+    try testing.expect(saw_from_nanoseconds);
+}
+
+test "Z038: detect a std re-export alias on an annotated declaration" {
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const lib_path = try writeIoStdlib(&tmp_dir);
+    defer testing.allocator.free(lib_path);
+
+    const source =
+        \\const std = @import("std");
+        \\const Io = std.Io;
+        \\
+        \\pub fn example(io: Io) void {
+        \\    const t2: Io.Timestamp = Io.Timestamp.now(io, .awake);
+        \\    _ = t2;
+        \\}
+    ;
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, lib_path);
+    defer graph.deinit();
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+
+    var linter: Linter = .initWithSemantics(testing.allocator, source, path, &resolver, path, null);
+    defer linter.deinit();
+    linter.lint();
+
+    try testing.expectEqual(1, linter.diagnosticCount(.Z038));
+    for (linter.diagnostics.items) |diagnostic| {
+        if (diagnostic.rule != .Z038) continue;
+        try testing.expectEqualStrings("Io.Timestamp", diagnostic.context);
+        try testing.expectEqual(1, diagnostic.fixes.len);
+        try testing.expectEqualStrings(".", diagnostic.fixes[0].replacement);
+        try testing.expectEqualStrings(
+            "Io.Timestamp.",
+            source[diagnostic.fixes[0].start..diagnostic.fixes[0].end],
+        );
+        return;
+    }
+    return error.MissingDiagnostic;
+}
+
+test "Z038: fix a std re-export alias declaration" {
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const lib_path = try writeIoStdlib(&tmp_dir);
+    defer testing.allocator.free(lib_path);
+
+    const source =
+        \\const std = @import("std");
+        \\const Io = std.Io;
+        \\
+        \\pub fn example(io: Io) void {
+        \\    const t2 = Io.Timestamp.now(io, .awake);
+        \\    _ = t2;
+        \\}
+    ;
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, lib_path);
+    defer graph.deinit();
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+
+    var linter: Linter = .initWithSemantics(testing.allocator, source, path, &resolver, path, null);
+    defer linter.deinit();
+    linter.lint();
+
+    for (linter.diagnostics.items) |diagnostic| {
+        if (diagnostic.rule != .Z038) continue;
+        const fixed = try applyDiagnosticFixes(testing.allocator, source, diagnostic.fixes);
+        defer testing.allocator.free(fixed);
+        try testing.expectEqualStrings(
+            \\const std = @import("std");
+            \\const Io = std.Io;
+            \\
+            \\pub fn example(io: Io) void {
+            \\    const t2: Io.Timestamp = .now(io, .awake);
+            \\    _ = t2;
+            \\}
+        , fixed);
+        return;
+    }
+    return error.MissingDiagnostic;
 }
 
 test "Z038: detect a file-as-struct constructor" {
