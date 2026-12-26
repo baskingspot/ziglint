@@ -5,6 +5,16 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+### Fixed
+
+- Z011 reports deprecated const and type references, not only calls.
+  `std.debug.runtime_safety` in an initializer or condition now reports. The
+  compiler `@import("builtin")` module is no longer mistaken for the
+  deprecated `std.builtin` alias.
+- Z038 resolves std re-export aliases such as `const Io = std.Io;`.
+  `const t = Io.Timestamp.now(io, .awake)` now reports and fixes to
+  `const t: Io.Timestamp = .now(io, .awake)`.
+
 ## [0.13.2] - 2026-12-25
 
 ### Fixed
