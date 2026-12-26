@@ -323,7 +323,7 @@ pub fn lint(self: *Linter) void {
     }
 
     const checks_start = if (timer) |t| timerRead(self.io.?, t) else 0;
-    self.checkDeprecatedCalls();
+    self.checkDeprecations();
     self.checkUnusedImports();
     self.checkUnusedDecls();
     self.checkAliasUsage();
@@ -4582,13 +4582,14 @@ fn checkCallArgs(self: *Linter, node: Ast.Node.Index) void {
     }
 }
 
-/// Reports every deprecated call in the file.
+/// Reports every deprecated declaration reference in the file.
 ///
 /// Z011 sweeps the node table instead of the recursive `visitNode` walk. That
 /// walk stops at function signatures, container fields, and type-only
-/// positions, so `std.meta.Int()` in a return type or struct field would
-/// otherwise go unreported.
-fn checkDeprecatedCalls(self: *Linter) void {
+/// positions, so `std.meta.Int()` in a return type or struct field and
+/// `std.debug.runtime_safety` in an initializer would otherwise go
+/// unreported. Calls and plain const or type references are both checked.
+fn checkDeprecations(self: *Linter) void {
     if (!self.config.isRuleEnabled(.Z011)) return;
 
     const start = if (self.rule_timer != null and self.io != null) timerRead(
@@ -4600,6 +4601,12 @@ fn checkDeprecatedCalls(self: *Linter) void {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         switch (self.tree.nodeTag(node)) {
             .call_one, .call_one_comma, .call, .call_comma => self.checkDeprecatedCall(node),
+            .field_access => {
+                if (self.isStandaloneReference(node)) self.checkDeprecatedFieldAccess(node);
+            },
+            .identifier => {
+                if (self.isStandaloneReference(node)) self.checkDeprecatedIdentifier(node);
+            },
             else => {},
         }
     }
@@ -4607,6 +4614,194 @@ fn checkDeprecatedCalls(self: *Linter) void {
     if (self.rule_timer != null and self.io != null) {
         self.trackRuleTime(.Z011, timerRead(self.io.?, self.rule_timer.?) - start);
     }
+}
+
+/// A node the call or enclosing field-access check does not already cover.
+/// The callee of a call and the left side of a longer field-access chain
+/// belong to one expression; checking both would report it twice.
+fn isStandaloneReference(self: *Linter, node: Ast.Node.Index) bool {
+    const parent = self.parent_map[@backingInt(node)].unwrap() orelse return true;
+    switch (self.tree.nodeTag(parent)) {
+        .field_access => return false,
+        .call_one, .call_one_comma, .call, .call_comma => {
+            var buf: [1]Ast.Node.Index = undefined;
+            const call = self.tree.fullCall(&buf, parent) orelse return true;
+            return call.ast.fn_expr != node;
+        },
+        else => return true,
+    }
+}
+
+/// Reports a deprecated declaration named by a field access path, such as
+/// `std.debug.runtime_safety` or `OtherType.oldConst`.
+fn checkDeprecatedFieldAccess(self: *Linter, node: Ast.Node.Index) void {
+    const resolver = self.type_resolver orelse return;
+    const mod_path = self.module_path orelse return;
+
+    const data = self.tree.nodeData(node).node_and_token;
+    const name_token = data[1];
+    const field_name = self.tree.tokenSlice(name_token);
+    const std_path = stdAccessPath(resolver, mod_path, node);
+
+    if (resolver.findFieldAccessDecl(mod_path, node)) |decl| {
+        if (self.isAliasDeclarationInit(node, decl)) return;
+
+        // Name an import namespace in full (`std.fs.path`), matching the
+        // namespace diagnostic that call paths produce.
+        if (self.isNamespaceDecl(decl)) {
+            if (std_path) |path| {
+                const namespace = self.allocator.print("std.{s}", .{path}) catch return;
+                defer self.allocator.free(namespace);
+                if (self.checkDefDeprecation(decl, name_token, namespace)) return;
+            } else if (self.checkDefDeprecation(decl, name_token, field_name)) {
+                return;
+            }
+        } else if (self.checkDefDeprecation(decl, name_token, field_name)) {
+            return;
+        }
+    }
+
+    // The deprecation may live on an enclosing stdlib module instead of the
+    // referenced declaration, as with `std.fs.path.basename`.
+    if (std_path) |path| self.checkStdlibNamespaceDeprecation(path, name_token);
+}
+
+/// Reports a deprecated declaration named by a plain identifier, such as a
+/// same-module const or type or an alias to a stdlib declaration.
+fn checkDeprecatedIdentifier(self: *Linter, node: Ast.Node.Index) void {
+    const resolver = self.type_resolver orelse return;
+    const mod_path = self.module_path orelse return;
+
+    const name_token = self.tree.nodeMainToken(node);
+    const name = self.tree.tokenSlice(name_token);
+
+    var def = resolver.findModuleDecl(mod_path, name) orelse return;
+    var depth: u8 = 0;
+    while (depth < 8) : (depth += 1) {
+        if (self.isAliasDeclarationInit(node, def)) return;
+        if (self.checkDefDeprecation(def, name_token, name)) return;
+        def = self.aliasTarget(def) orelse return;
+    }
+}
+
+/// The declaration an alias's initializer names, for alias chains such as
+/// `const Alias = OldType;` or `const copy = std.mem.copyForwards;`.
+fn aliasTarget(self: *Linter, def: TypeResolver.MethodDef) ?TypeResolver.MethodDef {
+    const resolver = self.type_resolver orelse return null;
+    const mod = resolver.graph.getModule(def.module_path) orelse return null;
+    const tree = &mod.tree;
+    switch (tree.nodeTag(def.node)) {
+        .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {},
+        else => return null,
+    }
+    const var_decl = tree.fullVarDecl(def.node) orelse return null;
+    const init_node = var_decl.ast.init_node.unwrap() orelse return null;
+    return switch (tree.nodeTag(init_node)) {
+        .identifier => blk: {
+            const target = tree.tokenSlice(tree.nodeMainToken(init_node));
+            if (isLiteralName(target)) break :blk null;
+            break :blk resolver.findModuleDecl(def.module_path, target);
+        },
+        .field_access => resolver.findFieldAccessDecl(def.module_path, init_node),
+        else => null,
+    };
+}
+
+/// Full stdlib path of a field access (`debug.runtime_safety`), or null when
+/// the expression does not root at `std`.
+fn stdAccessPath(
+    resolver: *TypeResolver,
+    mod_path: []const u8,
+    node: Ast.Node.Index,
+) ?[]const u8 {
+    return switch (resolver.typeOf(mod_path, node)) {
+        .std_type => |s| if (s.path.len > 0) s.path else null,
+        else => null,
+    };
+}
+
+fn isNamespaceDecl(self: *Linter, def: TypeResolver.MethodDef) bool {
+    const resolver = self.type_resolver orelse return false;
+    const mod = resolver.graph.getModule(def.module_path) orelse return false;
+    const tree = &mod.tree;
+    switch (tree.nodeTag(def.node)) {
+        .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {},
+        else => return false,
+    }
+    const var_decl = tree.fullVarDecl(def.node) orelse return false;
+    const init_node = var_decl.ast.init_node.unwrap() orelse return false;
+    switch (tree.nodeTag(init_node)) {
+        .builtin_call_two, .builtin_call_two_comma => {},
+        else => return false,
+    }
+    return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(init_node)), "@import");
+}
+
+/// True when `node` is the initializer of a declaration alias such as
+/// `const copy = std.mem.copyForwards;`. The alias declaration itself is not
+/// a use; the call or type site through the alias reports instead. Local
+/// variables are uses instead: `const x = std.debug.runtime_safety;` reads
+/// the deprecated value where it stands.
+fn isAliasDeclarationInit(
+    self: *Linter,
+    node: Ast.Node.Index,
+    def: TypeResolver.MethodDef,
+) bool {
+    const parent = self.parent_map[@backingInt(node)].unwrap() orelse return false;
+    switch (self.tree.nodeTag(parent)) {
+        .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {},
+        else => return false,
+    }
+    if (!self.isContainerScopedDecl(parent)) return false;
+    const var_decl = self.tree.fullVarDecl(parent) orelse return false;
+    const init_node = var_decl.ast.init_node.unwrap() orelse return false;
+    if (init_node != node) return false;
+    return self.isDeferredSymbol(def);
+}
+
+/// True when the declaration names a function or type rather than a value.
+/// Aliasing such a symbol does not use it; its call or type site does.
+fn isDeferredSymbol(self: *Linter, def: TypeResolver.MethodDef) bool {
+    const resolver = self.type_resolver orelse return false;
+    const mod = resolver.graph.getModule(def.module_path) orelse return false;
+    const tree = &mod.tree;
+    switch (tree.nodeTag(def.node)) {
+        .fn_decl => return true,
+        .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {},
+        else => return false,
+    }
+    const var_decl = tree.fullVarDecl(def.node) orelse return false;
+    const init_node = var_decl.ast.init_node.unwrap() orelse return false;
+    return switch (tree.nodeTag(init_node)) {
+        .container_decl,
+        .container_decl_trailing,
+        .container_decl_two,
+        .container_decl_two_trailing,
+        .container_decl_arg,
+        .container_decl_arg_trailing,
+        .tagged_union,
+        .tagged_union_trailing,
+        .tagged_union_two,
+        .tagged_union_two_trailing,
+        .tagged_union_enum_tag,
+        .tagged_union_enum_tag_trailing,
+        .field_access,
+        => true,
+        .identifier => blk: {
+            const name = tree.tokenSlice(tree.nodeMainToken(init_node));
+            break :blk !isLiteralName(name);
+        },
+        .builtin_call_two, .builtin_call_two_comma => blk: {
+            const name = tree.tokenSlice(tree.nodeMainToken(init_node));
+            break :blk std.mem.eql(u8, name, "@import") or std.mem.eql(u8, name, "@This");
+        },
+        else => false,
+    };
+}
+
+fn isLiteralName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "true") or std.mem.eql(u8, name, "false") or
+        std.mem.eql(u8, name, "null") or std.mem.eql(u8, name, "undefined");
 }
 
 fn checkDeprecatedCall(self: *Linter, node: Ast.Node.Index) void {
@@ -7850,6 +8045,120 @@ test "Z011: detect deprecated stdlib namespace" {
     try testing.expectEqual(1, linter.diagnosticCount(.Z011));
 }
 
+test "Z011: detect deprecated const field access" {
+    // `std.debug.runtime_safety` is a deprecated const, not a call. The
+    // initializer and the `if` condition must each report once.
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    try tmp_dir.dir.createDirPath(testing.io, "lib/std");
+    try tmp_dir.dir.writeFile(testing.io, .{
+        .sub_path = "lib/std/std.zig",
+        .data = "pub const debug = @import(\"debug.zig\");\n",
+    });
+    try tmp_dir.dir.writeFile(testing.io, .{
+        .sub_path = "lib/std/debug.zig",
+        .data =
+        \\/// Deprecated in favor of `std.lang.Optimize.runtimeSafety`.
+        \\pub const runtime_safety = true;
+        ,
+    });
+
+    const source =
+        \\const std = @import("std");
+        \\
+        \\pub fn example() void {
+        \\    const runtime_safety = std.debug.runtime_safety;
+        \\    _ = runtime_safety;
+        \\    if (std.debug.runtime_safety) {}
+        \\}
+    ;
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+    const zig_lib_path = try tmp_dir.dir.realPathFileAlloc(testing.io, "lib", testing.allocator);
+    defer testing.allocator.free(zig_lib_path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, zig_lib_path);
+    defer graph.deinit();
+
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+
+    var linter: Linter = .initWithSemantics(testing.allocator, source, path, &resolver, path, null);
+    defer linter.deinit();
+    linter.lint();
+
+    try testing.expectEqual(2, linter.diagnosticCount(.Z011));
+}
+
+test "Z011: detect deprecated const and type references" {
+    try testing.expectEqual(3, try lintWithSemantics(.Z011,
+        \\/// Deprecated: use NEW instead
+        \\pub const OLD = 1;
+        \\/// Deprecated: use NewType instead
+        \\pub const OldType = struct {};
+        \\const Holder = struct {
+        \\    /// Deprecated: use newConst instead
+        \\    pub const oldConst = 2;
+        \\};
+        \\pub fn example() void {
+        \\    _ = OLD;
+        \\    const value: OldType = .{};
+        \\    _ = value;
+        \\    _ = Holder.oldConst;
+        \\}
+    ));
+}
+
+test "Z011: deprecated alias reports at its use, not its declaration" {
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    try tmp_dir.dir.createDirPath(testing.io, "lib/std");
+    try tmp_dir.dir.writeFile(testing.io, .{
+        .sub_path = "lib/std/std.zig",
+        .data = "pub const mem = @import(\"mem.zig\");\n",
+    });
+    try tmp_dir.dir.writeFile(testing.io, .{
+        .sub_path = "lib/std/mem.zig",
+        .data =
+        \\/// Deprecated: use overwrite instead
+        \\pub fn copyForwards(dest: []u8, source: []const u8) void {
+        \\    _ = dest;
+        \\    _ = source;
+        \\}
+        ,
+    });
+
+    const source =
+        \\const std = @import("std");
+        \\const copy = std.mem.copyForwards;
+        \\pub fn main() void {
+        \\    _ = copy;
+        \\}
+    ;
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+    const zig_lib_path = try tmp_dir.dir.realPathFileAlloc(testing.io, "lib", testing.allocator);
+    defer testing.allocator.free(zig_lib_path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, zig_lib_path);
+    defer graph.deinit();
+
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+
+    var linter: Linter = .initWithSemantics(testing.allocator, source, path, &resolver, path, null);
+    defer linter.deinit();
+    linter.lint();
+
+    try testing.expectEqual(1, linter.diagnosticCount(.Z011));
+}
+
 test "Z011: detect deprecated method on a parameter receiver" {
     // `b.lazyDependency(...)` in a build.zig: the receiver is a parameter
     // (`b: *std.Build`), which the resolver does not answer from the module
@@ -8261,8 +8570,6 @@ test "Z011: deprecated stdlib corpus - real Zig 0.15.2 deprecations" {
             \\}
             ,
             .expected_count = 1,
-            .skip = true,
-            .skip_reason = "const value, not a function call - requires different detection",
         },
         .{
             .name = "std.ArrayListAligned",
