@@ -323,6 +323,38 @@ Use `source.fixAll.ziglint` for the same path when you want all fixes without
 Z039. Do not request generic `source.organizeImports`; zls's organizer will
 answer too.
 
+# Use it from Zig
+
+A tool that adds its own checks can run ziglint's rules itself. Add the
+package with `zig fetch --save`, and import its module in `build.zig`:
+
+```zig
+const ziglint = b.dependency("ziglint", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("ziglint", ziglint.module("ziglint"));
+```
+
+`lint` takes the files to lint together and returns what the command would
+report for them:
+
+```zig
+const found = try ziglint.lint(gpa, arena, io, &.{
+    .{ .path = "src/main.zig" },
+    .{ .path = "src/root.zig" },
+}, .{
+    .rules = .{ .Z024 = .{ .max_length = 100 } },
+    .zig_lib_path = zig_lib_path,
+});
+for (found) |d| std.debug.print("{s}:{d}: {s}\n", .{ d.path, d.line, d.message });
+```
+
+Give a file a `source` to lint a buffer instead of what is on disk. Without
+`zig_lib_path`, the `lib_dir` that `zig env` prints, rules that need `std`'s
+types find less. `lint` does not read `.ziglint.zon`: `ziglint.Rule.Config` is
+the type of its `rules` field, for a tool that keeps its settings elsewhere.
+
+You cannot add a rule to ziglint this way. Run your own checks next to it, and
+report both.
+
 # Limits
 
 - Not every rule has a fix. A finding always names the line and the rule.

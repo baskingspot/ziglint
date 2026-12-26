@@ -18,7 +18,7 @@ const lsp_server = @import("lsp.zig");
 const ModuleGraph = @import("ModuleGraph.zig");
 const rule_docs = @import("rule_docs.zig");
 const rules = @import("rules.zig");
-const TypeResolver = @import("TypeResolver.zig");
+const Session = @import("Session.zig");
 const zig_env = @import("zig_env.zig");
 
 pub const version = build_options.version;
@@ -420,37 +420,10 @@ fn lintDirectory(
 
     const timer = timerStart(io, config.verbose);
 
-    // Build module graph once using first file as root, then add all others
     const graph_start = if (timer) |t| timerRead(io, t) else 0;
-    var graph = ModuleGraph.initEnv(
-        allocator,
-        io,
-        files.items[0],
-        zig_lib_path,
-        config.environ_map,
-    ) catch {
-        // Fall back to per-file linting without semantics
-        if (config.verbose) {
-            try writer.print(
-                "{s}│ module graph failed, using simple linting{s}\n",
-                .{ dim, reset },
-            );
-        }
-        var total: usize = 0;
-        for (files.items) |file_path| {
-            total += try lintFileSimple(
-                allocator,
-                io,
-                file_path,
-                config,
-                use_color,
-                project_root,
-                writer,
-            );
-        }
-        return total;
-    };
-    defer graph.deinit();
+    var session: Session = .init(allocator, io, zig_lib_path, config.environ_map);
+    defer session.deinit();
+    for (files.items) |file_path| session.load(file_path);
 
     if (config.verbose and timer != null) {
         const elapsed = timerRead(io, timer.?) - graph_start;
@@ -460,46 +433,13 @@ fn lintDirectory(
         );
     }
 
-    // Add remaining files to the graph
-    const add_start = if (timer) |t| timerRead(io, t) else 0;
-    for (files.items[1..]) |file_path| {
-        graph.addModulePublic(file_path);
-    }
-
-    if (config.verbose and timer != null and files.items.len > 1) {
-        const elapsed = timerRead(io, timer.?) - add_start;
-        try writer.print(
-            "{s}│ add files:     {s}{d:>7.2}ms{s} ({d} files)\n",
-            .{
-                dim,
-                cyan,
-                @as(f64, @floatFromInt(elapsed)) / 1_000_000.0,
-                reset,
-                files.items.len - 1,
-            },
-        );
-    }
-
-    const resolver_start = if (timer) |t| timerRead(io, t) else 0;
-    var resolver: TypeResolver = .init(allocator, &graph);
-    defer resolver.deinit();
-
-    if (config.verbose and timer != null) {
-        const elapsed = timerRead(io, timer.?) - resolver_start;
-        try writer.print(
-            "{s}│ type resolver: {s}{d:>7.2}ms{s}\n",
-            .{ dim, cyan, @as(f64, @floatFromInt(elapsed)) / 1_000_000.0, reset },
-        );
-    }
-
     var total: usize = 0;
     for (files.items) |file_path| {
-        total += try lintFileWithGraph(
+        total += try lintFileInSession(
             allocator,
             io,
             file_path,
-            &graph,
-            &resolver,
+            &session,
             config,
             use_color,
             project_root,
@@ -584,10 +524,9 @@ fn lintFile(
     }
 
     const graph_start = if (timer) |t| timerRead(io, t) else 0;
-    var graph = ModuleGraph.initEnv(allocator, io, path, zig_lib_path, config.environ_map) catch {
-        return lintFileSimple(allocator, io, path, config, use_color, project_root, writer);
-    };
-    defer graph.deinit();
+    var session: Session = .init(allocator, io, zig_lib_path, config.environ_map);
+    defer session.deinit();
+    session.load(path);
 
     if (config.verbose and timer != null) {
         const elapsed = timerRead(io, timer.?) - graph_start;
@@ -597,24 +536,11 @@ fn lintFile(
         );
     }
 
-    const resolver_start = if (timer) |t| timerRead(io, t) else 0;
-    var resolver: TypeResolver = .init(allocator, &graph);
-    defer resolver.deinit();
-
-    if (config.verbose and timer != null) {
-        const elapsed = timerRead(io, timer.?) - resolver_start;
-        try writer.print(
-            "{s}│ type resolver: {s}{d:>7.2}ms{s}\n",
-            .{ dim, cyan, @as(f64, @floatFromInt(elapsed)) / 1_000_000.0, reset },
-        );
-    }
-
-    const result = try lintFileWithGraph(
+    const result = try lintFileInSession(
         allocator,
         io,
         path,
-        &graph,
-        &resolver,
+        &session,
         config,
         use_color,
         project_root,
@@ -661,18 +587,17 @@ fn lintFileSimple(
     return writeDiagnostics(linter.diagnostics.items, config, use_color, project_root, writer);
 }
 
-fn lintFileWithGraph(
+fn lintFileInSession(
     allocator: Allocator,
     io: Io,
     path: []const u8,
-    graph: *ModuleGraph,
-    resolver: *TypeResolver,
+    session: *Session,
     config: *const Config,
     use_color: bool,
     project_root: ?[]const u8,
     writer: *Io.Writer,
 ) !usize {
-    const mod = graph.getModule(path) orelse {
+    var linter = session.linter(path, &config.file_config) orelse {
         return lintFileSimple(allocator, io, path, config, use_color, project_root, writer);
     };
 
@@ -680,14 +605,6 @@ fn lintFileWithGraph(
     const cyan = if (use_color) "\x1b[36m" else "";
     const reset = if (use_color) "\x1b[0m" else "";
 
-    var linter: Linter = .initWithSemantics(
-        allocator,
-        mod.source,
-        mod.path,
-        resolver,
-        mod.path,
-        &config.file_config,
-    );
     defer linter.deinit();
 
     linter.io = io;

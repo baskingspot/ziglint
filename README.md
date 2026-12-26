@@ -16,6 +16,7 @@ It ships as one static binary with no C dependencies, runs on the Zig tree you p
 - [Rules](https://baskingspot.dev/ziglint/#rules): what the 39 checks cover, and how `--only` and `--ignore` pick one. The [rule reference](https://baskingspot.dev/ziglint/rules/) has the note for each.
 - [Inline ignores](https://baskingspot.dev/ziglint/#inline-ignores): `// ziglint-ignore: Z001` silences one rule on one line, so a deliberate exception costs one line of prose.
 - [Reading a rule](https://baskingspot.dev/ziglint/#reading-a-rule): `ziglint --explain Z024` prints the note in the terminal, and `--list-rules` prints every code and title.
+- [Zig module](https://baskingspot.dev/ziglint/#use-it-from-zig): `@import("ziglint").lint` runs the rules in your own tool and returns the findings.
 - [Language server](https://baskingspot.dev/ziglint/#language-server): experimental `ziglint lsp` publishes diagnostics and fixes beside zls, with Zed and Neovim setup.
 
 Not implemented:

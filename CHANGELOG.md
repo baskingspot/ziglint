@@ -5,6 +5,17 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+### Added
+
+- ziglint is a Zig module. `@import("ziglint").lint` runs the rules on the
+  files you give it and returns the diagnostics, with their fixes. It does not
+  print or read `.ziglint.zon`.
+
+### Changed
+
+- `--verbose` prints one module graph time per directory, and no longer prints
+  a type resolver time.
+
 ### Fixed
 
 - Z011 reports deprecated const and type references, not only calls.

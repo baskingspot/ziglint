@@ -17,6 +17,14 @@ pub fn build(b: *std.Build) void {
     const cli = b.dependency("cli", .{ .target = target, .optimize = optimize });
     const lsp_kit = b.dependency("lsp_kit", .{ .target = target, .optimize = optimize });
 
+    // The library, for a program that runs the rules itself.
+    const lib_mod = b.addModule("ziglint", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "stdx", .module = stdx.module("stdx") }},
+    });
+
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -64,16 +72,24 @@ pub fn build(b: *std.Build) void {
     });
     test_mod.addOptions("build_options", options);
     const testingx_dep = b.dependencyLazy("testingx", .{ .target = target }) catch null;
-    const exe_tests = b.addTest(.{
-        .root_module = test_mod,
-        .test_runner = if (testingx_dep) |dep|
-            .{ .path = dep.path("src/runner.zig"), .mode = .simple }
-        else
-            null,
-    });
+    const runner: ?std.Build.Step.Compile.TestRunner = if (testingx_dep) |dep|
+        .{ .path = dep.path("src/runner.zig"), .mode = .simple }
+    else
+        null;
+    const exe_tests = b.addTest(.{ .root_module = test_mod, .test_runner = runner });
     const run_tests = b.addRunArtifact(exe_tests);
     run_tests.addPassthruArgs();
     test_step.dependOn(&run_tests.step);
+
+    // Builds the library as a consumer does, without the command's imports.
+    // The filter leaves out the tests that `exe_tests` runs already. No
+    // passthrough: the runner fails on a `--filter` that matches nothing.
+    const lib_tests = b.addTest(.{
+        .root_module = lib_mod,
+        .test_runner = runner,
+        .filters = &.{"root.test."},
+    });
+    test_step.dependOn(&b.addRunArtifact(lib_tests).step);
 
     const fmt_check = b.addFmt(.{
         .paths = b.pathList(&.{ "src", "build.zig", "build.zig.zon", "site.zig" }),

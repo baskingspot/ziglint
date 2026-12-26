@@ -117,6 +117,7 @@ pub fn setModuleSource(
     );
     defer self.allocator.free(canonical);
     const mod = self.modules.get(canonical) orelse return error.UnknownModule;
+    if (std.mem.eql(u8, mod.source, source)) return;
 
     const owned = try self.allocator.dupeSentinel(u8, source, 0);
     errdefer self.allocator.free(owned);
@@ -129,6 +130,7 @@ pub fn setModuleSource(
     self.allocator.free(mod.source);
     mod.source = owned;
     mod.tree = tree;
+    try self.addImports(mod);
 }
 
 fn addModule(self: *ModuleGraph, path: []const u8) !void {
@@ -184,8 +186,12 @@ fn addModule(self: *ModuleGraph, path: []const u8) !void {
     };
     try self.modules.put(self.allocator, canonical, mod);
 
-    // Recursively add imported modules
-    const imports = try self.extractImports(&tree, canonical);
+    try self.addImports(mod);
+}
+
+/// Recursively add the modules that `mod` imports.
+fn addImports(self: *ModuleGraph, mod: *const Module) Allocator.Error!void {
+    const imports = try self.extractImports(&mod.tree, mod.path);
     defer self.allocator.free(imports);
 
     for (imports) |import_path| {
