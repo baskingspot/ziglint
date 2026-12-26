@@ -8093,6 +8093,47 @@ test "Z011: detect deprecated const field access" {
     try testing.expectEqual(2, linter.diagnosticCount(.Z011));
 }
 
+test "Z011: ignore the compiler builtin import" {
+    // `@import("builtin")` is the compiler module, not the deprecated
+    // `std.builtin` alias. Its fields must not report as std.builtin.
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    try tmp_dir.dir.createDirPath(testing.io, "lib/std");
+    try tmp_dir.dir.writeFile(testing.io, .{
+        .sub_path = "lib/std/std.zig",
+        .data =
+        \\/// Deprecated; use `lang`.
+        \\pub const builtin = struct {};
+        ,
+    });
+
+    const source =
+        \\const builtin = @import("builtin");
+        \\pub fn example() void {
+        \\    if (builtin.mode == .debug) {}
+        \\}
+    ;
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+    const zig_lib_path = try tmp_dir.dir.realPathFileAlloc(testing.io, "lib", testing.allocator);
+    defer testing.allocator.free(zig_lib_path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, zig_lib_path);
+    defer graph.deinit();
+
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+
+    var linter: Linter = .initWithSemantics(testing.allocator, source, path, &resolver, path, null);
+    defer linter.deinit();
+    linter.lint();
+
+    try testing.expectEqual(0, linter.diagnosticCount(.Z011));
+}
+
 test "Z011: detect deprecated const and type references" {
     try testing.expectEqual(3, try lintWithSemantics(.Z011,
         \\/// Deprecated: use NEW instead
