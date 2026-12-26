@@ -1152,6 +1152,7 @@ fn resolveFieldAccess(
             // root such as `Io` in `Io.Timestamp` is joined by its resolved
             // std path rather than its source name.
             const full_path = self.buildStdTypePath(tree, node, module_path);
+            if (full_path.len == 0) return .unknown;
             return .{ .std_type = .{ .path = full_path } };
         },
         .user_type => |u| {
@@ -1247,6 +1248,11 @@ fn buildStdTypePath(
     }
     if (count == 0) return "";
 
+    // The compiler `@import("builtin")` module is not part of the `std`
+    // namespace. Treating its path as a std path conflates `builtin.mode`
+    // with the deprecated `std.builtin` alias.
+    if (self.isBuiltinImportRoot(current, module_path)) return "";
+
     // A root named `std` or bound directly to `@import("std")` has no prefix;
     // any other root must resolve to a std type, and contributes its path.
     var base: []const u8 = "";
@@ -1305,6 +1311,46 @@ fn joinStdTypePath(
         return null;
     };
     return path;
+}
+
+/// True when `node` is the compiler builtin module import, directly or
+/// through a root declaration alias.
+fn isBuiltinImportRoot(
+    self: *TypeResolver,
+    node: Ast.Node.Index,
+    module_path: []const u8,
+) bool {
+    const mod = self.graph.getModule(module_path) orelse return false;
+    const mod_tree = &mod.tree;
+    var current = node;
+    var depth: u8 = 0;
+    while (depth < 4) : (depth += 1) {
+        if (isBuiltinImportCall(mod_tree, current)) return true;
+        if (mod_tree.nodeTag(current) != .identifier) return false;
+        const name = mod_tree.tokenSlice(mod_tree.nodeMainToken(current));
+        var next: ?Ast.Node.Index = null;
+        for (mod_tree.rootDecls()) |decl_node| {
+            const tag = mod_tree.nodeTag(decl_node);
+            if (tag != .simple_var_decl and tag != .aligned_var_decl and
+                tag != .local_var_decl and tag != .global_var_decl) continue;
+            const var_decl = mod_tree.fullVarDecl(decl_node) orelse continue;
+            if (!std.mem.eql(u8, mod_tree.tokenSlice(var_decl.ast.mut_token + 1), name)) continue;
+            next = var_decl.ast.init_node.unwrap();
+            break;
+        }
+        current = next orelse return false;
+    }
+    return false;
+}
+
+fn isBuiltinImportCall(tree: *const Ast, node: Ast.Node.Index) bool {
+    const tag = tree.nodeTag(node);
+    if (tag != .builtin_call_two and tag != .builtin_call_two_comma) return false;
+    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return false;
+    var buf: [2]Ast.Node.Index = undefined;
+    const params = tree.builtinCallParams(&buf, node) orelse return false;
+    if (params.len == 0) return false;
+    return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(params[0])), "\"builtin\"");
 }
 
 /// Checks if an identifier is bound to @import("std").
@@ -2980,6 +3026,36 @@ test "resolve nested field access on aliased std import" {
     const type_info = resolver.typeOf(path, root_decls[1]);
     try testing.expect(type_info == .std_type);
     try testing.expectEqualStrings("fs.File", type_info.std_type.path);
+}
+
+test "resolve field access on builtin import is unknown" {
+    const source =
+        \\const builtin = @import("builtin");
+        \\const direct = @import("builtin").mode;
+        \\const aliased = builtin.mode;
+    ;
+
+    var tree: Ast = try .parse(testing.allocator, source, .{});
+    defer tree.deinit(testing.allocator);
+
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+
+    const root_decls = tree.rootDecls();
+    try testing.expect(root_decls.len >= 3);
+
+    try testing.expect(resolver.typeOf(path, root_decls[1]) == .unknown);
+    try testing.expect(resolver.typeOf(path, root_decls[2]) == .unknown);
 }
 
 test "resolve string literal" {
