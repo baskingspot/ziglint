@@ -325,7 +325,8 @@ answer too.
 # Use it from Zig
 
 A tool that adds its own checks can run ziglint's rules itself. Add the
-package with `zig fetch --save`, and import its module in `build.zig`:
+package with `zig fetch --save https://baskingspot.dev/ziglint/v0.13.2.tar.gz`,
+and import its module in `build.zig`:
 
 ```zig
 const ziglint = b.dependency("ziglint", .{ .target = target, .optimize = optimize });
