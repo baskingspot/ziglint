@@ -13,9 +13,8 @@ and each with a note that says why the rule exists.
 - [Rules](#rules): what the 39 checks cover, and how to turn one off. The [rule reference](rules/) has the note for each.
 - [Inline ignores](#inline-ignores): one comment silences one rule on one line, so a deliberate exception costs one line of prose.
 - [Reading a rule](#reading-a-rule): `ziglint --explain Z024` prints the note in the terminal, and `--list-rules` prints every code and title.
-- [Fix it](#fix-it): `--fix` applies the mechanical edits and re-checks what is left.
-- [Formatter](#formatter): `ziglint fmt --stdin` sorts imports and then runs `zig fmt`, for editor save.
 - [Language server](#language-server): experimental `ziglint lsp` publishes diagnostics and fixes beside zls, with Zed and Neovim setup.
+- [Use it from Zig](#use-it-from-zig): `@import("ziglint").lint` runs the rules in your own tool and returns the findings.
 - [Limits](#limits): a fix for some rules and not others, and nothing a parse cannot see.
 
 # Getting started

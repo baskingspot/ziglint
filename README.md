@@ -16,15 +16,15 @@ It ships as one static binary with no C dependencies, runs on the Zig tree you p
 - [Rules](https://baskingspot.dev/ziglint/#rules): what the 39 checks cover, and how `--only` and `--ignore` pick one. The [rule reference](https://baskingspot.dev/ziglint/rules/) has the note for each.
 - [Inline ignores](https://baskingspot.dev/ziglint/#inline-ignores): `// ziglint-ignore: Z001` silences one rule on one line, so a deliberate exception costs one line of prose.
 - [Reading a rule](https://baskingspot.dev/ziglint/#reading-a-rule): `ziglint --explain Z024` prints the note in the terminal, and `--list-rules` prints every code and title.
-- [Zig module](https://baskingspot.dev/ziglint/#use-it-from-zig): `@import("ziglint").lint` runs the rules in your own tool and returns the findings.
 - [Language server](https://baskingspot.dev/ziglint/#language-server): experimental `ziglint lsp` publishes diagnostics and fixes beside zls, with Zed and Neovim setup.
+- [Use it from Zig](https://baskingspot.dev/ziglint/#use-it-from-zig): `@import("ziglint").lint` runs the rules in your own tool and returns the findings.
 
 Not implemented:
 
 - An autofix for every rule. `--fix` covers the ones whose edit is mechanical; the rest name the line and leave the edit to you.
 - A layout engine. `zig fmt` owns layout; `ziglint fmt` sorts imports and then runs `zig fmt`.
 - A rule over what a parse cannot see: a name built at comptime, a type that exists only after instantiation, or a generated file.
-- A stable language server. `ziglint lsp` is experimental; see [Language server](https://baskingspot.dev/ziglint/#language-server).
+- A stable language server. `ziglint lsp` is experimental.
 
 ## Install
 
@@ -55,46 +55,6 @@ From source:
 ```sh
 zig build install -Doptimize=fast --prefix $HOME/.local
 ```
-
-## Formatter
-
-`ziglint fmt` is the formatting command: it applies Z039, then runs the
-project's `zig fmt`. With no paths it uses the paths in `.ziglint.zon`, or the
-current directory when there is no config. It formats `.zig` and `.zon`, writes
-the files, and applies Z039 only to the lint paths. Pass paths to format files
-outside that set; they get layout without import sorting.
-`ziglint fmt --check` lists the files that would change and exits 1.
-`ziglint fmt --stdin` is the editor form: it reads the buffer and writes the
-result. It never adds or removes an import.
-
-In a repo, `just fmt` is `ziglint fmt`, and `just lint` is `ziglint` plus
-`ziglint fmt --check`. The 1.0 config adds a separate format scope so a repo can
-format generated or vendored files without linting them.
-
-```json
-{
-  "languages": {
-    "Zig": {
-      "formatter": {
-        "external": { "command": "ziglint", "arguments": ["fmt", "--stdin"] }
-      },
-      "format_on_save": "on"
-    }
-  }
-}
-```
-
-Do not put generic `source.organizeImports` in `code_actions_on_format`;
-zls's order differs. The language server exposes
-`source.organizeImports.ziglint` for that.
-
-## Language server (experimental)
-
-`ziglint lsp` speaks LSP over stdio. It publishes diagnostics, quick fixes,
-fix-all, and organize imports; zls keeps formatting and navigation. The
-[guide](https://baskingspot.dev/ziglint/#language-server) has the Zed and
-Neovim setup. The Zed extension source is in `editors/zed`; build it with
-`just zed-build`.
 
 ## Documentation
 
