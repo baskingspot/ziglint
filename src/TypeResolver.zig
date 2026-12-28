@@ -1555,6 +1555,11 @@ fn resolveBuiltinCall(
             // Std modules load on demand; user imports are already loaded.
             self.graph.addModulePublic(joined);
             if (self.graph.getModule(joined)) |mod| {
+                // std's own modules import the root as "std.zig". Preserve
+                // the std path instead of turning it into a user module.
+                if (self.isStdRootModule(mod.path)) {
+                    return .{ .std_type = .{ .path = "" } };
+                }
                 return .{ .user_type = .{
                     .module_path = mod.path,
                     .name = import_str,
@@ -1960,6 +1965,11 @@ fn stdRootScope(self: *TypeResolver) ?StdScope {
     self.graph.addModulePublic(std_path);
     const mod = self.graph.getModule(std_path) orelse return null;
     return .{ .module_path = mod.path };
+}
+
+fn isStdRootModule(self: *TypeResolver, module_path: []const u8) bool {
+    const root = self.stdRootScope() orelse return false;
+    return std.mem.eql(u8, module_path, root.module_path);
 }
 
 fn descendStdScope(self: *TypeResolver, scope: StdScope, name: []const u8) ?StdScope {

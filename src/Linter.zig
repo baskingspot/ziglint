@@ -4914,6 +4914,7 @@ fn checkCallArgs(self: *Linter, node: Ast.Node.Index) void {
 /// member names. Comments and strings get a narrower textual pass below.
 fn checkLegacyOptimizeModes(self: *Linter) void {
     if (!self.config.isRuleEnabled(.Z041)) return;
+    if (!self.legacyOptimizeStdSupported()) return;
 
     for (0..self.tree.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
@@ -4927,6 +4928,23 @@ fn checkLegacyOptimizeModes(self: *Linter) void {
     self.checkLegacyOptimizeText();
 }
 
+/// The first optimize enum the std source resolves decides for the whole
+/// file. Null means no std source or no such enum, not evidence of 0.16.
+fn legacyOptimizeStdSupported(self: *Linter) bool {
+    const resolver = self.type_resolver orelse return true;
+    const optimize_paths = [_][]const u8{
+        "lang.Optimize",
+        "builtin.Optimize",
+        "lang.OptimizeMode",
+        "builtin.OptimizeMode",
+    };
+    for (optimize_paths) |path| {
+        const info: TypeResolver.TypeInfo = .{ .std_type = .{ .path = path } };
+        if (resolver.stdTypeHasField(info, "fast")) |has_fast| return has_fast;
+    }
+    return true;
+}
+
 fn checkLegacyOptimizeEnumLiteral(self: *Linter, node: Ast.Node.Index) void {
     const token = self.tree.nodeMainToken(node);
     const name = self.tree.tokenSlice(token);
@@ -4935,7 +4953,7 @@ fn checkLegacyOptimizeEnumLiteral(self: *Linter, node: Ast.Node.Index) void {
         if (!self.isZonOptimizeValue(node)) return;
     } else {
         const expected = self.expectedValueType(node) orelse return;
-        if (!self.isLegacyOptimizeType(expected)) return;
+        if (!isLegacyOptimizeType(expected)) return;
     }
 
     self.report(self.tree.tokenLocation(0, token), .Z041, name);
@@ -4957,14 +4975,13 @@ fn checkLegacyOptimizeFieldAccess(self: *Linter, node: Ast.Node.Index) void {
     const data = self.tree.nodeData(node).node_and_token;
     const name = self.tree.tokenSlice(data[1]);
     _ = rules.legacyOptimizeModeReplacement(name) orelse return;
-    if (!self.isLegacyOptimizeType(resolver.typeOf(mod_path, data[0]))) return;
+    if (!isLegacyOptimizeType(resolver.typeOf(mod_path, data[0]))) return;
 
     self.report(self.tree.tokenLocation(0, data[1]), .Z041, name);
 }
 
-fn isLegacyOptimizeType(self: *Linter, info: TypeResolver.TypeInfo) bool {
-    const unwrapped = unwrapTargetType(info);
-    const path = switch (unwrapped) {
+fn isLegacyOptimizeType(info: TypeResolver.TypeInfo) bool {
+    const path = switch (unwrapTargetType(info)) {
         .std_type => |s| s.path,
         else => return false,
     };
@@ -4974,21 +4991,10 @@ fn isLegacyOptimizeType(self: *Linter, info: TypeResolver.TypeInfo) bool {
         "builtin.Optimize",
         "builtin.OptimizeMode",
     };
-    const is_optimize = for (optimize_paths) |optimize_path| {
-        if (std.mem.eql(u8, path, optimize_path)) break true;
-    } else false;
-    if (!is_optimize) return false;
-
-    // A 0.16 std has only the capitalized tags. Without std source, retain
-    // the path-only answer; the CLI normally has the source and checks it.
-    const resolver = self.type_resolver orelse return false;
-    const lowercase_names = [_][]const u8{ "debug", "safe", "fast", "small" };
-    for (lowercase_names) |name| {
-        if (resolver.stdTypeHasField(unwrapped, name)) |has_field| {
-            if (!has_field) return false;
-        }
+    for (optimize_paths) |optimize_path| {
+        if (std.mem.eql(u8, path, optimize_path)) return true;
     }
-    return true;
+    return false;
 }
 
 /// Scans only comments and string literals. Code goes through the AST above,
@@ -8090,7 +8096,7 @@ fn writeOptimizeStdlib(tmp_dir: *testing.TmpDir, modern: bool) ![:0]u8 {
     try tmp_dir.dir.writeFile(testing.io, .{
         .sub_path = "lib/std/Build.zig",
         .data =
-        \\const std = @import("std");
+        \\const std = @import("std.zig");
         \\pub const Module = @import("Build/Module.zig");
         \\pub const StandardOptimizeOptionOptions = struct {
         \\    preferred_optimize_mode: ?std.builtin.Optimize = null,
@@ -8129,13 +8135,21 @@ fn writeOptimizeStdlib(tmp_dir: *testing.TmpDir, modern: bool) ![:0]u8 {
 }
 
 fn lintWithOptimizeStdlib(source: [:0]const u8, modern: bool) !usize {
+    return lintWithOptimizeStdlibFile(source, modern, "test.zig");
+}
+
+fn lintWithOptimizeStdlibFile(
+    source: [:0]const u8,
+    modern: bool,
+    filename: []const u8,
+) !usize {
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
     const lib_path = try writeOptimizeStdlib(&tmp_dir, modern);
     defer testing.allocator.free(lib_path);
 
-    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
-    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = filename, .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, filename, testing.allocator);
     defer testing.allocator.free(path);
     var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, lib_path);
     defer graph.deinit();
@@ -8255,10 +8269,26 @@ test "Z041: resolve standard optimize options but not anytype" {
 
 test "Z041: do not recommend lowercase names with a 0.16 std" {
     try testing.expectEqual(0, try lintWithOptimizeStdlib(
+        \\// zig build -Doptimize=ReleaseFast
         \\const std = @import("std");
+        \\const builtin = @import("builtin");
         \\pub const a: std.lang.OptimizeMode = .ReleaseFast;
         \\pub const b = std.lang.OptimizeMode.ReleaseSafe;
+        \\pub const text = "ReleaseSmall";
+        \\fn f() void {
+        \\    switch (builtin.mode) {
+        \\        .Debug, .ReleaseSafe => {},
+        \\        else => {},
+        \\    }
+        \\}
     , false));
+}
+
+test "Z041: ignore zon with a 0.16 std" {
+    try testing.expectEqual(0, try lintWithOptimizeStdlibFile(
+        \\// zig build -Doptimize=ReleaseFast
+        \\.{ .optimize = .ReleaseFast }
+    , false, "build.zig.zon"));
 }
 
 test "Z041: scan zon optimize fields" {
