@@ -15,6 +15,7 @@ and each with a note that says why the rule exists.
 - [Reading a rule](#reading-a-rule): `ziglint --explain Z024` prints the note in the terminal, and `--list-rules` prints every code and title.
 - [Language server](#language-server): experimental `ziglint lsp` publishes diagnostics and fixes beside zls, with Zed and Neovim setup.
 - [Use it from Zig](#use-it-from-zig): `@import("ziglint").lint` runs the rules in your own tool and returns the findings.
+- [Machine-readable output](#machine-readable-output): `--format=json` prints one JSON object per finding on stdout, for a tool that merges its own checks.
 - [Limits](#limits): a fix for some rules and not others, and nothing a parse cannot see.
 
 # Getting started
@@ -73,6 +74,9 @@ otherwise, so a CI job is one line. Pass paths to override the config:
 ```sh
 ziglint src build.zig
 ```
+
+`--format=json` emits the findings as JSON objects on stdout instead; see
+[Machine-readable output](#machine-readable-output).
 
 Directory walks skip hidden paths, `zig-cache`, `zig-out`, and `zig-pkg`, and
 paths matched by the root `.gitignore`.
@@ -356,6 +360,32 @@ the type of its `rules` field, for a tool that keeps its settings elsewhere.
 
 You cannot add a rule to ziglint this way. Run your own checks next to it, and
 report both.
+
+# Machine-readable output
+
+`ziglint --format=json` prints one JSON object per finding on stdout:
+
+```console
+$ ziglint --format=json src
+{"code":"Z001","path":"src/main.zig","line":42,"column":8,"message":"function 'BadName' should be camelCase"}
+```
+
+The five keys are `code`, `path`, `line`, `column`, and `message`. They are the
+stable shape of the format: a minor release can add keys, and a rename or
+removal waits for a major release. `path` is the path as the text output
+prints it, relative to the project root when one is found. Within a file,
+findings are ordered by line, then column. A clean run prints nothing.
+
+The exit status is the same as the text output: 1 when a finding exists or an
+input cannot be examined, and 0 otherwise. Errors and `--verbose` timings stay
+on stderr, so stdout is only the JSON lines.
+
+The flags compose as they do for text output. `--only`, `--ignore`, inline
+ignores, and `.ziglint.zon` decide which findings appear. `--fix` applies the
+fixes first and prints whatever remains. `--zig-lib-path` changes which types
+resolve. A tool that merges its own checks can run `ziglint --format=json src`,
+parse one object per line, add its own findings, and exit nonzero when either
+side finds something.
 
 # Limits
 

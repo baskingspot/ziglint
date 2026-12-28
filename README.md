@@ -9,7 +9,7 @@ Opinionated linting to keep your agent in check.
 
 A compiler does not care that a function is named `MyBadName`, that an import is unused, or that a materialized type hides a private one. An agent learns the same way, from the error it gets, and there is no error to get. ziglint reads the AST that `std.zig.Ast` gives it and reports the 41 things the house style says are wrong, each with a note that says why.
 
-It ships as one static binary with no C dependencies, runs on the Zig tree you point it at, and prints one line per finding: `Z024: src/Linter.zig:31: line exceeds 120 bytes (252 bytes)`. `--fix` applies the edits the fixers know and re-checks what is left.
+It ships as one static binary with no C dependencies, runs on the Zig tree you point it at, and prints one line per finding: `Z024: src/Linter.zig:31: line exceeds 120 bytes (252 bytes)`. `--format=json` prints one JSON object per finding instead. `--fix` applies the edits the fixers know and re-checks what is left.
 
 ## What is in it
 
@@ -18,6 +18,7 @@ It ships as one static binary with no C dependencies, runs on the Zig tree you p
 - [Reading a rule](https://baskingspot.dev/ziglint/#reading-a-rule): `ziglint --explain Z024` prints the note in the terminal, and `--list-rules` prints every code and title.
 - [Language server](https://baskingspot.dev/ziglint/#language-server): experimental `ziglint lsp` publishes diagnostics and fixes beside zls, with Zed and Neovim setup.
 - [Use it from Zig](https://baskingspot.dev/ziglint/#use-it-from-zig): `@import("ziglint").lint` runs the rules in your own tool and returns the findings.
+- [Machine-readable output](https://baskingspot.dev/ziglint/#machine-readable-output): `--format=json` prints one JSON object per finding on stdout with `code`, `path`, `line`, `column`, and `message`.
 
 Not implemented:
 

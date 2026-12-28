@@ -12,6 +12,12 @@ Changes a user of ziglint notices, newest first, in the
   frees, or `arena` for arena-backed lifetimes. It flags the generic names
   `allocator` and `alloc` and is disabled by default. Enable it with
   `.Z042 = .{ .enabled = true }` in `.ziglint.zon`.
+- `ziglint --format=json` prints one JSON object per finding on stdout with
+  `code`, `path`, `line`, `column`, and `message` keys. These five keys are
+  the stable shape: new keys can arrive in a minor release, and renames or
+  removals wait for a major release. A clean run prints nothing and exits 0;
+  findings or an unreadable input exit 1. Errors and `--verbose` output stay
+  on stderr.
 - Z041 reports the deprecated capitalized optimize mode names in `.zig` and
   `.zon` code, comments, and string literals. Code uses the resolved optimize
   type, so another enum's `.Debug` or `.ReleaseFast` does not report. The rule

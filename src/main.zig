@@ -23,9 +23,18 @@ const zig_env = @import("zig_env.zig");
 
 pub const version = build_options.version;
 
+/// Output format for lint findings.
+pub const OutputFormat = enum { text, json };
+
 // ast-grep-ignore: public-struct-field-default -- an options bag; the default is no flags
 pub const Config = struct {
     zig_lib_path: ?[]const u8 = null,
+    /// `--format`: text is one line per finding; json is one object per
+    /// finding on stdout.
+    output_format: OutputFormat = .text,
+    /// Where JSON findings go. `main` points it at stdout; tests can supply
+    /// a buffer.
+    json_writer: ?*Io.Writer = null,
     paths: []const []const u8 = &.{},
     only_rules: []const rules.Rule = &.{},
     ignored_rules: []const rules.Rule = &.{},
@@ -71,6 +80,11 @@ pub fn main(init: std.process.Init) !u8 {
         else => return err,
     };
     config.environ_map = init.environ_map;
+
+    var json_buf: [64 * 1024]u8 = undefined;
+    var json_writer = Io.File.stdout().writer(io, &json_buf);
+    if (config.output_format == .json) config.json_writer = &json_writer.interface;
+    defer if (config.output_format == .json) json_writer.interface.flush() catch {};
 
     // Load config file from first CLI path (or current directory)
     const start_path = if (config.paths.len > 0) config.paths[0] else null;
@@ -134,6 +148,10 @@ pub fn main(init: std.process.Init) !u8 {
         );
     }
 
+    return exitCode(total_issues);
+}
+
+fn exitCode(total_issues: usize) u8 {
     return if (total_issues > 0) 1 else 0;
 }
 
@@ -243,6 +261,22 @@ fn parseArgs(allocator: Allocator, args: *cli.Args, writer: *Io.Writer) !Config 
                     return error.InvalidArgs;
                 };
                 try ignored_rules.append(allocator, rule);
+            } else if (opt.is("format", null)) {
+                const raw = args.takeValue(opt) orelse {
+                    try writer.writeAll("error: --format requires a value (json or text)\n");
+                    return error.InvalidArgs;
+                };
+                if (std.mem.eql(u8, raw, "json")) {
+                    config.output_format = .json;
+                } else if (std.mem.eql(u8, raw, "text")) {
+                    config.output_format = .text;
+                } else {
+                    try writer.print(
+                        "error: unknown format '{s}' (expected 'json' or 'text')\n",
+                        .{raw},
+                    );
+                    return error.InvalidArgs;
+                }
             } else if (opt.is("explain", null)) {
                 const raw = args.takeValue(opt) orelse {
                     try writer.writeAll("error: --explain requires a rule code (e.g., Z024)\n");
@@ -670,12 +704,14 @@ fn fixOne(
 }
 
 fn writeDiagnostics(
-    diagnostics: []const Linter.Diagnostic,
+    diagnostics: []Linter.Diagnostic,
     config: *const Config,
     use_color: bool,
     project_root: ?[]const u8,
     writer: *Io.Writer,
 ) !usize {
+    std.mem.sort(Linter.Diagnostic, diagnostics, {}, diagnosticBefore);
+
     var count: usize = 0;
     var rule_counts: std.AutoHashMap(rules.Rule, usize) = .init(std.heap.page_allocator);
     defer rule_counts.deinit();
@@ -704,7 +740,19 @@ fn writeDiagnostics(
         }
         if (!ignored) {
             const display_path = makeRelativePath(diag.path, project_root);
-            try diag.write(writer, use_color, display_path);
+            if (config.output_format == .json) {
+                var message: Io.Writer.Allocating = .init(std.heap.page_allocator);
+                defer message.deinit();
+                try diag.rule.writeMessage(&message.writer, diag.context, false);
+                try writeJsonFinding(
+                    config.json_writer orelse writer,
+                    diag,
+                    display_path,
+                    message.written(),
+                );
+            } else {
+                try diag.write(writer, use_color, display_path);
+            }
             count += 1;
         }
     }
@@ -726,6 +774,39 @@ fn writeDiagnostics(
     }
 
     return count;
+}
+
+fn diagnosticBefore(_: void, a: Linter.Diagnostic, b: Linter.Diagnostic) bool {
+    if (a.line != b.line) return a.line < b.line;
+    if (a.column != b.column) return a.column < b.column;
+    const a_rule = @backingInt(a.rule);
+    const b_rule = @backingInt(b.rule);
+    if (a_rule != b_rule) return a_rule < b_rule;
+    return std.mem.lessThan(u8, a.context, b.context);
+}
+
+/// One JSON object per line with the five promised keys: code, path, line,
+/// column, and message.
+fn writeJsonFinding(
+    writer: *Io.Writer,
+    diag: Linter.Diagnostic,
+    display_path: []const u8,
+    message: []const u8,
+) !void {
+    var json: std.json.Stringify = .{ .writer = writer };
+    try json.beginObject();
+    try json.objectField("code");
+    try json.write(diag.rule.code());
+    try json.objectField("path");
+    try json.write(display_path);
+    try json.objectField("line");
+    try json.write(diag.line);
+    try json.objectField("column");
+    try json.write(diag.column);
+    try json.objectField("message");
+    try json.write(message);
+    try json.endObject();
+    try writer.writeByte('\n');
 }
 
 /// Prints `--explain` / `--list-rules` output to stdout and returns the exit code.
@@ -1398,6 +1479,8 @@ fn printUsage(writer: *Io.Writer) !void {
         \\  --check               With `fmt`, list files that would change; do not write.
         \\  --zig-lib-path <path> Override the path to the Zig standard library.
         \\                        Auto-detected from 'zig env' if not specified.
+        \\  --format <fmt>        Lint output format: text (default) or json, one
+        \\                        object per finding on stdout.
         \\  --verbose             Show detailed timing and progress information.
         \\  -h, --help            Show this help message.
         \\  -v, --version         Show version.
@@ -1636,4 +1719,240 @@ test "applyOnlyRules keeps ignore precedence" {
     try testing.expect(config.file_config.isRuleEnabled(.Z001));
     try testing.expect(!config.file_config.isRuleEnabled(.Z002));
     try testing.expect(!config.file_config.isRuleEnabled(.Z003));
+}
+
+test "--format=json parses an inline value" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var buf: [256]u8 = undefined;
+    var writer: Io.Writer = .fixed(&buf);
+    var args: cli.Args = .fromSlice(&.{ "--format=json", "src" });
+    const config = try parseArgs(arena_state.allocator(), &args, &writer);
+
+    try testing.expectEqual(OutputFormat.json, config.output_format);
+    try testing.expectEqual(1, config.paths.len);
+    try testing.expectEqualStrings("src", config.paths[0]);
+}
+
+test "--format accepts text and rejects other values" {
+    var buf: [256]u8 = undefined;
+    var writer: Io.Writer = .fixed(&buf);
+    var args: cli.Args = .fromSlice(&.{ "--format", "text" });
+    const config = try parseArgs(testing.allocator, &args, &writer);
+    try testing.expectEqual(OutputFormat.text, config.output_format);
+
+    var bad_buf: [256]u8 = undefined;
+    var bad_writer: Io.Writer = .fixed(&bad_buf);
+    try testing.expectError(
+        error.InvalidArgs,
+        blk: {
+            var bad_args: cli.Args = .fromSlice(&.{"--format=xml"});
+            break :blk parseArgs(testing.allocator, &bad_args, &bad_writer);
+        },
+    );
+    try testing.expect(std.mem.find(u8, bad_writer.buffered(), "unknown format") != null);
+}
+
+test "--format without a value is an argument error" {
+    var buf: [256]u8 = undefined;
+    var writer: Io.Writer = .fixed(&buf);
+    try testing.expectError(
+        error.InvalidArgs,
+        blk: {
+            var args: cli.Args = .fromSlice(&.{"--format"});
+            break :blk parseArgs(testing.allocator, &args, &writer);
+        },
+    );
+}
+
+test "writeDiagnostics JSON writes one object per finding in line order" {
+    var diagnostics = [_]Linter.Diagnostic{
+        .{ .path = "src/a.zig", .line = 5, .column = 4, .rule = .Z001, .context = "BadName" },
+        .{ .path = "src/a.zig", .line = 2, .column = 1, .rule = .Z039, .context = "" },
+    };
+    var out_buf: [1024]u8 = undefined;
+    var out: Io.Writer = .fixed(&out_buf);
+    var err_buf: [1024]u8 = undefined;
+    var err: Io.Writer = .fixed(&err_buf);
+    var config: Config = .{ .output_format = .json, .json_writer = &out };
+
+    const count = try writeDiagnostics(diagnostics[0..], &config, false, null, &err);
+    try testing.expectEqual(@as(usize, 2), count);
+    try testing.expectEqualStrings(
+        "{\"code\":\"Z039\",\"path\":\"src/a.zig\",\"line\":2,\"column\":1," ++
+            "\"message\":\"import block is not sorted\"}\n" ++
+            "{\"code\":\"Z001\",\"path\":\"src/a.zig\",\"line\":5,\"column\":4," ++
+            "\"message\":\"function 'BadName' should be camelCase\"}\n",
+        out.buffered(),
+    );
+    try testing.expectEqualStrings("", err.buffered());
+}
+
+test "writeDiagnostics JSON writes nothing when there are no findings" {
+    var none: [0]Linter.Diagnostic = .{};
+    var out_buf: [256]u8 = undefined;
+    var out: Io.Writer = .fixed(&out_buf);
+    var err_buf: [256]u8 = undefined;
+    var err: Io.Writer = .fixed(&err_buf);
+    var config: Config = .{ .output_format = .json, .json_writer = &out };
+
+    const count = try writeDiagnostics(none[0..], &config, false, null, &err);
+    try testing.expectEqual(@as(usize, 0), count);
+    try testing.expectEqualStrings("", out.buffered());
+}
+
+test "writeDiagnostics JSON honors only, ignore, and config filters" {
+    var diagnostics = [_]Linter.Diagnostic{
+        .{ .path = "a.zig", .line = 1, .column = 1, .rule = .Z001, .context = "BadName" },
+        .{ .path = "a.zig", .line = 2, .column = 1, .rule = .Z039, .context = "" },
+    };
+    var out_buf: [1024]u8 = undefined;
+    var out: Io.Writer = .fixed(&out_buf);
+    var err_buf: [256]u8 = undefined;
+    var err: Io.Writer = .fixed(&err_buf);
+
+    var only_config: Config = .{
+        .output_format = .json,
+        .json_writer = &out,
+        .only_rules = &.{.Z039},
+    };
+    applyOnlyRules(&only_config);
+    const only_count = try writeDiagnostics(diagnostics[0..], &only_config, false, null, &err);
+    try testing.expectEqual(@as(usize, 1), only_count);
+    try testing.expect(std.mem.find(u8, out.buffered(), "\"code\":\"Z039\"") != null);
+    try testing.expect(std.mem.find(u8, out.buffered(), "\"code\":\"Z001\"") == null);
+
+    var filtered_buf: [1024]u8 = undefined;
+    var filtered_out: Io.Writer = .fixed(&filtered_buf);
+    var filtered_config: Config = .{
+        .output_format = .json,
+        .json_writer = &filtered_out,
+        .ignored_rules = &.{.Z039},
+    };
+    filtered_config.file_config.setRuleEnabled(.Z001, false);
+    const filtered_count = try writeDiagnostics(
+        diagnostics[0..],
+        &filtered_config,
+        false,
+        null,
+        &err,
+    );
+    try testing.expectEqual(@as(usize, 0), filtered_count);
+    try testing.expectEqualStrings("", filtered_out.buffered());
+}
+
+test "writeJsonFinding escapes strings" {
+    var out_buf: [512]u8 = undefined;
+    var out: Io.Writer = .fixed(&out_buf);
+    const diag: Linter.Diagnostic = .{
+        .path = "a.zig",
+        .line = 1,
+        .column = 2,
+        .rule = .Z039,
+        .context = "",
+    };
+    try writeJsonFinding(&out, diag, "a\"b.zig", "say \"hi\"\n");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const Parsed = struct {
+        code: []const u8,
+        path: []const u8,
+        line: u32,
+        column: u32,
+        message: []const u8,
+    };
+    const parsed = try std.json.parseFromSliceLeaky(
+        Parsed,
+        arena_state.allocator(),
+        out.buffered(),
+        .{},
+    );
+    try testing.expectEqualStrings("a\"b.zig", parsed.path);
+    try testing.expectEqualStrings("say \"hi\"\n", parsed.message);
+}
+
+test "lintPath JSON emits findings and returns their count" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "main.zig",
+        .data = "pub fn BadName() void {}\npub const long_variable_name = 1;\n",
+    });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "main.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var out_buf: [2048]u8 = undefined;
+    var out: Io.Writer = .fixed(&out_buf);
+    var err_buf: [1024]u8 = undefined;
+    var err: Io.Writer = .fixed(&err_buf);
+    var config: Config = .{ .output_format = .json, .json_writer = &out };
+    config.file_config.rules.Z024.max_length = 24;
+
+    const issues = try lintPath(
+        testing.allocator,
+        testing.io,
+        path,
+        null,
+        &config,
+        false,
+        root,
+        &err,
+    );
+    try testing.expectEqual(@as(usize, 2), issues);
+    try testing.expectEqual(@as(u8, 1), exitCode(issues));
+
+    var lines = std.mem.splitScalar(u8, out.buffered(), '\n');
+    const first = lines.next().?;
+    const second = lines.next().?;
+    try testing.expectStringStartsWith(
+        first,
+        "{\"code\":\"Z001\",\"path\":\"main.zig\",\"line\":1,",
+    );
+    try testing.expectStringStartsWith(
+        second,
+        "{\"code\":\"Z024\",\"path\":\"main.zig\",\"line\":2,",
+    );
+    try testing.expectEqualStrings("", lines.next().?);
+}
+
+test "lintPath JSON is empty and returns zero for a clean file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "clean.zig",
+        .data = "pub fn clean() void {}\n",
+    });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "clean.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var out_buf: [256]u8 = undefined;
+    var out: Io.Writer = .fixed(&out_buf);
+    var err_buf: [256]u8 = undefined;
+    var err: Io.Writer = .fixed(&err_buf);
+    var config: Config = .{ .output_format = .json, .json_writer = &out };
+
+    const issues = try lintPath(
+        testing.allocator,
+        testing.io,
+        path,
+        null,
+        &config,
+        false,
+        root,
+        &err,
+    );
+    try testing.expectEqual(@as(usize, 0), issues);
+    try testing.expectEqual(@as(u8, 0), exitCode(issues));
+    try testing.expectEqualStrings("", out.buffered());
+}
+
+test "exitCode maps findings to status 1" {
+    try testing.expectEqual(@as(u8, 0), exitCode(0));
+    try testing.expectEqual(@as(u8, 1), exitCode(1));
+    try testing.expectEqual(@as(u8, 1), exitCode(7));
 }

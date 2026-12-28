@@ -2,6 +2,10 @@
 //!
 //! It does not print, exit, or read `.ziglint.zon`. The caller chooses the
 //! files and the rules, and decides what to do with the diagnostics.
+//!
+//! A tool that runs the binary instead can use `ziglint --format=json`, which
+//! prints one JSON object per finding with `code`, `path`, `line`, `column`,
+//! and `message`.
 
 const std = @import("std");
 const Io = std.Io;
