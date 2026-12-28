@@ -2487,6 +2487,9 @@ fn visitNode(self: *Linter, node: Ast.Node.Index) void {
         .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
             self.checkVarDecl(node);
         },
+        .container_field_init, .container_field_align, .container_field => {
+            self.checkNamedAllocatorField(node);
+        },
         .@"return" => self.checkReturn(node),
         .call_one, .call_one_comma, .call, .call_comma => {
             self.checkCallArgs(node);
@@ -2609,6 +2612,8 @@ fn checkFnDecl(self: *Linter, node: Ast.Node.Index) void {
     var buf: [1]Ast.Node.Index = undefined;
     const fn_proto = self.tree.fullFnProto(&buf, node) orelse return;
 
+    self.checkNamedAllocatorParams(fn_proto);
+
     const name_token = fn_proto.name_token orelse return;
     const name = self.tree.tokenSlice(name_token);
     self.trackContainerDecl(node, name_token, false);
@@ -2657,6 +2662,80 @@ fn checkFnDecl(self: *Linter, node: Ast.Node.Index) void {
     self.checkExposedPrivateType(node);
     self.checkArgumentOrder(node);
     self.checkDeinitUndefined(node, fn_proto);
+}
+
+/// Z042: an Allocator named `allocator` or `alloc` hides the lifetime
+/// contract. Require `gpa` for general-purpose or individual frees and
+/// `arena` for arena-backed allocations.
+fn checkNamedAllocatorParams(self: *Linter, fn_proto: Ast.full.FnProto) void {
+    if (!self.config.isRuleEnabled(.Z042)) return;
+
+    var it = fn_proto.iterate(&self.tree);
+    while (it.next()) |param| {
+        const name_token = param.name_token orelse continue;
+        const name = self.tree.tokenSlice(name_token);
+        if (!isUnnamedAllocatorName(name)) continue;
+        const type_node = param.type_expr orelse continue;
+        if (!self.isAllocatorType(type_node)) continue;
+        self.reportNamedAllocator(name_token, "parameter", name);
+    }
+}
+
+fn checkNamedAllocatorField(self: *Linter, node: Ast.Node.Index) void {
+    if (!self.config.isRuleEnabled(.Z042)) return;
+
+    const field = self.tree.fullContainerField(node) orelse return;
+    if (field.ast.tuple_like) return;
+
+    const name_token = field.ast.main_token;
+    const name = self.tree.tokenSlice(name_token);
+    if (!isUnnamedAllocatorName(name)) return;
+    const type_node = field.ast.type_expr.unwrap() orelse return;
+    if (!self.isAllocatorType(type_node)) return;
+    self.reportNamedAllocator(name_token, "field", name);
+}
+
+fn isUnnamedAllocatorName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "allocator") or std.mem.eql(u8, name, "alloc");
+}
+
+/// Match `Allocator`, its std-qualified spellings, aliases the resolver
+/// resolves to `std.mem.Allocator`, and pointer or optional wrappers around
+/// them. A known non-allocator type wins over the spelling fallback.
+fn isAllocatorType(self: *Linter, type_node: Ast.Node.Index) bool {
+    const unwrapped = self.stripTypeWrappers(type_node);
+
+    if (self.type_resolver) |resolver| {
+        if (self.module_path) |mod_path| {
+            switch (resolver.typeOf(mod_path, unwrapped)) {
+                .std_type => |std_type| {
+                    return std.mem.eql(u8, std_type.path, "mem.Allocator") or
+                        std.mem.eql(u8, std_type.path, "std.mem.Allocator");
+                },
+                .unknown => {},
+                else => return false,
+            }
+        }
+    }
+
+    const path = self.getFieldAccessPath(unwrapped) orelse return false;
+    return std.mem.eql(u8, path, "std.mem.Allocator") or
+        std.mem.eql(u8, path, "mem.Allocator") or
+        std.mem.eql(u8, path, "Allocator");
+}
+
+fn reportNamedAllocator(
+    self: *Linter,
+    name_token: Ast.TokenIndex,
+    kind: []const u8,
+    name: []const u8,
+) void {
+    const context = self.allocator.print("{s}\x00{s}", .{ kind, name }) catch return;
+    self.allocated_contexts.append(self.allocator, context) catch {
+        self.allocator.free(context);
+        return;
+    };
+    self.report(self.tree.tokenLocation(0, name_token), .Z042, context);
 }
 
 fn checkDeinitUndefined(self: *Linter, node: Ast.Node.Index, fn_proto: Ast.full.FnProto) void {
@@ -10034,7 +10113,16 @@ fn lintWithSemantics(rule: rules.Rule, source: [:0]const u8) !usize {
     var resolver: TypeResolver = .init(testing.allocator, &graph);
     defer resolver.deinit();
 
-    var linter: Linter = .initWithSemantics(testing.allocator, source, path, &resolver, path, null);
+    var config: Config = .{};
+    config.setRuleEnabled(rule, true);
+    var linter: Linter = .initWithSemantics(
+        testing.allocator,
+        source,
+        path,
+        &resolver,
+        path,
+        &config,
+    );
     defer linter.deinit();
     linter.lint();
     return linter.diagnosticCount(rule);
@@ -14063,4 +14151,129 @@ test "self-referential declaration forms do not crash the linter" {
     try testing.expectEqual(0, try lintWithSemantics(.Z003,
         \\const Foo = Foo.Bar;
     ));
+}
+
+test "Z042: flag unnamed allocator parameters" {
+    const config: Config = .onlyRule(.Z042);
+    var linter: Linter = .init(testing.allocator,
+        \\const std = @import("std");
+        \\const Allocator = std.mem.Allocator;
+        \\const mem = std.mem;
+        \\fn a(allocator: std.mem.Allocator) void { _ = allocator; }
+        \\fn b(alloc: Allocator) void { _ = alloc; }
+        \\fn c(allocator: mem.Allocator) void { _ = allocator; }
+        \\fn d(allocator: *const std.mem.Allocator) void { _ = allocator; }
+    , "test.zig", &config);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(4, linter.diagnosticCount(.Z042));
+}
+
+test "Z042: allow gpa and arena parameter names" {
+    const config: Config = .onlyRule(.Z042);
+    var linter: Linter = .init(testing.allocator,
+        \\const std = @import("std");
+        \\const Allocator = std.mem.Allocator;
+        \\fn a(gpa: std.mem.Allocator) void { _ = gpa; }
+        \\fn b(arena: Allocator) void { _ = arena; }
+    , "test.zig", &config);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z042));
+}
+
+test "Z042: flag unnamed allocator struct fields" {
+    const config: Config = .onlyRule(.Z042);
+    var linter: Linter = .init(testing.allocator,
+        \\const std = @import("std");
+        \\const Allocator = std.mem.Allocator;
+        \\pub const Config = struct {
+        \\    allocator: std.mem.Allocator,
+        \\    alloc: Allocator,
+        \\    gpa: Allocator,
+        \\    arena: Allocator,
+        \\    pub const Nested = struct {
+        \\        allocator: ?Allocator,
+        \\        gpa: Allocator,
+        \\    };
+        \\};
+        \\pub const Pointer = struct {
+        \\    allocator: *Allocator,
+        \\};
+    , "test.zig", &config);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(4, linter.diagnosticCount(.Z042));
+}
+
+test "Z042: allow allocator adapters and vtable implementations" {
+    const config: Config = .onlyRule(.Z042);
+    var linter: Linter = .init(testing.allocator,
+        \\const std = @import("std");
+        \\const Allocator = std.mem.Allocator;
+        \\pub const MyAlloc = struct {
+        \\    gpa: Allocator,
+        \\    pub fn allocator(self: *MyAlloc) Allocator {
+        \\        _ = self;
+        \\        return undefined;
+        \\    }
+        \\    pub fn alloc(self: *MyAlloc, len: usize) ?[]u8 {
+        \\        _ = .{ self, len };
+        \\        return null;
+        \\    }
+        \\};
+        \\const vtable: std.mem.Allocator.VTable = .{
+        \\    .alloc = alloc,
+        \\    .resize = resize,
+        \\    .remap = remap,
+        \\    .free = free,
+        \\};
+        \\fn alloc(_: *anyopaque, _: usize, _: std.mem.Alignment, _: usize) ?[*]u8 {
+        \\    return null;
+        \\}
+        \\fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize) bool {
+        \\    return false;
+        \\}
+        \\fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize) ?[*]u8 {
+        \\    return null;
+        \\}
+        \\fn free(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize) void {}
+    , "test.zig", &config);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z042));
+}
+
+test "Z042: resolve an Allocator alias through the type resolver" {
+    try testing.expectEqual(1, try lintWithSemantics(.Z042,
+        \\const std = @import("std");
+        \\const Alloc = std.mem.Allocator;
+        \\pub fn parse(allocator: Alloc) void {
+        \\    _ = allocator;
+        \\}
+    ));
+}
+
+test "Z042: ignore a local non-allocator type named Allocator" {
+    try testing.expectEqual(0, try lintWithSemantics(.Z042,
+        \\const Allocator = struct {};
+        \\pub const Holder = struct {
+        \\    allocator: Allocator,
+        \\};
+        \\pub fn parse(allocator: Allocator) void {
+        \\    _ = allocator;
+        \\}
+    ));
+}
+
+test "Z042: disabled by default" {
+    var linter: Linter = .init(testing.allocator,
+        \\const std = @import("std");
+        \\pub fn parse(allocator: std.mem.Allocator) void {
+        \\    _ = allocator;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z042));
 }

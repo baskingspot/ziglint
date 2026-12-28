@@ -7,6 +7,11 @@ Changes a user of ziglint notices, newest first, in the
 
 ### Added
 
+- Z042 is an opt-in rule that requires `Allocator` parameters and struct
+  fields to be named by contract: `gpa` for general-purpose or individual
+  frees, or `arena` for arena-backed lifetimes. It flags the generic names
+  `allocator` and `alloc` and is disabled by default. Enable it with
+  `.Z042 = .{ .enabled = true }` in `.ziglint.zon`.
 - Z041 reports the deprecated capitalized optimize mode names in `.zig` and
   `.zon` code, comments, and string literals. Code uses the resolved optimize
   type, so another enum's `.Debug` or `.ReleaseFast` does not report. The rule

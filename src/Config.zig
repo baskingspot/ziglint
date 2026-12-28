@@ -171,6 +171,8 @@ test "default config" {
     try testing.expectEqual(120, config.getLineLength());
     try testing.expect(config.isRuleEnabled(.Z001));
     try testing.expect(config.isRuleEnabled(.Z024));
+    try testing.expect(!config.isRuleEnabled(.Z033));
+    try testing.expect(!config.isRuleEnabled(.Z042));
 }
 
 test "parse simple config" {
@@ -213,6 +215,10 @@ test "set rule enabled" {
     config.setRuleEnabled(.Z033, true);
     try testing.expect(config.isRuleEnabled(.Z033));
 
+    try testing.expect(!config.isRuleEnabled(.Z042));
+    config.setRuleEnabled(.Z042, true);
+    try testing.expect(config.isRuleEnabled(.Z042));
+
     try testing.expect(config.isRuleEnabled(.Z001));
     config.setRuleEnabled(.Z001, false);
     try testing.expect(!config.isRuleEnabled(.Z001));
@@ -223,6 +229,7 @@ test "onlyRule enables one rule" {
     try testing.expect(config.isRuleEnabled(.Z039));
     try testing.expect(!config.isRuleEnabled(.Z001));
     try testing.expect(!config.isRuleEnabled(.Z033));
+    try testing.expect(!config.isRuleEnabled(.Z042));
 }
 
 test "parse paths config" {

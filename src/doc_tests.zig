@@ -15,6 +15,7 @@ const testing = std.testing;
 
 const stdx = @import("stdx");
 
+const Config = @import("Config.zig");
 const Linter = @import("Linter.zig");
 const ModuleGraph = @import("ModuleGraph.zig");
 const rule_docs = @import("rule_docs.zig");
@@ -128,6 +129,7 @@ fn runDocTest(
     allocator: Allocator,
     doc_path: []const u8,
     doc_test: DocTest,
+    enabled_rule: ?rules.Rule,
 ) !void {
     // Each example gets its own directory. Two examples can name files that
     // differ only in case (config.zig and Config.zig), and a case-insensitive
@@ -153,10 +155,15 @@ fn runDocTest(
     var resolver: ?TypeResolver = if (graph) |*g| TypeResolver.init(allocator, g) else null;
     defer if (resolver) |*r| r.deinit();
 
+    // A disabled-by-default rule still runs its documented examples when the
+    // note expects its own diagnostic, so the examples test the rule itself.
+    var config: Config = .{};
+    if (enabled_rule) |rule| config.setRuleEnabled(rule, true);
+
     var linter: Linter = if (resolver) |*r|
-        .initWithSemantics(allocator, source, path, r, path, null)
+        .initWithSemantics(allocator, source, path, r, path, &config)
     else
-        .init(allocator, source, path, null);
+        .init(allocator, source, path, &config);
     defer linter.deinit();
     linter.lint();
 
@@ -243,8 +250,17 @@ pub fn runAllDocTests(allocator: Allocator) !void {
             allocator.free(doc.tests);
         }
 
+        const enabled_rule: ?rules.Rule = blk: {
+            const doc_rule = doc.rule orelse break :blk null;
+            for (doc.tests) |doc_test| {
+                for (doc_test.expected_rules) |expected| {
+                    if (expected == doc_rule) break :blk doc_rule;
+                }
+            }
+            break :blk null;
+        };
         for (doc.tests) |doc_test| {
-            try runDocTest(allocator, rule_docs.path(name), doc_test);
+            try runDocTest(allocator, rule_docs.path(name), doc_test, enabled_rule);
         }
     }
 }

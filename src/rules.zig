@@ -50,6 +50,7 @@ pub const Rule = enum(u16) {
     Z039 = 39,
     Z040 = 40,
     Z041 = 41,
+    Z042 = 42,
 
     /// Returns the config struct type for this rule.
     /// All config types have `enabled: bool` (default varies per rule).
@@ -60,6 +61,7 @@ pub const Rule = enum(u16) {
         return switch (self) {
             .Z024 => RuleConfig(struct { max_length: u32 = 120 }, true),
             .Z033 => DisabledConfig, // Redundant type name words - disabled by default
+            .Z042 => DisabledConfig, // Named allocator contract - disabled by default
             else => DefaultConfig,
         };
     }
@@ -424,6 +426,16 @@ pub const Rule = enum(u16) {
                 try writer.print(
                     "optimize mode {s}'{s}'{s} is deprecated; use {s}'{s}'{s}",
                     .{ y, context, r, y, replacement, r },
+                );
+            },
+            // context is "parameter\x00name" or "field\x00name"
+            .Z042 => {
+                const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
+                const kind = context[0..sep];
+                const name = if (sep < context.len) context[sep + 1 ..] else "";
+                try writer.print(
+                    "allocator {s} {s}'{s}'{s} should be named {s}'gpa'{s} or {s}'arena'{s}",
+                    .{ kind, y, name, r, y, r, y, r },
                 );
             },
         }
@@ -833,6 +845,17 @@ test "Z041 recommends the lowercase optimize mode" {
     );
 }
 // ziglint-ignore-end: Z041
+
+test "Z042 names gpa or arena" {
+    var output: Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+
+    try Rule.Z042.writeMessage(&output.writer, "parameter\x00allocator", false);
+    try testing.expectEqualStrings(
+        "allocator parameter 'allocator' should be named 'gpa' or 'arena'",
+        output.written(),
+    );
+}
 
 test "Z038 recommends an anonymous call when no annotation is added" {
     var output: Io.Writer.Allocating = .init(testing.allocator);
