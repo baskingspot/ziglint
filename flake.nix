@@ -6,12 +6,6 @@
       url = "github:baskingspot/nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # Generates build.zig.zon.nix (`just zon2nix`): the Zig dependencies,
-    # transitive ones included, as fixed-output fetches for the package.
-    zon2nix = {
-      url = "github:jcollie/zon2nix";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
   };
 
   outputs =
@@ -28,13 +22,17 @@
       perSystem =
         {
           pkgs,
-          system,
           config,
           ...
         }:
+        let
+          # zigPackages, the fixed-output derivation for the package set, is
+          # in the org overlay.
+          orgPkgs = pkgs.extend inputs.baskingspot.overlays.default;
+        in
         {
           packages = rec {
-            ziglint = pkgs.callPackage ./nix/package.nix { };
+            ziglint = orgPkgs.callPackage ./nix/package.nix { };
             default = ziglint;
           };
 
@@ -49,7 +47,6 @@
             # on PATH would stand in for the source being edited. `just
             # ziglint` runs the one built from this tree, and `zig build test`
             # lints this source with it.
-            packages = [ inputs.zon2nix.packages.${system}.zon2nix ];
           };
         };
     };

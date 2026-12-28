@@ -110,9 +110,9 @@ Alternatives:
 - Rust's `tower-lsp` and `lsp-server` are not embeddable in a Zig binary.
 
 Pin lsp-kit to a commit in `build.zig.zon`, not a branch. Its API is young. Add
-it as a normal dependency and regenerate `build.zig.zon.nix` for the Nix build.
-The license and the generated LSP types are compatible with ziglint's MIT
-license.
+it as a normal dependency and refresh the Nix package-set hash in
+`nix/package.nix` with `just nix-hash`. The license and the generated LSP types
+are compatible with ziglint's MIT license.
 
 ## Feature scope
 
