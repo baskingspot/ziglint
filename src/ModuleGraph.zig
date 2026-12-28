@@ -154,7 +154,9 @@ fn addModule(self: *ModuleGraph, path: []const u8) !void {
         return;
     };
 
-    const tree = Ast.parse(self.allocator, source, .{}) catch {
+    const tree = Ast.parse(self.allocator, source, .{
+        .mode = if (std.mem.endsWith(u8, path, ".zon")) .zon else .zig,
+    }) catch {
         self.allocator.free(source);
         self.allocator.free(canonical);
         return;

@@ -217,7 +217,9 @@ fn initLinter(
         .allocator = allocator,
         .source = source,
         .path = path,
-        .tree = Ast.parse(allocator, source, .{}) catch unreachable,
+        .tree = Ast.parse(allocator, source, .{
+            .mode = if (isZonFile(path)) .zon else .zig,
+        }) catch unreachable,
         .diagnostics = .empty,
         .seen_imports = .empty,
         .type_resolver = type_resolver,
@@ -286,6 +288,14 @@ pub fn lint(self: *Linter) void {
 
     self.checkParseErrors();
     if (self.tree.errors.len > 0) return;
+
+    // ZON has no Zig declarations or types. Only parse errors and the
+    // optimize-mode rule apply there; the other rules expect Zig code.
+    if (isZonFile(self.path)) {
+        self.buildParentMap();
+        self.checkLegacyOptimizeModes();
+        return;
+    }
 
     self.checkLineLength();
     self.checkFileAsStruct();
@@ -855,6 +865,60 @@ fn buildParentMap(self: *Linter) void {
                 }
                 continue;
             },
+            .array_init_one,
+            .array_init_one_comma,
+            .array_init_dot_two,
+            .array_init_dot_two_comma,
+            .array_init_dot,
+            .array_init_dot_comma,
+            .array_init,
+            .array_init_comma,
+            => {
+                var buf: [2]Ast.Node.Index = undefined;
+                const array_init = self.tree.fullArrayInit(&buf, node) orelse continue;
+                if (array_init.ast.type_expr.unwrap()) |type_expr| {
+                    self.parent_map[@backingInt(type_expr)] = node.toOptional();
+                }
+                for (array_init.ast.elements) |element| {
+                    self.parent_map[@backingInt(element)] = node.toOptional();
+                }
+                continue;
+            },
+            .struct_init_one,
+            .struct_init_one_comma,
+            .struct_init_dot_two,
+            .struct_init_dot_two_comma,
+            .struct_init_dot,
+            .struct_init_dot_comma,
+            .struct_init,
+            .struct_init_comma,
+            => {
+                var buf: [2]Ast.Node.Index = undefined;
+                const struct_init = self.tree.fullStructInit(&buf, node) orelse continue;
+                if (struct_init.ast.type_expr.unwrap()) |type_expr| {
+                    self.parent_map[@backingInt(type_expr)] = node.toOptional();
+                }
+                for (struct_init.ast.fields) |field| {
+                    self.parent_map[@backingInt(field)] = node.toOptional();
+                }
+                continue;
+            },
+            .@"switch", .switch_comma => {
+                const full_switch = self.tree.fullSwitch(node) orelse continue;
+                self.parent_map[@backingInt(full_switch.ast.condition)] = node.toOptional();
+                for (full_switch.ast.cases) |case| {
+                    self.parent_map[@backingInt(case)] = node.toOptional();
+                }
+                continue;
+            },
+            .switch_case_one, .switch_case_inline_one, .switch_case, .switch_case_inline => {
+                const case = self.tree.fullSwitchCase(node) orelse continue;
+                for (case.ast.values) |value| {
+                    self.parent_map[@backingInt(value)] = node.toOptional();
+                }
+                self.parent_map[@backingInt(case.ast.target_expr)] = node.toOptional();
+                continue;
+            },
             else => {},
         }
 
@@ -909,6 +973,18 @@ fn getNodeChildren(self: *Linter, node: Ast.Node.Index) ChildList {
             const var_decl = self.tree.fullVarDecl(node) orelse return children;
             if (var_decl.ast.type_node.unwrap()) |n| children.append(n);
             if (var_decl.ast.init_node.unwrap()) |n| children.append(n);
+        },
+
+        .container_field_init, .container_field_align, .container_field => {
+            const field = self.tree.fullContainerField(node) orelse return children;
+            if (field.ast.type_expr.unwrap()) |n| children.append(n);
+            if (field.ast.align_expr.unwrap()) |n| children.append(n);
+            if (field.ast.value_expr.unwrap()) |n| children.append(n);
+        },
+
+        .@"break", .@"continue" => {
+            const data = self.tree.nodeData(node).opt_token_and_opt_node;
+            if (data[1].unwrap()) |n| children.append(n);
         },
 
         // Builtin calls - opt_node_and_opt_node
@@ -3182,7 +3258,7 @@ fn expectedValueType(self: *Linter, node: Ast.Node.Index) ?TypeResolver.TypeInfo
     };
 
     switch (self.tree.nodeTag(parent)) {
-        .grouped_expression, .@"try" => return self.expectedValueType(parent),
+        .grouped_expression, .@"try", .@"comptime" => return self.expectedValueType(parent),
         .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
             const vd = self.tree.fullVarDecl(parent) orelse return null;
             if (vd.ast.init_node.unwrap() != node) return null;
@@ -3217,6 +3293,27 @@ fn expectedValueType(self: *Linter, node: Ast.Node.Index) ?TypeResolver.TypeInfo
         .call_one, .call_one_comma, .call, .call_comma => {
             return self.expectedCallArgType(parent, node);
         },
+        .@"orelse" => return self.expectedOrelseType(parent, node),
+        .@"if" => return self.expectedIfType(parent, node),
+        .switch_case_one, .switch_case_inline_one, .switch_case, .switch_case_inline => {
+            return self.expectedSwitchCaseType(parent, node);
+        },
+        .array_init_one,
+        .array_init_one_comma,
+        .array_init_dot_two,
+        .array_init_dot_two_comma,
+        .array_init_dot,
+        .array_init_dot_comma,
+        .array_init,
+        .array_init_comma,
+        => return self.expectedArrayElementType(parent),
+        .container_field_init, .container_field_align, .container_field => {
+            return self.expectedContainerFieldType(parent, node);
+        },
+        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+            return self.expectedBuiltinArgType(parent, node);
+        },
+        .@"break" => return self.expectedBreakType(parent, node),
         else => return null,
     }
 }
@@ -3234,7 +3331,7 @@ fn expectedCallArgType(
     var fn_buf: [1]Ast.Node.Index = undefined;
     const fn_proto = resolved.tree.fullFnProto(&fn_buf, resolved.fn_node) orelse return null;
     var params = fn_proto.iterate(resolved.tree);
-    if (self.tree.nodeTag(call.ast.fn_expr) == .field_access) _ = params.next();
+    if (self.callSkipsReceiver(call.ast.fn_expr)) _ = params.next();
 
     for (call.ast.params) |arg| {
         const param = params.next() orelse return null;
@@ -3248,6 +3345,184 @@ fn expectedCallArgType(
         return if (info == .unknown) null else info;
     }
     return null;
+}
+
+fn expectedOrelseType(
+    self: *Linter,
+    parent: Ast.Node.Index,
+    node: Ast.Node.Index,
+) ?TypeResolver.TypeInfo {
+    const data = self.tree.nodeData(parent).node_and_node;
+    if (data[1] != node) return null;
+    if (self.runtimeValueType(data[0])) |info| {
+        const payload = unwrapTargetType(info);
+        if (payload != .unknown) return payload;
+    }
+    if (self.buildOptionType(data[0])) |info| return info;
+    return self.expectedValueType(parent);
+}
+
+fn expectedIfType(
+    self: *Linter,
+    parent: Ast.Node.Index,
+    node: Ast.Node.Index,
+) ?TypeResolver.TypeInfo {
+    const full_if = self.tree.fullIf(parent) orelse return null;
+    if (full_if.ast.then_expr != node and full_if.ast.else_expr.unwrap() != node) return null;
+    return self.expectedValueType(parent);
+}
+
+fn expectedSwitchCaseType(
+    self: *Linter,
+    parent: Ast.Node.Index,
+    node: Ast.Node.Index,
+) ?TypeResolver.TypeInfo {
+    const switch_node = self.parent_map[@backingInt(parent)].unwrap() orelse return null;
+    const case = self.tree.fullSwitchCase(parent) orelse return null;
+    if (case.ast.target_expr == node) return self.expectedValueType(switch_node);
+    for (case.ast.values) |value| {
+        if (value != node) continue;
+        const full_switch = self.tree.fullSwitch(switch_node) orelse return null;
+        return self.runtimeValueType(full_switch.ast.condition);
+    }
+    return null;
+}
+
+fn expectedArrayElementType(self: *Linter, parent: Ast.Node.Index) ?TypeResolver.TypeInfo {
+    const resolver = self.type_resolver orelse return null;
+    const mod_path = self.module_path orelse return null;
+    var buf: [2]Ast.Node.Index = undefined;
+    const array_init = self.tree.fullArrayInit(&buf, parent) orelse return null;
+
+    if (array_init.ast.type_expr.unwrap()) |type_expr| {
+        const array_type = self.tree.fullArrayType(type_expr) orelse return null;
+        const info = resolver.typeNodeInContext(mod_path, array_type.ast.elem_type, parent);
+        return if (info == .unknown) null else info;
+    }
+
+    const array_info = self.expectedValueType(parent) orelse return null;
+    return switch (array_info) {
+        .array => |a| if (a.child) |child| child.* else null,
+        .slice => |s| if (s.child) |child| child.* else null,
+        else => null,
+    };
+}
+
+fn expectedContainerFieldType(
+    self: *Linter,
+    parent: Ast.Node.Index,
+    node: Ast.Node.Index,
+) ?TypeResolver.TypeInfo {
+    const resolver = self.type_resolver orelse return null;
+    const mod_path = self.module_path orelse return null;
+    const field = self.tree.fullContainerField(parent) orelse return null;
+    if (field.ast.value_expr.unwrap() != node) return null;
+    const type_node = field.ast.type_expr.unwrap() orelse return null;
+    const info = resolver.typeNodeInContext(mod_path, type_node, parent);
+    return if (info == .unknown) null else info;
+}
+
+fn expectedBuiltinArgType(
+    self: *Linter,
+    parent: Ast.Node.Index,
+    node: Ast.Node.Index,
+) ?TypeResolver.TypeInfo {
+    const resolver = self.type_resolver orelse return null;
+    const mod_path = self.module_path orelse return null;
+    if (!std.mem.eql(u8, self.tree.tokenSlice(self.tree.nodeMainToken(parent)), "@as")) {
+        return null;
+    }
+    var buf: [2]Ast.Node.Index = undefined;
+    const params = self.tree.builtinCallParams(&buf, parent) orelse return null;
+    if (params.len != 2 or params[1] != node) return null;
+    const info = resolver.typeNodeInContext(mod_path, params[0], parent);
+    return if (info == .unknown) null else info;
+}
+
+fn expectedBreakType(
+    self: *Linter,
+    parent: Ast.Node.Index,
+    node: Ast.Node.Index,
+) ?TypeResolver.TypeInfo {
+    const data = self.tree.nodeData(parent).opt_token_and_opt_node;
+    if (data[1].unwrap() != node) return null;
+    const label_token = data[0].unwrap() orelse return null;
+    const label = self.tree.tokenSlice(label_token);
+
+    var current = parent;
+    while (self.parent_map[@backingInt(current)].unwrap()) |ancestor| {
+        switch (self.tree.nodeTag(ancestor)) {
+            .block, .block_semicolon, .block_two, .block_two_semicolon => {
+                const block_label = self.blockLabel(ancestor) orelse {
+                    current = ancestor;
+                    continue;
+                };
+                if (std.mem.eql(u8, label, block_label)) {
+                    return self.expectedValueType(ancestor);
+                }
+            },
+            else => {},
+        }
+        current = ancestor;
+    }
+    return null;
+}
+
+fn blockLabel(self: *Linter, node: Ast.Node.Index) ?[]const u8 {
+    const main_token = self.tree.nodeMainToken(node);
+    if (main_token < 2 or self.tree.tokenTag(main_token - 1) != .colon) return null;
+    return self.tree.tokenSlice(main_token - 2);
+}
+
+fn runtimeValueType(self: *Linter, node: Ast.Node.Index) ?TypeResolver.TypeInfo {
+    const resolver = self.type_resolver orelse return null;
+    const mod_path = self.module_path orelse return null;
+    if (self.isBuiltinModeValue(node)) {
+        return .{ .std_type = .{ .path = "builtin.Optimize" } };
+    }
+    const info = resolver.typeOf(mod_path, node);
+    if (info != .unknown) return info;
+    return self.lvalueType(node);
+}
+
+fn isBuiltinModeValue(self: *Linter, node: Ast.Node.Index) bool {
+    if (self.tree.nodeTag(node) != .field_access) return false;
+    const data = self.tree.nodeData(node).node_and_token;
+    if (!std.mem.eql(u8, self.tree.tokenSlice(data[1]), "mode")) return false;
+    if (self.tree.nodeTag(data[0]) == .identifier) {
+        return std.mem.eql(u8, self.tree.tokenSlice(self.tree.nodeMainToken(data[0])), "builtin");
+    }
+    switch (self.tree.nodeTag(data[0])) {
+        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {},
+        else => return false,
+    }
+    if (!std.mem.eql(u8, self.tree.tokenSlice(self.tree.nodeMainToken(data[0])), "@import")) {
+        return false;
+    }
+    var buf: [2]Ast.Node.Index = undefined;
+    const params = self.tree.builtinCallParams(&buf, data[0]) orelse return false;
+    if (params.len != 1) return false;
+    return std.mem.eql(u8, self.tree.tokenSlice(self.tree.nodeMainToken(params[0])), "\"builtin\"");
+}
+
+/// `Build.option` returns `?T`, but the resolver cannot infer the comptime
+/// type argument. Recover that argument when an `orelse` value needs its type.
+fn buildOptionType(self: *Linter, node: Ast.Node.Index) ?TypeResolver.TypeInfo {
+    const resolver = self.type_resolver orelse return null;
+    var call_buf: [1]Ast.Node.Index = undefined;
+    const call = self.tree.fullCall(&call_buf, node) orelse return null;
+    if (call.ast.params.len == 0) return null;
+    const resolved = self.resolveCalledFnProto(call.ast.fn_expr) orelse return null;
+    const mod_path = resolved.module_path orelse return null;
+    if (!std.mem.endsWith(u8, mod_path, "std/Build.zig")) return null;
+
+    var fn_buf: [1]Ast.Node.Index = undefined;
+    const fn_proto = resolved.tree.fullFnProto(&fn_buf, resolved.fn_node) orelse return null;
+    const name_token = fn_proto.name_token orelse return null;
+    if (!std.mem.eql(u8, resolved.tree.tokenSlice(name_token), "option")) return null;
+    const source_mod_path = self.module_path orelse return null;
+    const info = resolver.typeNodeInContext(source_mod_path, call.ast.params[0], node);
+    return if (info == .unknown) null else info;
 }
 
 fn findStructInitParent(self: *Linter, child: Ast.Node.Index) ?Ast.Node.Index {
@@ -4387,13 +4662,10 @@ fn checkRedundantAsInCallArgs(self: *Linter, node: Ast.Node.Index) void {
     var fn_buf: [1]Ast.Node.Index = undefined;
     const fn_proto = fn_tree.fullFnProto(&fn_buf, resolved.fn_node) orelse return;
 
-    // For method calls (field_access), skip the receiver param
-    const skip_receiver = self.tree.nodeTag(call.ast.fn_expr) == .field_access;
-
     var it = fn_proto.iterate(fn_tree);
     var param_idx: usize = 0;
 
-    if (skip_receiver) {
+    if (self.callSkipsReceiver(call.ast.fn_expr)) {
         _ = it.next();
     }
 
@@ -4417,6 +4689,16 @@ const ResolvedFnProto = struct {
     module_path: ?[]const u8,
     fn_node: Ast.Node.Index,
 };
+
+/// A field-access call skips the first parameter only for a value receiver.
+/// `value.method(arg)` has that hidden receiver; `Type.method(arg)` does not.
+fn callSkipsReceiver(self: *Linter, fn_expr: Ast.Node.Index) bool {
+    if (self.tree.nodeTag(fn_expr) != .field_access) return false;
+    const resolver = self.type_resolver orelse return false;
+    const mod_path = self.module_path orelse return false;
+    const receiver = self.tree.nodeData(fn_expr).node_and_token[0];
+    return !resolver.isTypeRef(mod_path, receiver);
+}
 
 fn resolveCalledFnProto(self: *Linter, callee_expr: Ast.Node.Index) ?ResolvedFnProto {
     const tag = self.tree.nodeTag(callee_expr);
@@ -4607,7 +4889,7 @@ fn checkCallArgs(self: *Linter, node: Ast.Node.Index) void {
     var fn_buf: [1]Ast.Node.Index = undefined;
     const fn_proto = resolved.tree.fullFnProto(&fn_buf, resolved.fn_node) orelse return;
     var param_it = fn_proto.iterate(resolved.tree);
-    if (self.tree.nodeTag(call.ast.fn_expr) == .field_access) _ = param_it.next();
+    if (self.callSkipsReceiver(call.ast.fn_expr)) _ = param_it.next();
 
     for (call.ast.params) |arg| {
         const param = param_it.next() orelse break;
@@ -4649,10 +4931,24 @@ fn checkLegacyOptimizeEnumLiteral(self: *Linter, node: Ast.Node.Index) void {
     const token = self.tree.nodeMainToken(node);
     const name = self.tree.tokenSlice(token);
     _ = rules.legacyOptimizeModeReplacement(name) orelse return;
-    const expected = self.expectedValueType(node) orelse return;
-    if (!isLegacyOptimizeType(expected)) return;
+    if (isZonFile(self.path)) {
+        if (!self.isZonOptimizeValue(node)) return;
+    } else {
+        const expected = self.expectedValueType(node) orelse return;
+        if (!self.isLegacyOptimizeType(expected)) return;
+    }
 
     self.report(self.tree.tokenLocation(0, token), .Z041, name);
+}
+
+fn isZonOptimizeValue(self: *Linter, node: Ast.Node.Index) bool {
+    const field = self.structInitFieldName(node) orelse return false;
+    return std.mem.eql(u8, field.name, "optimize") or
+        std.mem.eql(u8, field.name, "preferred_optimize_mode");
+}
+
+fn isZonFile(path: []const u8) bool {
+    return std.mem.endsWith(u8, path, ".zon");
 }
 
 fn checkLegacyOptimizeFieldAccess(self: *Linter, node: Ast.Node.Index) void {
@@ -4661,13 +4957,14 @@ fn checkLegacyOptimizeFieldAccess(self: *Linter, node: Ast.Node.Index) void {
     const data = self.tree.nodeData(node).node_and_token;
     const name = self.tree.tokenSlice(data[1]);
     _ = rules.legacyOptimizeModeReplacement(name) orelse return;
-    if (!isLegacyOptimizeType(resolver.typeOf(mod_path, data[0]))) return;
+    if (!self.isLegacyOptimizeType(resolver.typeOf(mod_path, data[0]))) return;
 
     self.report(self.tree.tokenLocation(0, data[1]), .Z041, name);
 }
 
-fn isLegacyOptimizeType(info: TypeResolver.TypeInfo) bool {
-    const path = switch (unwrapTargetType(info)) {
+fn isLegacyOptimizeType(self: *Linter, info: TypeResolver.TypeInfo) bool {
+    const unwrapped = unwrapTargetType(info);
+    const path = switch (unwrapped) {
         .std_type => |s| s.path,
         else => return false,
     };
@@ -4677,10 +4974,21 @@ fn isLegacyOptimizeType(info: TypeResolver.TypeInfo) bool {
         "builtin.Optimize",
         "builtin.OptimizeMode",
     };
-    for (optimize_paths) |optimize_path| {
-        if (std.mem.eql(u8, path, optimize_path)) return true;
+    const is_optimize = for (optimize_paths) |optimize_path| {
+        if (std.mem.eql(u8, path, optimize_path)) break true;
+    } else false;
+    if (!is_optimize) return false;
+
+    // A 0.16 std has only the capitalized tags. Without std source, retain
+    // the path-only answer; the CLI normally has the source and checks it.
+    const resolver = self.type_resolver orelse return false;
+    const lowercase_names = [_][]const u8{ "debug", "safe", "fast", "small" };
+    for (lowercase_names) |name| {
+        if (resolver.stdTypeHasField(unwrapped, name)) |has_field| {
+            if (!has_field) return false;
+        }
     }
-    return false;
+    return true;
 }
 
 /// Scans only comments and string literals. Code goes through the AST above,
@@ -4694,7 +5002,9 @@ fn checkLegacyOptimizeText(self: *Linter) void {
         switch (self.source[i]) {
             '"' => {
                 const end = @min(skipQuoted(self.source, i, '"'), self.source.len);
-                self.checkLegacyOptimizeTextSegment(i, end, line, line_start);
+                if (!skipLegacyOptimizeString(self.source, i)) {
+                    self.checkLegacyOptimizeTextSegment(i, end, line, line_start);
+                }
                 i = end;
             },
             '\'' => i = skipQuoted(self.source, i, '\''),
@@ -4742,13 +5052,20 @@ fn checkLegacyOptimizeTextSegment(
         }
         const word_start = i;
         while (i < text.len and isLegacyOptimizeIdentByte(text[i])) i += 1;
-        const name = text[word_start..i];
+        var name_start = word_start;
+        var name = text[name_start..i];
+        if (rules.legacyOptimizeModeReplacement(name) == null and
+            word_start > 0 and text[word_start - 1] == '-' and text[word_start] == 'O')
+        {
+            name_start += 1;
+            name = text[name_start..i];
+        }
         _ = rules.legacyOptimizeModeReplacement(name) orelse continue;
-        if (!legacyOptimizeTextContext(text, word_start, name)) continue;
+        if (!legacyOptimizeTextContext(text, name_start, name)) continue;
 
         self.report(.{
             .line = line,
-            .column = start + word_start - line_start,
+            .column = start + name_start - line_start,
             .line_start = line_start,
             .line_end = end,
         }, .Z041, name);
@@ -4757,6 +5074,14 @@ fn checkLegacyOptimizeTextSegment(
 
 fn isLegacyOptimizeIdentByte(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '_';
+}
+/// Import paths and quoted identifiers are names, not optimize prose.
+fn skipLegacyOptimizeString(source: []const u8, start: usize) bool {
+    if (start > 0 and source[start - 1] == '@') return true;
+    const before = std.mem.trimEnd(u8, source[0..start], " \t\r\n");
+    if (before.len == 0 or before[before.len - 1] != '(') return false;
+    const before_paren = std.mem.trimEnd(u8, before[0 .. before.len - 1], " \t\r\n");
+    return std.mem.endsWith(u8, before_paren, "@import");
 }
 
 /// Bare release names are old optimize terminology even in prose. `Debug`
@@ -7730,7 +8055,7 @@ test "Z041: honor an inline ignore in a comment" {
 test "Z041: scan zon comments" {
     var linter: Linter = .init(
         testing.allocator,
-        "// zig build -Doptimize=ReleaseSmall\n",
+        "// zig build -Doptimize=ReleaseSmall\n.{}\n",
         "build.zig.zon",
         null,
     );
@@ -7739,7 +8064,7 @@ test "Z041: scan zon comments" {
     try testing.expectEqual(1, linter.diagnosticCount(.Z041));
 }
 
-fn writeOptimizeStdlib(tmp_dir: *testing.TmpDir) ![:0]u8 {
+fn writeOptimizeStdlib(tmp_dir: *testing.TmpDir, modern: bool) ![:0]u8 {
     try tmp_dir.dir.createDirPath(testing.io, "lib/std/Build");
     try tmp_dir.dir.writeFile(testing.io, .{
         .sub_path = "lib/std/std.zig",
@@ -7749,16 +8074,47 @@ fn writeOptimizeStdlib(tmp_dir: *testing.TmpDir) ![:0]u8 {
         \\pub const Build = @import("Build.zig");
         ,
     });
+    const lang_source = if (modern)
+        \\pub const Optimize = enum { debug, safe, fast, small };
+        \\pub const OptimizeMode = Optimize;
+        \\pub const mode: Optimize = .debug;
+    else
+        \\pub const OptimizeMode = enum { Debug, ReleaseSafe, ReleaseFast, ReleaseSmall };
+        \\pub const Optimize = OptimizeMode;
+        \\pub const mode: Optimize = .Debug;
+    ;
     try tmp_dir.dir.writeFile(testing.io, .{
         .sub_path = "lib/std/lang.zig",
-        .data = "pub const Optimize = enum { debug, safe, fast, small };\n",
+        .data = lang_source,
     });
     try tmp_dir.dir.writeFile(testing.io, .{
         .sub_path = "lib/std/Build.zig",
         .data =
+        \\const std = @import("std");
         \\pub const Module = @import("Build/Module.zig");
+        \\pub const StandardOptimizeOptionOptions = struct {
+        \\    preferred_optimize_mode: ?std.builtin.Optimize = null,
+        \\};
         \\pub fn createModule(self: *@This(), options: Module.CreateOptions) void {
         \\    _ = .{ self, options };
+        \\}
+        \\pub fn standardOptimizeOption(
+        \\    self: *@This(),
+        \\    options: StandardOptimizeOptionOptions,
+        \\) void {
+        \\    _ = .{ self, options };
+        \\}
+        \\pub fn option(
+        \\    self: *@This(),
+        \\    comptime T: type,
+        \\    name: []const u8,
+        \\    description: []const u8,
+        \\) ?T {
+        \\    _ = .{ self, name, description };
+        \\    return null;
+        \\}
+        \\pub fn dependency(self: *@This(), name: []const u8, options: anytype) void {
+        \\    _ = .{ self, name, options };
         \\}
         ,
     });
@@ -7772,10 +8128,29 @@ fn writeOptimizeStdlib(tmp_dir: *testing.TmpDir) ![:0]u8 {
     return tmp_dir.dir.realPathFileAlloc(testing.io, "lib", testing.allocator);
 }
 
+fn lintWithOptimizeStdlib(source: [:0]const u8, modern: bool) !usize {
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const lib_path = try writeOptimizeStdlib(&tmp_dir, modern);
+    defer testing.allocator.free(lib_path);
+
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, lib_path);
+    defer graph.deinit();
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+    var linter: Linter = .initWithSemantics(testing.allocator, source, path, &resolver, path, null);
+    defer linter.deinit();
+    linter.lint();
+    return linter.diagnosticCount(.Z041);
+}
+
 test "Z041: resolve optimize fields in build options" {
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
-    const lib_path = try writeOptimizeStdlib(&tmp_dir);
+    const lib_path = try writeOptimizeStdlib(&tmp_dir, true);
     defer testing.allocator.free(lib_path);
 
     const source =
@@ -7798,6 +8173,113 @@ test "Z041: resolve optimize fields in build options" {
     linter.lint();
 
     try testing.expectEqual(2, linter.diagnosticCount(.Z041));
+}
+
+test "Z041: distinguish static calls from value receivers" {
+    try testing.expectEqual(1, try lintWithSemantics(.Z041,
+        \\const std = @import("std");
+        \\const Color = enum { ReleaseFast };
+        \\const Opt = std.lang.Optimize;
+        \\const T = struct {
+        \\    fn one(c: Color) void { _ = c; }
+        \\    fn two(c: Color, o: Opt) void { _ = .{ c, o }; }
+        \\    fn owt(o: Opt, c: Color) void { _ = .{ o, c }; }
+        \\};
+        \\fn f() void {
+        \\    T.one(.ReleaseFast);
+        \\    T.two(.ReleaseFast, .debug);
+        \\    T.owt(.ReleaseFast, .debug);
+        \\}
+    ));
+}
+
+test "Z041: resolve orelse values" {
+    try testing.expectEqual(2, try lintWithOptimizeStdlib(
+        \\const std = @import("std");
+        \\const OM = std.lang.Optimize;
+        \\fn opt() ?OM { return null; }
+        \\fn takes(mode: OM) void { _ = mode; }
+        \\fn f(b: *std.Build) void {
+        \\    const mode = b.option(OM, "mode", "") orelse .ReleaseFast;
+        \\    takes(opt() orelse .ReleaseSafe);
+        \\    _ = mode;
+        \\}
+    , true));
+}
+
+test "Z041: resolve if switch and labeled block values" {
+    try testing.expectEqual(7, try lintWithOptimizeStdlib(
+        \\const std = @import("std");
+        \\const OM = std.lang.Optimize;
+        \\fn f(builder: *std.Build, t: bool) void {
+        \\    const a: OM = if (t) .Debug else .ReleaseSafe;
+        \\    const b: OM = switch (t) { true => .ReleaseFast, false => .ReleaseSmall };
+        \\    const c: OM = blk: { break :blk .Debug; };
+        \\    _ = .{ a, b, c };
+        \\    _ = builder.createModule(.{ .optimize = if (t) .Debug else .ReleaseSafe });
+        \\}
+    , true));
+}
+
+test "Z041: resolve switch case labels from builtin mode" {
+    try testing.expectEqual(2, try lintWithOptimizeStdlib(
+        \\const builtin = @import("builtin");
+        \\fn f() void {
+        \\    switch (builtin.mode) {
+        \\        .Debug, .ReleaseSafe => {},
+        \\        else => {},
+        \\    }
+        \\}
+    , true));
+}
+
+test "Z041: resolve casts arrays and field defaults" {
+    try testing.expectEqual(4, try lintWithOptimizeStdlib(
+        \\const std = @import("std");
+        \\const OM = std.lang.Optimize;
+        \\pub const modes = [_]OM{ .Debug, .ReleaseFast };
+        \\pub const cast = @as(OM, .ReleaseSmall);
+        \\pub const Options = struct { mode: OM = .ReleaseSafe };
+    , true));
+}
+
+test "Z041: resolve standard optimize options but not anytype" {
+    try testing.expectEqual(1, try lintWithOptimizeStdlib(
+        \\const std = @import("std");
+        \\fn build(b: *std.Build) void {
+        \\    _ = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSmall });
+        \\    _ = b.dependency("foo", .{ .optimize = .ReleaseFast });
+        \\}
+    , true));
+}
+
+test "Z041: do not recommend lowercase names with a 0.16 std" {
+    try testing.expectEqual(0, try lintWithOptimizeStdlib(
+        \\const std = @import("std");
+        \\pub const a: std.lang.OptimizeMode = .ReleaseFast;
+        \\pub const b = std.lang.OptimizeMode.ReleaseSafe;
+    , false));
+}
+
+test "Z041: scan zon optimize fields" {
+    var linter: Linter = .init(testing.allocator,
+        \\.{ .optimize = .ReleaseFast, .preferred_optimize_mode = .ReleaseSmall, .other = .Debug }
+    , "build.zig.zon", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(2, linter.diagnosticCount(.Z041));
+}
+
+test "Z041: skip imports quoted identifiers and ignored data" {
+    var linter: Linter = .init(testing.allocator,
+        \\pub const fast = @import("ReleaseFast.zig");
+        \\pub const @"ReleaseFast" = 1;
+        \\// zig test -OReleaseFast
+        \\pub const data = "ReleaseFast"; // ziglint-ignore: Z041
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z041));
 }
 // ziglint-ignore-end: Z041
 

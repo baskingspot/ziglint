@@ -17,6 +17,10 @@ Changes a user of ziglint notices, newest first, in the
 
 ### Changed
 
+- Z029 and Z038 resolve calls through local value receivers, and parameter
+  mapping distinguishes static `Type.method()` calls from value methods. The
+  current org sweep adds six Z029 findings (five in `tls`, one in `image`)
+  and one Z038 finding in `grpc`'s `readiness.zig`.
 - `--verbose` prints one module graph time per directory, and no longer prints
   a type resolver time.
 

@@ -2342,6 +2342,18 @@ pub fn resolveFnReturnType(
     return self.resolveReturnType(tree, proto, module_path, self_type);
 }
 
+/// Whether a resolved std container has a field or enum member. Null means
+/// the std source is unavailable, so the caller cannot make a version claim.
+pub fn stdTypeHasField(self: *TypeResolver, struct_type: TypeInfo, field_name: []const u8) ?bool {
+    const s = switch (struct_type) {
+        .std_type => |s| s,
+        else => return null,
+    };
+    const scope = self.resolveStdScopePath(s.path) orelse return null;
+    const mod = self.graph.getModule(scope.module_path) orelse return null;
+    return findFieldNode(&mod.tree, scope.container, field_name) != null;
+}
+
 /// The type of a field declared on `struct_type`, resolved to a TypeInfo.
 pub fn fieldType(self: *TypeResolver, struct_type: TypeInfo, field_name: []const u8) TypeInfo {
     switch (struct_type) {

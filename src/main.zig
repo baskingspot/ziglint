@@ -367,7 +367,7 @@ fn lintDirectory(
     const gitignore = loadGitignore(allocator, io, dir);
     defer if (gitignore) |g| allocator.free(g);
 
-    // Collect all .zig files first
+    // Collect all Zig and ZON files first
     var files: std.ArrayList([]const u8) = .empty;
     defer {
         for (files.items) |f| allocator.free(f);
@@ -389,7 +389,7 @@ fn lintDirectory(
         } orelse break;
         if (shouldSkip(entry.path, gitignore)) continue;
         if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.basename, ".zig")) continue;
+        if (!isZigOrZon(entry.basename)) continue;
 
         const full_path = Io.Dir.path.join(allocator, &.{ path, entry.path }) catch continue;
         files.append(allocator, full_path) catch {
@@ -1402,7 +1402,7 @@ fn printUsage(writer: *Io.Writer) !void {
         \\  -h, --help            Show this help message.
         \\  -v, --version         Show version.
         \\
-        \\Directories are scanned recursively for .zig files; `fmt` also handles .zon.
+        \\Directories are scanned recursively for .zig and .zon files; `fmt` handles both.
         \\
     );
 }
@@ -1515,6 +1515,38 @@ test "lintDirectory skips zig-pkg without a config" {
         ),
     );
     try testing.expectEqualStrings("", writer.buffered());
+}
+
+test "lintDirectory includes zon files" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "build.zig.zon",
+        .data = ".{ .optimize = ." ++ "ReleaseFast }\n", // ziglint-ignore: Z041
+    });
+    const path = try testing.allocator.print(
+        ".zig-cache/tmp/{s}",
+        .{tmp.sub_path},
+    );
+    defer testing.allocator.free(path);
+
+    var buffer: [1024]u8 = undefined;
+    var writer: Io.Writer = .fixed(&buffer);
+    const config: Config = .{};
+    try testing.expectEqual(
+        @as(usize, 1),
+        try lintDirectory(
+            testing.allocator,
+            testing.io,
+            path,
+            null,
+            &config,
+            false,
+            null,
+            &writer,
+        ),
+    );
+    try testing.expect(std.mem.find(u8, writer.buffered(), "Z041") != null);
 }
 
 test "parseLibDirFromZigEnv" {
