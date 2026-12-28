@@ -324,6 +324,7 @@ pub fn lint(self: *Linter) void {
 
     const checks_start = if (timer) |t| timerRead(self.io.?, t) else 0;
     self.checkDeprecations();
+    self.checkLegacyOptimizeModes();
     self.checkUnusedImports();
     self.checkUnusedDecls();
     self.checkAliasUsage();
@@ -3213,8 +3214,40 @@ fn expectedValueType(self: *Linter, node: Ast.Node.Index) ?TypeResolver.TypeInfo
             const info = unwrapTargetType(resolver.fieldType(outer, field.name));
             return if (info == .unknown) null else info;
         },
+        .call_one, .call_one_comma, .call, .call_comma => {
+            return self.expectedCallArgType(parent, node);
+        },
         else => return null,
     }
+}
+
+fn expectedCallArgType(
+    self: *Linter,
+    call_node: Ast.Node.Index,
+    arg_node: Ast.Node.Index,
+) ?TypeResolver.TypeInfo {
+    const resolver = self.type_resolver orelse return null;
+    var call_buf: [1]Ast.Node.Index = undefined;
+    const call = self.tree.fullCall(&call_buf, call_node) orelse return null;
+    const resolved = self.resolveCalledFnProto(call.ast.fn_expr) orelse return null;
+
+    var fn_buf: [1]Ast.Node.Index = undefined;
+    const fn_proto = resolved.tree.fullFnProto(&fn_buf, resolved.fn_node) orelse return null;
+    var params = fn_proto.iterate(resolved.tree);
+    if (self.tree.nodeTag(call.ast.fn_expr) == .field_access) _ = params.next();
+
+    for (call.ast.params) |arg| {
+        const param = params.next() orelse return null;
+        if (arg != arg_node) continue;
+        const type_node = param.type_expr orelse return null;
+        const info = resolver.typeNodeInContext(
+            resolved.module_path orelse return null,
+            type_node,
+            resolved.fn_node,
+        );
+        return if (info == .unknown) null else info;
+    }
+    return null;
 }
 
 fn findStructInitParent(self: *Linter, child: Ast.Node.Index) ?Ast.Node.Index {
@@ -4381,6 +4414,7 @@ fn checkRedundantAsInCallArgs(self: *Linter, node: Ast.Node.Index) void {
 
 const ResolvedFnProto = struct {
     tree: *const Ast,
+    module_path: ?[]const u8,
     fn_node: Ast.Node.Index,
 };
 
@@ -4395,7 +4429,11 @@ fn resolveCalledFnProto(self: *Linter, callee_expr: Ast.Node.Index) ?ResolvedFnP
                 const fn_proto = self.tree.fullFnProto(&buf, decl_node) orelse continue;
                 const name_token = fn_proto.name_token orelse continue;
                 if (std.mem.eql(u8, self.tree.tokenSlice(name_token), fn_name)) {
-                    return .{ .tree = &self.tree, .fn_node = decl_node };
+                    return .{
+                        .tree = &self.tree,
+                        .module_path = self.module_path,
+                        .fn_node = decl_node,
+                    };
                 }
             }
         },
@@ -4405,13 +4443,20 @@ fn resolveCalledFnProto(self: *Linter, callee_expr: Ast.Node.Index) ?ResolvedFnP
             const data = self.tree.nodeData(callee_expr).node_and_token;
             const receiver_node = data[0];
             const method_name = self.tree.tokenSlice(data[1]);
-            const receiver_type = resolver.typeOf(mod_path, receiver_node);
+            const receiver_type = if (self.tree.nodeTag(receiver_node) == .identifier)
+                self.lvalueType(receiver_node) orelse return null
+            else
+                resolver.typeOf(mod_path, receiver_node);
             const method_def = resolver.findMethodDef(
                 receiver_type,
                 method_name,
             ) orelse return null;
             const mod = resolver.graph.getModule(method_def.module_path) orelse return null;
-            return .{ .tree = &mod.tree, .fn_node = method_def.node };
+            return .{
+                .tree = &mod.tree,
+                .module_path = method_def.module_path,
+                .fn_node = method_def.node,
+            };
         },
         else => {},
     }
@@ -4580,6 +4625,190 @@ fn checkCallArgs(self: *Linter, node: Ast.Node.Index) void {
 
         self.checkRedundantType(arg, false);
     }
+}
+
+/// Z041: capitalized optimize modes are deprecated constants in Zig 0.17.
+/// Code needs a resolved result type because another enum can use the same
+/// member names. Comments and strings get a narrower textual pass below.
+fn checkLegacyOptimizeModes(self: *Linter) void {
+    if (!self.config.isRuleEnabled(.Z041)) return;
+
+    for (0..self.tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        switch (self.tree.nodeTag(node)) {
+            .enum_literal => self.checkLegacyOptimizeEnumLiteral(node),
+            .field_access => self.checkLegacyOptimizeFieldAccess(node),
+            else => {},
+        }
+    }
+
+    self.checkLegacyOptimizeText();
+}
+
+fn checkLegacyOptimizeEnumLiteral(self: *Linter, node: Ast.Node.Index) void {
+    const token = self.tree.nodeMainToken(node);
+    const name = self.tree.tokenSlice(token);
+    _ = rules.legacyOptimizeModeReplacement(name) orelse return;
+    const expected = self.expectedValueType(node) orelse return;
+    if (!isLegacyOptimizeType(expected)) return;
+
+    self.report(self.tree.tokenLocation(0, token), .Z041, name);
+}
+
+fn checkLegacyOptimizeFieldAccess(self: *Linter, node: Ast.Node.Index) void {
+    const resolver = self.type_resolver orelse return;
+    const mod_path = self.module_path orelse return;
+    const data = self.tree.nodeData(node).node_and_token;
+    const name = self.tree.tokenSlice(data[1]);
+    _ = rules.legacyOptimizeModeReplacement(name) orelse return;
+    if (!isLegacyOptimizeType(resolver.typeOf(mod_path, data[0]))) return;
+
+    self.report(self.tree.tokenLocation(0, data[1]), .Z041, name);
+}
+
+fn isLegacyOptimizeType(info: TypeResolver.TypeInfo) bool {
+    const path = switch (unwrapTargetType(info)) {
+        .std_type => |s| s.path,
+        else => return false,
+    };
+    const optimize_paths = [_][]const u8{
+        "lang.Optimize",
+        "lang.OptimizeMode",
+        "builtin.Optimize",
+        "builtin.OptimizeMode",
+    };
+    for (optimize_paths) |optimize_path| {
+        if (std.mem.eql(u8, path, optimize_path)) return true;
+    }
+    return false;
+}
+
+/// Scans only comments and string literals. Code goes through the AST above,
+/// so a textual match cannot turn another enum's member into a diagnostic.
+fn checkLegacyOptimizeText(self: *Linter) void {
+    var i: usize = 0;
+    var line: usize = 0;
+    var line_start: usize = 0;
+
+    while (i < self.source.len) {
+        switch (self.source[i]) {
+            '"' => {
+                const end = @min(skipQuoted(self.source, i, '"'), self.source.len);
+                self.checkLegacyOptimizeTextSegment(i, end, line, line_start);
+                i = end;
+            },
+            '\'' => i = skipQuoted(self.source, i, '\''),
+            '\\' => {
+                if (i + 1 < self.source.len and self.source[i + 1] == '\\') {
+                    var end = i;
+                    while (end < self.source.len and self.source[end] != '\n') end += 1;
+                    self.checkLegacyOptimizeTextSegment(i, end, line, line_start);
+                    i = end;
+                } else i += 1;
+            },
+            '/' => {
+                if (i + 1 >= self.source.len or self.source[i + 1] != '/') {
+                    i += 1;
+                    continue;
+                }
+                var end = i;
+                while (end < self.source.len and self.source[end] != '\n') end += 1;
+                self.checkLegacyOptimizeTextSegment(i, end, line, line_start);
+                i = end;
+            },
+            '\n' => {
+                line += 1;
+                i += 1;
+                line_start = i;
+            },
+            else => i += 1,
+        }
+    }
+}
+
+fn checkLegacyOptimizeTextSegment(
+    self: *Linter,
+    start: usize,
+    end: usize,
+    line: usize,
+    line_start: usize,
+) void {
+    const text = self.source[start..end];
+    var i: usize = 0;
+    while (i < text.len) {
+        if (!isLegacyOptimizeIdentByte(text[i])) {
+            i += 1;
+            continue;
+        }
+        const word_start = i;
+        while (i < text.len and isLegacyOptimizeIdentByte(text[i])) i += 1;
+        const name = text[word_start..i];
+        _ = rules.legacyOptimizeModeReplacement(name) orelse continue;
+        if (!legacyOptimizeTextContext(text, word_start, name)) continue;
+
+        self.report(.{
+            .line = line,
+            .column = start + word_start - line_start,
+            .line_start = line_start,
+            .line_end = end,
+        }, .Z041, name);
+    }
+}
+
+fn isLegacyOptimizeIdentByte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_';
+}
+
+/// Bare release names are old optimize terminology even in prose. `Debug`
+/// and dot-qualified names need optimize syntax, which keeps examples for
+/// unrelated enums quiet.
+fn legacyOptimizeTextContext(text: []const u8, word_start: usize, name: []const u8) bool {
+    const previous = previousNonSpace(text, word_start);
+    if (std.mem.eql(u8, name, "Debug")) {
+        return isLegacyOptimizeTextReference(text, word_start);
+    }
+    if (previous) |index| {
+        if (text[index] == '.') return isLegacyOptimizeTextReference(text, word_start);
+    }
+    return true;
+}
+
+fn isLegacyOptimizeTextReference(text: []const u8, word_start: usize) bool {
+    const previous = previousNonSpace(text, word_start) orelse return false;
+    if (text[previous] == '.') {
+        const before_dot = previousNonSpace(text, previous) orelse return false;
+        if (text[before_dot] == '=') {
+            return std.mem.eql(u8, trailingWord(text, before_dot), "optimize");
+        }
+        const receiver = trailingWord(text, previous);
+        return std.mem.eql(u8, receiver, "Optimize") or
+            std.mem.eql(u8, receiver, "OptimizeMode");
+    }
+    if (text[previous] == '=') {
+        const word = trailingWord(text, previous);
+        return std.mem.eql(u8, word, "optimize") or
+            std.mem.eql(u8, word, "Doptimize");
+    }
+    return text[previous] == 'O' and previous > 0 and text[previous - 1] == '-';
+}
+
+fn previousNonSpace(text: []const u8, start: usize) ?usize {
+    var i = start;
+    while (i > 0) {
+        i -= 1;
+        if (!isSpaceTab(text[i])) return i;
+    }
+    return null;
+}
+
+fn trailingWord(text: []const u8, start: usize) []const u8 {
+    var end = start;
+    while (end > 0 and isSpaceTab(text[end - 1])) end -= 1;
+    var word_start = end;
+    while (word_start > 0 and isLegacyOptimizeIdentByte(text[word_start - 1])) {
+        word_start -= 1;
+    }
+    return text[word_start..end];
 }
 
 /// Reports every deprecated declaration reference in the file.
@@ -7433,6 +7662,144 @@ test "Z040: PascalCase file with top-level fields is ok" {
     linter.lint();
     try testing.expectEqual(0, linter.diagnosticCount(.Z040));
 }
+
+// The fixtures exercise the text scanner, so ignore their outer source only.
+// ziglint-ignore-start: Z041
+test "Z041: report every capitalized optimize mode literal" {
+    try testing.expectEqual(4, try lintWithSemantics(.Z041,
+        \\const std = @import("std");
+        \\pub const a: std.lang.Optimize = .Debug;
+        \\pub const b: std.lang.Optimize = .ReleaseSafe;
+        \\pub const c: std.lang.Optimize = .ReleaseFast;
+        \\pub const d: std.lang.Optimize = .ReleaseSmall;
+    ));
+}
+
+test "Z041: report qualified deprecated optimize constants" {
+    try testing.expectEqual(2, try lintWithSemantics(.Z041,
+        \\const std = @import("std");
+        \\pub const a = std.lang.Optimize.Debug;
+        \\pub const b = std.builtin.OptimizeMode.ReleaseFast;
+    ));
+}
+
+test "Z041: allow capitalized members of another enum" {
+    try testing.expectEqual(0, try lintWithSemantics(.Z041,
+        \\const Mode = enum { Debug, ReleaseFast };
+        \\const Options = struct { optimize: Mode };
+        \\fn createModule(options: Options) void { _ = options; }
+        \\fn build() void { createModule(.{ .optimize = .Debug }); }
+        \\pub const mode: Mode = .ReleaseFast;
+    ));
+}
+
+test "Z041: report old names in comments and strings" {
+    var linter: Linter = .init(testing.allocator,
+        \\// zig build -Doptimize=Debug
+        \\// ReleaseSafe and ReleaseFast and ReleaseSmall
+        \\pub const description = "ReleaseFast";
+        \\pub const command = "zig build -Doptimize=ReleaseSmall";
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(6, linter.diagnosticCount(.Z041));
+}
+
+test "Z041: ignore unrelated names in prose and strings" {
+    var linter: Linter = .init(testing.allocator,
+        \\// Mode.Debug and Mode.ReleaseFast are names here.
+        \\pub const debug_name = "Debug";
+        \\pub const member_name = ".ReleaseFast";
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z041));
+}
+
+test "Z041: honor an inline ignore in a comment" {
+    var linter: Linter = .init(testing.allocator,
+        \\// ziglint-ignore: Z041
+        \\// zig build -Doptimize=ReleaseFast
+        \\pub const answer = 42;
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z041));
+}
+
+test "Z041: scan zon comments" {
+    var linter: Linter = .init(
+        testing.allocator,
+        "// zig build -Doptimize=ReleaseSmall\n",
+        "build.zig.zon",
+        null,
+    );
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z041));
+}
+
+fn writeOptimizeStdlib(tmp_dir: *testing.TmpDir) ![:0]u8 {
+    try tmp_dir.dir.createDirPath(testing.io, "lib/std/Build");
+    try tmp_dir.dir.writeFile(testing.io, .{
+        .sub_path = "lib/std/std.zig",
+        .data =
+        \\pub const lang = @import("lang.zig");
+        \\pub const builtin = lang;
+        \\pub const Build = @import("Build.zig");
+        ,
+    });
+    try tmp_dir.dir.writeFile(testing.io, .{
+        .sub_path = "lib/std/lang.zig",
+        .data = "pub const Optimize = enum { debug, safe, fast, small };\n",
+    });
+    try tmp_dir.dir.writeFile(testing.io, .{
+        .sub_path = "lib/std/Build.zig",
+        .data =
+        \\pub const Module = @import("Build/Module.zig");
+        \\pub fn createModule(self: *@This(), options: Module.CreateOptions) void {
+        \\    _ = .{ self, options };
+        \\}
+        ,
+    });
+    try tmp_dir.dir.writeFile(testing.io, .{
+        .sub_path = "lib/std/Build/Module.zig",
+        .data =
+        \\const std = @import("std");
+        \\pub const CreateOptions = struct { optimize: ?std.builtin.Optimize = null };
+        ,
+    });
+    return tmp_dir.dir.realPathFileAlloc(testing.io, "lib", testing.allocator);
+}
+
+test "Z041: resolve optimize fields in build options" {
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const lib_path = try writeOptimizeStdlib(&tmp_dir);
+    defer testing.allocator.free(lib_path);
+
+    const source =
+        \\const std = @import("std");
+        \\pub fn build(b: *std.Build) void {
+        \\    _ = b.createModule(.{ .optimize = .ReleaseFast });
+        \\    _ = b.createModule(.{ .optimize = .Debug });
+        \\}
+    ;
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "build.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "build.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, lib_path);
+    defer graph.deinit();
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+    var linter: Linter = .initWithSemantics(testing.allocator, source, path, &resolver, path, null);
+    defer linter.deinit();
+    linter.lint();
+
+    try testing.expectEqual(2, linter.diagnosticCount(.Z041));
+}
+// ziglint-ignore-end: Z041
 
 test "Z010: detect explicit struct in return" {
     var linter: Linter = .init(

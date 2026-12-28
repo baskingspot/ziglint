@@ -7,6 +7,10 @@ Changes a user of ziglint notices, newest first, in the
 
 ### Added
 
+- Z041 reports the deprecated capitalized optimize mode names in `.zig` and
+  `.zon` code, comments, and string literals. Code uses the resolved optimize
+  type, so another enum's `.Debug` or `.ReleaseFast` does not report. The rule
+  is on by default and recommends `debug`, `safe`, `fast`, and `small`.
 - ziglint is a Zig module. `@import("ziglint").lint` runs the rules on the
   files you give it and returns the diagnostics, with their fixes. It does not
   print or read `.ziglint.zon`.

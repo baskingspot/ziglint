@@ -2345,6 +2345,13 @@ pub fn resolveFnReturnType(
 /// The type of a field declared on `struct_type`, resolved to a TypeInfo.
 pub fn fieldType(self: *TypeResolver, struct_type: TypeInfo, field_name: []const u8) TypeInfo {
     switch (struct_type) {
+        .std_type => |s| {
+            const scope = self.resolveStdScopePath(s.path) orelse return .unknown;
+            const mod = self.graph.getModule(scope.module_path) orelse return .unknown;
+            const field_node = findFieldNode(&mod.tree, scope.container, field_name) orelse
+                return .unknown;
+            return self.resolveFieldTypeNode(&mod.tree, field_node, mod.path, struct_type);
+        },
         .user_type => |u| {
             self.graph.addModulePublic(u.module_path);
             const mod = self.graph.getModule(u.module_path) orelse return .unknown;

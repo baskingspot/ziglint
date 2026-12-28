@@ -49,6 +49,7 @@ pub const Rule = enum(u16) {
     Z038 = 38,
     Z039 = 39,
     Z040 = 40,
+    Z041 = 41,
 
     /// Returns the config struct type for this rule.
     /// All config types have `enabled: bool` (default varies per rule).
@@ -418,9 +419,29 @@ pub const Rule = enum(u16) {
                 "file {s}'{s}'{s} has no top-level fields and should be lowercase",
                 .{ y, context, r },
             ),
+            .Z041 => {
+                const replacement = legacyOptimizeModeReplacement(context) orelse unreachable;
+                try writer.print(
+                    "optimize mode {s}'{s}'{s} is deprecated; use {s}'{s}'{s}",
+                    .{ y, context, r, y, replacement, r },
+                );
+            },
         }
     }
 };
+
+// The match table and its tests necessarily use the old spellings.
+// ziglint-ignore-start: Z041
+pub fn legacyOptimizeModeReplacement(name: []const u8) ?[]const u8 {
+    const replacements: std.StaticStringMap([]const u8) = .initComptime(.{
+        .{ "Debug", "debug" },
+        .{ "ReleaseSafe", "safe" },
+        .{ "ReleaseFast", "fast" },
+        .{ "ReleaseSmall", "small" },
+    });
+    return replacements.get(name);
+}
+// ziglint-ignore-end: Z041
 
 // ast-grep-ignore: public-struct-field-default -- a comptime table; no caller constructs one
 pub const TestingExpectPattern = struct {
@@ -798,6 +819,20 @@ test "Z034 recommends writeAll for literal prints" {
         output.written(),
     );
 }
+
+// ziglint-ignore-start: Z041 -- diagnostic fixture
+test "Z041 recommends the lowercase optimize mode" {
+    var output: Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+
+    try Rule.Z041.writeMessage(&output.writer, "ReleaseFast", false);
+
+    try testing.expectEqualStrings(
+        "optimize mode 'ReleaseFast' is deprecated; use 'fast'",
+        output.written(),
+    );
+}
+// ziglint-ignore-end: Z041
 
 test "Z038 recommends an anonymous call when no annotation is added" {
     var output: Io.Writer.Allocating = .init(testing.allocator);
