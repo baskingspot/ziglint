@@ -12,8 +12,8 @@
             .hash = "cli-0.4.0-nGM5m7AQAQCI1x9m-vfTPk0vwfkSxK2Es2NdViVU0wFS",
         },
         .stdx = .{
-            .url = "https://baskingspot.dev/stdx/v0.11.0.tar.gz",
-            .hash = "stdx-0.11.0-CcWegjHbGAAN1ghNnJlXKWPI3Hv_2E1Tk9AUE9uJIuUR",
+            .url = "https://baskingspot.dev/stdx/v0.12.0.tar.gz",
+            .hash = "stdx-0.12.0-CcWegndgGQDZk_VjaOmxKS6jw5rpVBkYNQLCpg3EDOV7",
         },
         // Lazy: only this repo's own `zig build test` uses it, so a consumer
         // that runs `ziglint.addLint` never fetches the runner.

@@ -31,7 +31,7 @@ let
         ../build.zig.zon
       ];
     };
-    hash = "sha256-KDWJz26xgWHq9CnyOC6LkwZ6Iiy7qPazdvglY2cse+M=";
+    hash = "sha256-85RGgvoPrN8PUiVWzyVvgSi4/vHSVQ9hM+bXK8XJvJ8=";
   };
 in
 stdenv.mkDerivation {
