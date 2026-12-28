@@ -26,8 +26,8 @@
           ...
         }:
         let
-          # zigPackages, the fixed-output derivation for the package set, is
-          # in the org overlay.
+          # zigPackages and zigPackage, the package set and the derivation,
+          # are in the org overlay.
           orgPkgs = pkgs.extend inputs.baskingspot.overlays.default;
         in
         {

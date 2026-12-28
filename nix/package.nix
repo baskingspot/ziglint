@@ -4,24 +4,13 @@
 # The Zig dependencies are one directory from the shared `zigPackages`
 # fixed-output derivation: `zig build --fetch=all` assembles it, and one hash
 # covers every dependency. `just nix-hash` prints the new hash after a bump.
-#
-# The version is passed in from build.zig.zon, which release-prep.py rewrites:
-# a Nix build has no `.git`, so `git describe` cannot answer. If that line ever
-# stops matching, this evaluation fails instead of shipping a stale version.
 {
   lib,
-  stdenv,
   zig_0_17,
   zigPackages,
+  zigPackage,
 }:
 let
-  version = lib.head (
-    builtins.match ''[ ]*\.version = "([^"]+)".*'' (
-      lib.findFirst (line: lib.hasInfix ".version = " line) "" (
-        lib.splitString "\n" (builtins.readFile ../build.zig.zon)
-      )
-    )
-  );
   packageSet = zigPackages {
     zig = zig_0_17;
     src = lib.fileset.toSource {
@@ -34,9 +23,8 @@ let
     hash = "sha256-85RGgvoPrN8PUiVWzyVvgSi4/vHSVQ9hM+bXK8XJvJ8=";
   };
 in
-stdenv.mkDerivation {
+zigPackage {
   pname = "ziglint";
-  inherit version;
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
@@ -45,17 +33,13 @@ stdenv.mkDerivation {
       ../src
     ];
   };
-  nativeBuildInputs = [ zig_0_17.hook ];
-  zigBuildFlags = [
-    "-Dversion=${version}"
-    "--system"
-    "${packageSet}"
-  ];
+  zig = zig_0_17;
+  inherit packageSet;
+  passVersion = true;
   meta = {
     description = "A linter for Zig, to keep an agent on the house style";
     homepage = "https://github.com/baskingspot/ziglint";
     license = lib.licenses.mit;
     mainProgram = "ziglint";
-    platforms = lib.platforms.unix;
   };
 }
