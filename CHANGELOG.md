@@ -26,6 +26,8 @@ Changes a user of ziglint notices, newest first, in the
 
 ### Fixed
 
+- Self-referential declarations such as `const testing = testing;` no
+  longer crash the type resolver. The declaration is skipped.
 - Z011 reports deprecated const and type references, not only calls.
   `std.debug.runtime_safety` in an initializer or condition now reports. The
   compiler `@import("builtin")` module is no longer mistaken for the

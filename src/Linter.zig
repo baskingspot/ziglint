@@ -14024,3 +14024,43 @@ test "Z038: allow a discarded result" {
         \\}
     ));
 }
+
+test "self-referential const is skipped cleanly" {
+    const source = "const testing = testing;\n";
+
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+
+    var linter: Linter = .initWithSemantics(testing.allocator, source, path, &resolver, path, null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(@as(usize, 0), linter.diagnostics.items.len);
+}
+
+test "self-referential declaration forms do not crash the linter" {
+    try testing.expectEqual(0, try lintWithSemantics(.Z003,
+        \\const a = b;
+        \\const b = a;
+    ));
+    try testing.expectEqual(0, try lintWithSemantics(.Z003,
+        \\const Node = struct { next: ?*Node };
+    ));
+    try testing.expectEqual(0, try lintWithSemantics(.Z003,
+        \\fn f() void {
+        \\    const testing = testing;
+        \\    _ = testing;
+        \\}
+    ));
+    try testing.expectEqual(0, try lintWithSemantics(.Z003,
+        \\const Foo = Foo.Bar;
+    ));
+}

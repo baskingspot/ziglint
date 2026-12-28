@@ -5,6 +5,7 @@
 //! function return types.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const print = std.debug.print;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -16,6 +17,17 @@ const ModuleGraph = @import("ModuleGraph.zig");
 
 const TypeResolver = @This();
 
+/// A self-referential declaration (`const testing = testing;`, `const a = b;
+/// const b = a;`) would otherwise recurse until the stack overflows. The
+/// static stack holds the nodes currently being resolved; re-entering one
+/// returns unknown. Hitting the cap is treated the same as a cycle.
+const max_resolve_depth = 64;
+
+const ResolveKey = struct {
+    tree: *const Ast,
+    node: Ast.Node.Index,
+};
+
 allocator: Allocator,
 graph: *ModuleGraph,
 /// TypeInfos owned by pointer, slice, and optional children. Method lookup
@@ -26,6 +38,9 @@ owned_types: std.ArrayList(*TypeInfo),
 owned_paths: std.ArrayList([]u8),
 /// Guards `resolveLocalAlias` against a self-referential decl chain.
 local_alias_depth: u8,
+/// Call stack of nodes being resolved, used to stop declaration cycles.
+resolving: [max_resolve_depth]ResolveKey,
+resolving_len: usize,
 
 pub const TypeInfo = union(enum) {
     /// A primitive type like u32, bool, void
@@ -202,7 +217,27 @@ pub fn init(allocator: Allocator, graph: *ModuleGraph) TypeResolver {
         .owned_types = .empty,
         .owned_paths = .empty,
         .local_alias_depth = 0,
+        .resolving = undefined,
+        .resolving_len = 0,
     };
+}
+
+/// Enters a node for type resolution. Returns false when the node is already
+/// on the stack, which means a declaration chain re-entered itself.
+fn enterResolve(self: *TypeResolver, tree: *const Ast, node: Ast.Node.Index) bool {
+    assert(self.resolving_len <= self.resolving.len);
+    for (self.resolving[0..self.resolving_len]) |key| {
+        if (key.tree == tree and key.node == node) return false;
+    }
+    if (self.resolving_len == self.resolving.len) return false;
+    self.resolving[self.resolving_len] = .{ .tree = tree, .node = node };
+    self.resolving_len += 1;
+    return true;
+}
+
+fn leaveResolve(self: *TypeResolver) void {
+    assert(self.resolving_len > 0);
+    self.resolving_len -= 1;
 }
 
 pub const MethodDef = struct {
@@ -779,6 +814,16 @@ fn findMethodInFileAsStruct(
     module_path: []const u8,
     method_name: []const u8,
 ) ?MethodDef {
+    return self.findMethodInFileAsStructDepth(module_path, method_name, 0);
+}
+
+fn findMethodInFileAsStructDepth(
+    self: *TypeResolver,
+    module_path: []const u8,
+    method_name: []const u8,
+    depth: usize,
+) ?MethodDef {
+    if (depth > 8) return null;
     self.graph.addModulePublic(module_path);
     const mod = self.graph.getModule(module_path) orelse return null;
     const tree = &mod.tree;
@@ -816,7 +861,7 @@ fn findMethodInFileAsStruct(
                 // It's an alias like `const ArrayListUnmanaged = ArrayList;`
                 // Follow the alias to find the actual function
                 const alias_target = tree.tokenSlice(tree.nodeMainToken(init_node));
-                return self.findMethodInFileAsStruct(module_path, alias_target);
+                return self.findMethodInFileAsStructDepth(module_path, alias_target, depth + 1);
             } else if (init_tag == .fn_decl) {
                 // Inline function definition
                 var buf: [1]Ast.Node.Index = undefined;
@@ -921,6 +966,9 @@ fn resolveNodeType(
     node: Ast.Node.Index,
     module_path: []const u8,
 ) TypeInfo {
+    if (!self.enterResolve(tree, node)) return .unknown;
+    defer self.leaveResolve();
+
     const tag = tree.nodeTag(node);
 
     return switch (tag) {
@@ -2675,6 +2723,9 @@ fn nodeIsTypeRef(
     node: Ast.Node.Index,
     module_path: []const u8,
 ) bool {
+    if (!self.enterResolve(tree, node)) return false;
+    defer self.leaveResolve();
+
     return switch (tree.nodeTag(node)) {
         .simple_var_decl,
         .aligned_var_decl,
@@ -3779,4 +3830,80 @@ test "findFnInCurrentModule: const alias to function" {
     defer if (doc) |d| testing.allocator.free(d);
     try testing.expect(doc != null);
     try testing.expect(std.mem.find(u8, doc.?, "Deprecated") != null);
+}
+
+test "resolve self-referential declarations without recursing" {
+    const sources = [_][:0]const u8{
+        "const testing = testing;",
+        "const a = b;\nconst b = a;",
+        "const Foo = Foo.Bar;",
+        "const a: a = undefined;",
+    };
+    for (sources) |source| {
+        var tree: Ast = try .parse(testing.allocator, source, .{});
+        defer tree.deinit(testing.allocator);
+
+        var tmp_dir = testing.tmpDir(.{});
+        defer tmp_dir.cleanup();
+
+        try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+        const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+        defer testing.allocator.free(path);
+
+        var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+        defer graph.deinit();
+
+        var resolver: TypeResolver = .init(testing.allocator, &graph);
+        defer resolver.deinit();
+
+        const decl = tree.rootDecls()[0];
+        const type_info = resolver.typeOf(path, decl);
+        try testing.expect(type_info == .unknown);
+        try testing.expect(!resolver.isTypeRef(path, decl));
+    }
+}
+
+test "resolve self-referential struct field without recursing" {
+    const source = "const Node = struct { next: ?*Node };";
+
+    var tree: Ast = try .parse(testing.allocator, source, .{});
+    defer tree.deinit(testing.allocator);
+
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+
+    const type_info = resolver.typeOf(path, tree.rootDecls()[0]);
+    try testing.expect(type_info == .user_type);
+}
+
+test "findFnInCurrentModule stops on a self alias" {
+    const source = "const foo = foo;";
+
+    var tree: Ast = try .parse(testing.allocator, source, .{});
+    defer tree.deinit(testing.allocator);
+
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+
+    try testing.expect(resolver.findFnInCurrentModule(path, "foo") == null);
 }
