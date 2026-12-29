@@ -2483,17 +2483,13 @@ pub fn localValueType(
 
     var scope_node: ?Ast.Node.Index = null;
     var best_span: Ast.TokenIndex = std.math.maxInt(Ast.TokenIndex);
-    for (0..tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
-        const tag = tree.nodeTag(node);
-        if (tag != .fn_decl and tag != .test_decl) continue;
-        const first = tree.firstToken(node);
-        const last = tree.lastToken(node);
-        if (target_token < first or target_token > last) continue;
-        const span = last - first;
+    const index = self.graph.declIndex(mod) catch return null;
+    for (index.scopes) |decl| {
+        if (target_token < decl.first or target_token > decl.last) continue;
+        const span = decl.last - decl.first;
         if (span < best_span) {
             best_span = span;
-            scope_node = node;
+            scope_node = decl.node;
         }
     }
     const scope = scope_node orelse return null;
@@ -2518,28 +2514,20 @@ pub fn localValueType(
     const fn_last = tree.lastToken(scope);
     var found: ?TypeInfo = null;
     var found_token: Ast.TokenIndex = 0;
-    for (0..tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
-        switch (tree.nodeTag(node)) {
-            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
-                const first = tree.firstToken(node);
-                const last = tree.lastToken(node);
-                if (first < fn_first or last > fn_last) continue;
-                const vd = tree.fullVarDecl(node) orelse continue;
-                if (!std.mem.eql(u8, tree.tokenSlice(vd.ast.mut_token + 1), name)) continue;
-                if (first >= target_token or first < found_token) continue;
-                var info: TypeInfo = .unknown;
-                if (vd.ast.type_node.unwrap()) |type_node| {
-                    info = self.resolveReturnNode(tree, type_node, module_path, self_type);
-                } else if (vd.ast.init_node.unwrap()) |init_node| {
-                    info = self.resolveNodeType(tree, init_node, module_path);
-                }
-                if (info == .unknown) continue;
-                found = info;
-                found_token = first;
-            },
-            else => {},
+    for (index.variables) |decl| {
+        if (decl.first < fn_first or decl.last > fn_last) continue;
+        if (decl.first >= target_token or decl.first < found_token) continue;
+        const vd = tree.fullVarDecl(decl.node) orelse continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(vd.ast.mut_token + 1), name)) continue;
+        var info: TypeInfo = .unknown;
+        if (vd.ast.type_node.unwrap()) |type_node| {
+            info = self.resolveReturnNode(tree, type_node, module_path, self_type);
+        } else if (vd.ast.init_node.unwrap()) |init_node| {
+            info = self.resolveNodeType(tree, init_node, module_path);
         }
+        if (info == .unknown) continue;
+        found = info;
+        found_token = decl.first;
     }
     return found;
 }

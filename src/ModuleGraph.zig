@@ -40,6 +40,56 @@ pub const Module = struct {
     source: [:0]const u8,
     tree: Ast,
     zir: ?Zir = null,
+    /// Built by `declIndex`. Cleared when the source changes.
+    decl_index: ?DeclIndex = null,
+};
+
+/// Token ranges for a module's functions, tests, and variables, in node order.
+/// Computing them with `Ast.firstToken` and `Ast.lastToken` on every lookup is
+/// slow.
+pub const DeclIndex = struct {
+    /// Functions and tests.
+    scopes: []const Decl,
+    variables: []const Decl,
+
+    pub const Decl = struct {
+        node: Ast.Node.Index,
+        first: Ast.TokenIndex,
+        last: Ast.TokenIndex,
+    };
+
+    fn init(allocator: Allocator, tree: *const Ast) Allocator.Error!DeclIndex {
+        var scopes: std.ArrayList(Decl) = .empty;
+        errdefer scopes.deinit(allocator);
+        var variables: std.ArrayList(Decl) = .empty;
+        errdefer variables.deinit(allocator);
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            const decls = switch (tag) {
+                .fn_decl, .test_decl => &scopes,
+                .simple_var_decl,
+                .aligned_var_decl,
+                .local_var_decl,
+                .global_var_decl,
+                => &variables,
+                else => continue,
+            };
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+            try decls.append(allocator, .{
+                .node = node,
+                .first = tree.firstToken(node),
+                .last = tree.lastToken(node),
+            });
+        }
+        const owned_scopes = try scopes.toOwnedSlice(allocator);
+        errdefer allocator.free(owned_scopes);
+        return .{ .scopes = owned_scopes, .variables = try variables.toOwnedSlice(allocator) };
+    }
+
+    fn deinit(self: *DeclIndex, allocator: Allocator) void {
+        allocator.free(self.scopes);
+        allocator.free(self.variables);
+        self.* = undefined;
+    }
 };
 
 pub fn init(
@@ -82,6 +132,7 @@ pub fn deinit(self: *ModuleGraph) void {
     while (iter.next()) |entry| {
         const mod = entry.*;
         if (mod.zir) |*zir| zir.deinit(self.allocator);
+        if (mod.decl_index) |*index| index.deinit(self.allocator);
         mod.tree.deinit(self.allocator);
         self.allocator.free(mod.source);
         self.allocator.destroy(mod);
@@ -143,6 +194,10 @@ pub fn setModuleSource(
     if (mod.zir) |*zir| {
         zir.deinit(self.allocator);
         mod.zir = null;
+    }
+    if (mod.decl_index) |*index| {
+        index.deinit(self.allocator);
+        mod.decl_index = null;
     }
     mod.tree.deinit(self.allocator);
     self.allocator.free(mod.source);
@@ -673,6 +728,14 @@ pub fn getModule(self: *ModuleGraph, path: []const u8) ?*const Module {
     return self.modules.get(canonical);
 }
 
+/// Indexes a loaded module's declarations. The result is valid until
+/// `setModuleSource` changes the module.
+pub fn declIndex(self: *ModuleGraph, module: *const Module) Allocator.Error!*const DeclIndex {
+    const owned = self.modules.get(module.path).?;
+    if (owned.decl_index == null) owned.decl_index = try .init(self.allocator, &owned.tree);
+    return &owned.decl_index.?;
+}
+
 pub fn zirCount(self: *const ModuleGraph) usize {
     var count: usize = 0;
     var iter = self.modules.valueIterator();
@@ -905,4 +968,28 @@ test "a loaded module is found after its file is deleted" {
 
     const module = graph.getModule(path) orelse return error.ModuleNotFound;
     try testing.expectEqualStrings("const x = 1;", module.source);
+}
+
+test "declIndex follows a change of the module's source" {
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(testing.io, .{
+        .sub_path = "main.zig",
+        .data = "const a = 1;\nfn f() void {\n    const b = a;\n    _ = b;\n}\n",
+    });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "main.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+    const module = graph.getModule(path).?;
+
+    const before = try graph.declIndex(module);
+    try testing.expectEqual(1, before.scopes.len);
+    try testing.expectEqual(2, before.variables.len);
+
+    try graph.setModuleSource(path, "test {}\nfn f() void {}\n");
+    const after = try graph.declIndex(module);
+    try testing.expectEqual(2, after.scopes.len);
+    try testing.expectEqual(0, after.variables.len);
 }
