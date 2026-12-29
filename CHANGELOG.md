@@ -21,6 +21,8 @@ Changes a user of ziglint notices, newest first, in the
 - Z020 names the innermost struct that contains `@This()`.
 - Z026 allows an empty `catch` inside a `switch` under `defer` or `errdefer`.
 - Files in the standard library that import `std.zig` resolve it as `std`. This changes results for several rules when you lint the standard library itself.
+- Type resolution is much faster. Linting a 300,000-line project on macOS takes
+  less than a tenth of the time.
 - `--verbose` prints one module graph time per directory, and no longer prints
   a type resolver time.
 
