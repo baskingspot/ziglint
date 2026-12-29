@@ -244,8 +244,6 @@ pub const MethodDef = struct {
     module_path: []const u8,
     node: Ast.Node.Index,
     name_token: Ast.TokenIndex,
-    line: u32,
-    column: u32,
 };
 
 pub fn deinit(self: *TypeResolver) void {
@@ -503,13 +501,10 @@ fn methodDefForDecl(
         },
         else => return null,
     };
-    const loc = tree.tokenLocation(0, name_token);
     return .{
         .module_path = module_path,
         .node = decl,
         .name_token = name_token,
-        .line = @intCast(loc.line),
-        .column = @intCast(loc.column),
     };
 }
 
@@ -528,13 +523,10 @@ fn findDeclNodeByName(
             const fn_proto = tree.fullFnProto(&buf, decl) orelse continue;
             const fn_name_token = fn_proto.name_token orelse continue;
             if (std.mem.eql(u8, tree.tokenSlice(fn_name_token), name)) {
-                const loc = tree.tokenLocation(0, fn_name_token);
                 return .{
                     .module_path = module_path,
                     .node = decl,
                     .name_token = fn_name_token,
-                    .line = @intCast(loc.line),
-                    .column = @intCast(loc.column),
                 };
             }
         } else if (tag == .simple_var_decl or tag == .aligned_var_decl or
@@ -543,13 +535,10 @@ fn findDeclNodeByName(
             const var_decl = tree.fullVarDecl(decl) orelse continue;
             const name_token = var_decl.ast.mut_token + 1;
             if (std.mem.eql(u8, tree.tokenSlice(name_token), name)) {
-                const loc = tree.tokenLocation(0, name_token);
                 return .{
                     .module_path = module_path,
                     .node = decl,
                     .name_token = name_token,
-                    .line = @intCast(loc.line),
-                    .column = @intCast(loc.column),
                 };
             }
         }
@@ -824,13 +813,10 @@ fn findMethodInFileAsStructDepth(
             const fn_name_token = fn_proto.name_token orelse continue;
             const fn_name = tree.tokenSlice(fn_name_token);
             if (std.mem.eql(u8, fn_name, method_name)) {
-                const loc = tree.tokenLocation(0, fn_name_token);
                 return .{
                     .module_path = mod.path,
                     .node = decl,
                     .name_token = fn_name_token,
-                    .line = @intCast(loc.line),
-                    .column = @intCast(loc.column),
                 };
             }
         } else if (tag == .simple_var_decl or tag == .aligned_var_decl or
@@ -855,13 +841,10 @@ fn findMethodInFileAsStructDepth(
                 var buf: [1]Ast.Node.Index = undefined;
                 const fn_proto = tree.fullFnProto(&buf, init_node) orelse continue;
                 const fn_name_token = fn_proto.name_token orelse name_token;
-                const loc = tree.tokenLocation(0, fn_name_token);
                 return .{
                     .module_path = mod.path,
                     .node = init_node,
                     .name_token = fn_name_token,
-                    .line = @intCast(loc.line),
-                    .column = @intCast(loc.column),
                 };
             }
         }
@@ -933,13 +916,10 @@ fn findMethodInType(
             const fn_name_token = fn_proto.name_token orelse continue;
             const fn_name = tree.tokenSlice(fn_name_token);
             if (std.mem.eql(u8, fn_name, method_name)) {
-                const loc = tree.tokenLocation(0, fn_name_token);
                 return .{
                     .module_path = module_path,
                     .node = member,
                     .name_token = fn_name_token,
-                    .line = @intCast(loc.line),
-                    .column = @intCast(loc.column),
                 };
             }
         }
@@ -1951,13 +1931,10 @@ fn findFnInScope(self: *TypeResolver, scope: StdScope, name: []const u8, depth: 
             var fb: [1]Ast.Node.Index = undefined;
             const proto = tree.fullFnProto(&fb, decl) orelse return null;
             const nt = proto.name_token orelse return null;
-            const loc = tree.tokenLocation(0, nt);
             return .{
                 .module_path = mod.path,
                 .node = decl,
                 .name_token = nt,
-                .line = @intCast(loc.line),
-                .column = @intCast(loc.column),
             };
         },
         .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
@@ -3307,7 +3284,8 @@ test "find method in user type" {
     const method_def = resolver.findMethodDef(user_type, "getValue");
 
     try testing.expect(method_def != null);
-    try testing.expectEqual(@as(u32, 2), method_def.?.line);
+    const tree = &graph.getModule(path).?.tree;
+    try testing.expectEqual(2, tree.tokenLocation(0, method_def.?.name_token).line);
 }
 
 test "find method not found returns null" {
