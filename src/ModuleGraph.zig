@@ -20,6 +20,9 @@ root_dir: []const u8,
 /// Each module is its own allocation: the resolver keeps pointers to a
 /// module's tree while it loads others, which grows this map.
 modules: std.StringHashMapUnmanaged(*Module),
+/// Canonical paths, keyed by the path that was looked up. Caching them avoids
+/// repeated `realpath` calls, which are slow on macOS.
+canonical_paths: std.StringHashMapUnmanaged([:0]const u8),
 /// Environment for package lookup (`ZIG_LOCAL_PKG_DIR`, `HOME`). Null in
 /// tests and callers with no environment map; repo-local `zig-pkg/` still works.
 environ_map: ?*const std.process.Environ.Map,
@@ -32,6 +35,7 @@ const ProjectMap = struct {
 };
 
 pub const Module = struct {
+    /// Owned by `canonical_paths`.
     path: [:0]const u8,
     source: [:0]const u8,
     tree: Ast,
@@ -64,6 +68,7 @@ pub fn initEnv(
         .zig_lib_path = zig_lib_path,
         .root_dir = root_dir,
         .modules = .empty,
+        .canonical_paths = .empty,
         .environ_map = environ_map,
         .project_maps = .empty,
     };
@@ -79,10 +84,15 @@ pub fn deinit(self: *ModuleGraph) void {
         if (mod.zir) |*zir| zir.deinit(self.allocator);
         mod.tree.deinit(self.allocator);
         self.allocator.free(mod.source);
-        self.allocator.free(mod.path);
         self.allocator.destroy(mod);
     }
     self.modules.deinit(self.allocator);
+    var path_iter = self.canonical_paths.iterator();
+    while (path_iter.next()) |entry| {
+        self.allocator.free(entry.key_ptr.*);
+        self.allocator.free(entry.value_ptr.*);
+    }
+    self.canonical_paths.deinit(self.allocator);
     var project_it = self.project_maps.iterator();
     while (project_it.next()) |entry| {
         self.allocator.free(entry.key_ptr.*);
@@ -95,6 +105,19 @@ pub fn deinit(self: *ModuleGraph) void {
     }
     self.project_maps.deinit(self.allocator);
     self.* = undefined;
+}
+
+/// Resolves symbolic links in `path` and returns its absolute path. The graph
+/// owns the result. Failures are not cached.
+pub fn canonicalPath(self: *ModuleGraph, path: []const u8) ![:0]const u8 {
+    if (self.canonical_paths.get(path)) |canonical| return canonical;
+
+    const canonical = try Io.Dir.cwd().realPathFileAlloc(self.io, path, self.allocator);
+    errdefer self.allocator.free(canonical);
+    const key = try self.allocator.dupe(u8, path);
+    errdefer self.allocator.free(key);
+    try self.canonical_paths.putNoClobber(self.allocator, key, canonical);
+    return canonical;
 }
 
 pub fn addModulePublic(self: *ModuleGraph, path: []const u8) void {
@@ -110,12 +133,7 @@ pub fn setModuleSource(
     module_path: []const u8,
     source: [:0]const u8,
 ) !void {
-    const canonical = try Io.Dir.cwd().realPathFileAlloc(
-        self.io,
-        module_path,
-        self.allocator,
-    );
-    defer self.allocator.free(canonical);
+    const canonical = try self.canonicalPath(module_path);
     const mod = self.modules.get(canonical) orelse return error.UnknownModule;
     if (std.mem.eql(u8, mod.source, source)) return;
 
@@ -134,12 +152,8 @@ pub fn setModuleSource(
 }
 
 fn addModule(self: *ModuleGraph, path: []const u8) !void {
-    const canonical = try Io.Dir.cwd().realPathFileAlloc(self.io, path, self.allocator);
-
-    if (self.modules.contains(canonical)) {
-        self.allocator.free(canonical);
-        return;
-    }
+    const canonical = try self.canonicalPath(path);
+    if (self.modules.contains(canonical)) return;
 
     const source = Io.Dir.cwd().readFileAllocOptions(
         self.io,
@@ -150,7 +164,6 @@ fn addModule(self: *ModuleGraph, path: []const u8) !void {
         0,
     ) catch |err| {
         std.log.warn("cannot read '{s}': {}", .{ canonical, err });
-        self.allocator.free(canonical);
         return;
     };
 
@@ -158,7 +171,6 @@ fn addModule(self: *ModuleGraph, path: []const u8) !void {
         .mode = if (std.mem.endsWith(u8, path, ".zon")) .zon else .zig,
     }) catch {
         self.allocator.free(source);
-        self.allocator.free(canonical);
         return;
     };
 
@@ -656,13 +668,8 @@ pub fn moduleCount(self: *const ModuleGraph) usize {
     return self.modules.count();
 }
 
-pub fn getModule(self: *const ModuleGraph, path: []const u8) ?*const Module {
-    const canonical = Io.Dir.cwd().realPathFileAlloc(
-        self.io,
-        path,
-        self.allocator,
-    ) catch return null;
-    defer self.allocator.free(canonical);
+pub fn getModule(self: *ModuleGraph, path: []const u8) ?*const Module {
+    const canonical = self.canonicalPath(path) catch return null;
     return self.modules.get(canonical);
 }
 
@@ -883,4 +890,19 @@ test "resolve package import from build.zig.zon dependency" {
     defer graph.deinit();
 
     try testing.expectEqual(2, graph.moduleCount());
+}
+
+test "a loaded module is found after its file is deleted" {
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "main.zig", .data = "const x = 1;" });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "main.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+    try tmp_dir.dir.deleteFile(testing.io, "main.zig");
+
+    const module = graph.getModule(path) orelse return error.ModuleNotFound;
+    try testing.expectEqualStrings("const x = 1;", module.source);
 }

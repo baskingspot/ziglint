@@ -760,22 +760,10 @@ fn findDeclInModule(
                                 self.allocator,
                                 &.{ module_dir, import_str },
                             ) catch continue;
-                            const canonical = Io.Dir.cwd().realPathFileAlloc(
-                                self.graph.io,
-                                resolved,
-                                self.allocator,
-                            ) catch {
-                                self.allocator.free(resolved);
-                                continue;
-                            };
-                            const canonical_copy = self.allocator.dupe(u8, canonical) catch {
-                                self.allocator.free(canonical);
-                                self.allocator.free(resolved);
-                                continue;
-                            };
-                            self.allocator.free(canonical);
-                            self.allocator.free(resolved);
-                            return .{ .import_path = canonical_copy };
+                            defer self.allocator.free(resolved);
+                            const canonical = self.graph.canonicalPath(resolved) catch continue;
+                            const owned = self.allocator.dupe(u8, canonical) catch continue;
+                            return .{ .import_path = owned };
                         }
                     }
                 }
