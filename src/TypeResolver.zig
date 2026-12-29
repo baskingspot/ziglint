@@ -391,7 +391,7 @@ pub fn findStdlibAliasDecl(
 
         const var_decl = tree.fullVarDecl(decl) orelse continue;
         const name_token = var_decl.ast.mut_token + 1;
-        if (!std.mem.eql(u8, tree.tokenSlice(name_token), name)) continue;
+        if (!tokenIs(tree, name_token, name)) continue;
 
         const init_node = var_decl.ast.init_node.unwrap() orelse continue;
         if (tree.nodeTag(init_node) != .field_access) continue;
@@ -428,11 +428,11 @@ pub fn findModuleDecl(
                 var buf: [1]Ast.Node.Index = undefined;
                 const fn_proto = tree.fullFnProto(&buf, decl) orelse continue;
                 const name_token = fn_proto.name_token orelse continue;
-                if (!std.mem.eql(u8, tree.tokenSlice(name_token), name)) continue;
+                if (!tokenIs(tree, name_token, name)) continue;
             },
             .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
                 const var_decl = tree.fullVarDecl(decl) orelse continue;
-                if (!std.mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token + 1), name)) continue;
+                if (!tokenIs(tree, var_decl.ast.mut_token + 1, name)) continue;
             },
             else => continue,
         }
@@ -522,7 +522,7 @@ fn findDeclNodeByName(
             var buf: [1]Ast.Node.Index = undefined;
             const fn_proto = tree.fullFnProto(&buf, decl) orelse continue;
             const fn_name_token = fn_proto.name_token orelse continue;
-            if (std.mem.eql(u8, tree.tokenSlice(fn_name_token), name)) {
+            if (tokenIs(tree, fn_name_token, name)) {
                 return .{
                     .module_path = module_path,
                     .node = decl,
@@ -534,7 +534,7 @@ fn findDeclNodeByName(
         {
             const var_decl = tree.fullVarDecl(decl) orelse continue;
             const name_token = var_decl.ast.mut_token + 1;
-            if (std.mem.eql(u8, tree.tokenSlice(name_token), name)) {
+            if (tokenIs(tree, name_token, name)) {
                 return .{
                     .module_path = module_path,
                     .node = decl,
@@ -605,13 +605,13 @@ fn isDeclInContainer(
                 var fn_buf: [1]Ast.Node.Index = undefined;
                 const fn_proto = tree.fullFnProto(&fn_buf, member) orelse continue;
                 const fn_name_token = fn_proto.name_token orelse continue;
-                if (!std.mem.eql(u8, tree.tokenSlice(fn_name_token), decl_name)) continue;
+                if (!tokenIs(tree, fn_name_token, decl_name)) continue;
                 return !fnHasReceiver(tree, fn_proto, type_name);
             },
             .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
                 const var_decl = tree.fullVarDecl(member) orelse continue;
                 const name_token = var_decl.ast.mut_token + 1;
-                if (std.mem.eql(u8, tree.tokenSlice(name_token), decl_name)) return true;
+                if (tokenIs(tree, name_token, decl_name)) return true;
             },
             else => {},
         }
@@ -723,8 +723,7 @@ fn findDeclInModule(
             .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
                 const var_decl = tree.fullVarDecl(decl_node) orelse continue;
                 const name_token = var_decl.ast.mut_token + 1;
-                const decl_name = tree.tokenSlice(name_token);
-                if (!std.mem.eql(u8, decl_name, name)) continue;
+                if (!tokenIs(tree, name_token, name)) continue;
 
                 const init_node = var_decl.ast.init_node.unwrap() orelse continue;
                 const init_tag = tree.nodeTag(init_node);
@@ -811,8 +810,7 @@ fn findMethodInFileAsStructDepth(
             var buf: [1]Ast.Node.Index = undefined;
             const fn_proto = tree.fullFnProto(&buf, decl) orelse continue;
             const fn_name_token = fn_proto.name_token orelse continue;
-            const fn_name = tree.tokenSlice(fn_name_token);
-            if (std.mem.eql(u8, fn_name, method_name)) {
+            if (tokenIs(tree, fn_name_token, method_name)) {
                 return .{
                     .module_path = mod.path,
                     .node = decl,
@@ -825,8 +823,7 @@ fn findMethodInFileAsStructDepth(
             // Handle const declarations (may be aliases to functions)
             const var_decl = tree.fullVarDecl(decl) orelse continue;
             const name_token = var_decl.ast.mut_token + 1;
-            const decl_name = tree.tokenSlice(name_token);
-            if (!std.mem.eql(u8, decl_name, method_name)) continue;
+            if (!tokenIs(tree, name_token, method_name)) continue;
 
             const init_node = var_decl.ast.init_node.unwrap() orelse continue;
             const init_tag = tree.nodeTag(init_node);
@@ -861,8 +858,7 @@ fn findTypeDecl(self: *TypeResolver, tree: *const Ast, type_name: []const u8) ?A
             .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
                 const var_decl = tree.fullVarDecl(decl_node) orelse continue;
                 const name_token = var_decl.ast.mut_token + 1;
-                const decl_name = tree.tokenSlice(name_token);
-                if (std.mem.eql(u8, decl_name, type_name)) {
+                if (tokenIs(tree, name_token, type_name)) {
                     const init_node = var_decl.ast.init_node.unwrap() orelse continue;
                     return init_node;
                 }
@@ -914,8 +910,7 @@ fn findMethodInType(
             var buf: [1]Ast.Node.Index = undefined;
             const fn_proto = tree.fullFnProto(&buf, member) orelse continue;
             const fn_name_token = fn_proto.name_token orelse continue;
-            const fn_name = tree.tokenSlice(fn_name_token);
-            if (std.mem.eql(u8, fn_name, method_name)) {
+            if (tokenIs(tree, fn_name_token, method_name)) {
                 return .{
                     .module_path = module_path,
                     .node = member,
@@ -1078,7 +1073,7 @@ fn resolveLocalAlias(
         switch (tree.nodeTag(node)) {
             .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
                 const var_decl = tree.fullVarDecl(node) orelse continue;
-                if (!std.mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token + 1), name)) continue;
+                if (!tokenIs(tree, var_decl.ast.mut_token + 1, name)) continue;
                 if (tree.firstToken(node) < scope_first or tree.lastToken(node) > scope_last) {
                     continue;
                 }
@@ -1139,8 +1134,8 @@ fn findDeclarationInModule(
             .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
                 const var_decl = tree.fullVarDecl(decl_node) orelse continue;
                 const name_token = var_decl.ast.mut_token + 1;
-                const decl_name = tree.tokenSlice(name_token);
-                if (std.mem.eql(u8, decl_name, name)) {
+                if (tokenIs(tree, name_token, name)) {
+                    const decl_name = tree.tokenSlice(name_token);
                     return self.resolveVarDeclWithName(tree, decl_node, module_path, decl_name);
                 }
             },
@@ -1148,8 +1143,7 @@ fn findDeclarationInModule(
                 var buf: [1]Ast.Node.Index = undefined;
                 const fn_proto = tree.fullFnProto(&buf, decl_node) orelse continue;
                 const fn_name_token = fn_proto.name_token orelse continue;
-                const fn_name = tree.tokenSlice(fn_name_token);
-                if (std.mem.eql(u8, fn_name, name)) {
+                if (tokenIs(tree, fn_name_token, name)) {
                     return self.resolveFnDecl(tree, decl_node, module_path);
                 }
             },
@@ -1480,8 +1474,7 @@ fn isStdImportAlias(self: *TypeResolver, tree: *const Ast, name: []const u8) boo
             .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
                 const var_decl = tree.fullVarDecl(decl_node) orelse continue;
                 const name_token = var_decl.ast.mut_token + 1;
-                const decl_name = tree.tokenSlice(name_token);
-                if (!std.mem.eql(u8, decl_name, name)) continue;
+                if (!tokenIs(tree, name_token, name)) continue;
 
                 const init_node = var_decl.ast.init_node.unwrap() orelse continue;
                 const init_tag = tree.nodeTag(init_node);
@@ -1665,7 +1658,7 @@ fn resolveCallByName(
         var buf: [1]Ast.Node.Index = undefined;
         const fn_proto = tree.fullFnProto(&buf, decl_node) orelse continue;
         const name_token = fn_proto.name_token orelse continue;
-        if (!std.mem.eql(u8, tree.tokenSlice(name_token), fn_name)) continue;
+        if (!tokenIs(tree, name_token, fn_name)) continue;
         return self.resolveCallReturn(tree, decl_node, module_path, null, args_key);
     }
     return .unknown;
@@ -1903,11 +1896,11 @@ fn findDeclNodeInScope(
                 var fb: [1]Ast.Node.Index = undefined;
                 const proto = tree.fullFnProto(&fb, decl) orelse continue;
                 const nt = proto.name_token orelse continue;
-                if (std.mem.eql(u8, tree.tokenSlice(nt), name)) return decl;
+                if (tokenIs(tree, nt, name)) return decl;
             },
             .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
                 const vd = tree.fullVarDecl(decl) orelse continue;
-                if (std.mem.eql(u8, tree.tokenSlice(vd.ast.mut_token + 1), name)) return decl;
+                if (tokenIs(tree, vd.ast.mut_token + 1, name)) return decl;
             },
             else => {},
         }
@@ -2095,7 +2088,7 @@ fn resolveModuleRootDecl(
             .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
                 const var_decl = tree.fullVarDecl(decl_node) orelse continue;
                 const name_token = var_decl.ast.mut_token + 1;
-                if (!std.mem.eql(u8, tree.tokenSlice(name_token), name)) continue;
+                if (!tokenIs(tree, name_token, name)) continue;
                 const init_node = var_decl.ast.init_node.unwrap() orelse continue;
                 // A container decl names a type in this module.
                 if (isContainerDecl(tree.nodeTag(init_node))) {
@@ -2111,7 +2104,7 @@ fn resolveModuleRootDecl(
                 var buf: [1]Ast.Node.Index = undefined;
                 const fn_proto = tree.fullFnProto(&buf, decl_node) orelse continue;
                 const fn_name_token = fn_proto.name_token orelse continue;
-                if (!std.mem.eql(u8, tree.tokenSlice(fn_name_token), name)) continue;
+                if (!tokenIs(tree, fn_name_token, name)) continue;
                 return self.resolveFnDecl(tree, decl_node, module_path);
             },
             else => {},
@@ -2126,7 +2119,7 @@ fn findFnAtModuleRoot(tree: *const Ast, fn_name: []const u8) ?Ast.Node.Index {
         var buf: [1]Ast.Node.Index = undefined;
         const fn_proto = tree.fullFnProto(&buf, decl_node) orelse continue;
         const name_token = fn_proto.name_token orelse continue;
-        if (std.mem.eql(u8, tree.tokenSlice(name_token), fn_name)) return decl_node;
+        if (tokenIs(tree, name_token, fn_name)) return decl_node;
     }
     return null;
 }
@@ -2144,7 +2137,7 @@ fn findFnInType(
             .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
                 const var_decl = tree.fullVarDecl(decl_node) orelse continue;
                 const name_token = var_decl.ast.mut_token + 1;
-                if (!std.mem.eql(u8, tree.tokenSlice(name_token), type_name)) continue;
+                if (!tokenIs(tree, name_token, type_name)) continue;
                 const init_node = var_decl.ast.init_node.unwrap() orelse continue;
                 // `const Name = @This();` at the file root makes the file a
                 // struct whose methods are the root functions.
@@ -2160,7 +2153,7 @@ fn findFnInType(
                     var fn_buf: [1]Ast.Node.Index = undefined;
                     const fn_proto = tree.fullFnProto(&fn_buf, member) orelse continue;
                     const fn_name_token = fn_proto.name_token orelse continue;
-                    if (std.mem.eql(u8, tree.tokenSlice(fn_name_token), fn_name)) {
+                    if (tokenIs(tree, fn_name_token, fn_name)) {
                         return member;
                     }
                 }
@@ -2235,7 +2228,7 @@ fn isRootSelfAlias(self: *TypeResolver, module_path: []const u8, name: []const u
         switch (tree.nodeTag(decl_node)) {
             .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
                 const var_decl = tree.fullVarDecl(decl_node) orelse continue;
-                if (!std.mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token + 1), name)) {
+                if (!tokenIs(tree, var_decl.ast.mut_token + 1, name)) {
                     continue;
                 }
                 const init_node = var_decl.ast.init_node.unwrap() orelse return false;
@@ -2504,7 +2497,7 @@ pub fn localValueType(
         var params = proto.iterate(tree);
         while (params.next()) |param| {
             const name_token = param.name_token orelse continue;
-            if (!std.mem.eql(u8, tree.tokenSlice(name_token), name)) continue;
+            if (!tokenIs(tree, name_token, name)) continue;
             const type_expr = param.type_expr orelse return null;
             return self.resolveReturnNode(tree, type_expr, module_path, self_type);
         }
@@ -2518,7 +2511,7 @@ pub fn localValueType(
         if (decl.first < fn_first or decl.last > fn_last) continue;
         if (decl.first >= target_token or decl.first < found_token) continue;
         const vd = tree.fullVarDecl(decl.node) orelse continue;
-        if (!std.mem.eql(u8, tree.tokenSlice(vd.ast.mut_token + 1), name)) continue;
+        if (!tokenIs(tree, vd.ast.mut_token + 1, name)) continue;
         var info: TypeInfo = .unknown;
         if (vd.ast.type_node.unwrap()) |type_node| {
             info = self.resolveReturnNode(tree, type_node, module_path, self_type);
@@ -2753,7 +2746,7 @@ fn identifierIsTypeRef(
             .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
                 const var_decl = tree.fullVarDecl(decl_node) orelse continue;
                 const name_token = var_decl.ast.mut_token + 1;
-                if (!std.mem.eql(u8, tree.tokenSlice(name_token), name)) continue;
+                if (!tokenIs(tree, name_token, name)) continue;
                 return self.varDeclIsTypeRef(tree, decl_node, module_path);
             },
             else => {},
@@ -2834,6 +2827,13 @@ fn memberDeclIsType(
 fn builtinCallIsTypeRef(_: *TypeResolver, tree: *const Ast, node: Ast.Node.Index) bool {
     const builtin_name = tree.tokenSlice(tree.nodeMainToken(node));
     return std.mem.eql(u8, builtin_name, "@import") or isTypeReturningBuiltin(builtin_name);
+}
+
+/// Reports whether the token's text is `name`. Checks the source first because
+/// `Ast.tokenSlice` runs the tokenizer.
+fn tokenIs(tree: *const Ast, token: Ast.TokenIndex, name: []const u8) bool {
+    if (!std.mem.startsWith(u8, tree.source[tree.tokenStart(token)..], name)) return false;
+    return std.mem.eql(u8, tree.tokenSlice(token), name);
 }
 
 test "resolve primitive types" {
@@ -3860,4 +3860,17 @@ test "findFnInCurrentModule stops on a self alias" {
     defer resolver.deinit();
 
     try testing.expect(resolver.findFnInCurrentModule(path, "foo") == null);
+}
+
+test "tokenIs compares whole identifiers" {
+    const source = "const ab = 1; const @\"a b\" = 2;";
+    var tree: Ast = try .parse(testing.allocator, source, .{});
+    defer tree.deinit(testing.allocator);
+
+    try testing.expect(tokenIs(&tree, 1, "ab"));
+    try testing.expect(!tokenIs(&tree, 1, "a"));
+    try testing.expect(!tokenIs(&tree, 1, "abc"));
+    try testing.expect(!tokenIs(&tree, 1, ""));
+    try testing.expect(tokenIs(&tree, 6, "@\"a b\""));
+    try testing.expect(!tokenIs(&tree, 6, "@\"a"));
 }
