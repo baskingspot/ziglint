@@ -246,6 +246,38 @@ pub const MethodDef = struct {
     name_token: Ast.TokenIndex,
 };
 
+const RootDecl = ModuleGraph.DeclIndex.RootDecl;
+
+/// Looks up a root declaration through the module's cached name index.
+/// Falls back to a linear scan when the tree does not belong to the graph.
+fn findRootDecl(self: *TypeResolver, tree: *const Ast, name: []const u8) ?RootDecl {
+    if (self.graph.declIndexForTree(tree)) |index| {
+        return index.roots.get(name);
+    }
+    for (tree.rootDecls()) |decl| {
+        const name_token: Ast.TokenIndex = switch (tree.nodeTag(decl)) {
+            .fn_decl => blk: {
+                var buf: [1]Ast.Node.Index = undefined;
+                const proto = tree.fullFnProto(&buf, decl) orelse continue;
+                break :blk proto.name_token orelse continue;
+            },
+            .simple_var_decl,
+            .aligned_var_decl,
+            .local_var_decl,
+            .global_var_decl,
+            => blk: {
+                const var_decl = tree.fullVarDecl(decl) orelse continue;
+                break :blk var_decl.ast.mut_token + 1;
+            },
+            else => continue,
+        };
+        if (tokenIs(tree, name_token, name)) {
+            return .{ .node = decl, .name_token = name_token };
+        }
+    }
+    return null;
+}
+
 pub fn deinit(self: *TypeResolver) void {
     for (self.owned_types.items) |info| self.allocator.destroy(info);
     self.owned_types.deinit(self.allocator);
@@ -384,29 +416,25 @@ pub fn findStdlibAliasDecl(
     const mod = self.graph.getModule(module_path) orelse return null;
     const tree = &mod.tree;
 
-    for (tree.rootDecls()) |decl| {
-        const tag = tree.nodeTag(decl);
-        if (tag != .simple_var_decl and tag != .aligned_var_decl and
-            tag != .local_var_decl and tag != .global_var_decl) continue;
+    const root = self.findRootDecl(tree, name) orelse return null;
+    const decl = root.node;
+    const tag = tree.nodeTag(decl);
+    if (tag != .simple_var_decl and tag != .aligned_var_decl and
+        tag != .local_var_decl and tag != .global_var_decl) return null;
 
-        const var_decl = tree.fullVarDecl(decl) orelse continue;
-        const name_token = var_decl.ast.mut_token + 1;
-        if (!tokenIs(tree, name_token, name)) continue;
+    const var_decl = tree.fullVarDecl(decl) orelse return null;
+    const init_node = var_decl.ast.init_node.unwrap() orelse return null;
+    if (tree.nodeTag(init_node) != .field_access) return null;
 
-        const init_node = var_decl.ast.init_node.unwrap() orelse continue;
-        if (tree.nodeTag(init_node) != .field_access) continue;
+    // buildStdTypePath answers empty when the chain does not start at
+    // `std` or one of its aliases.
+    const path = self.buildStdTypePath(tree, init_node, module_path);
+    if (path.len == 0) return null;
 
-        // buildStdTypePath answers empty when the chain does not start at
-        // `std` or one of its aliases.
-        const path = self.buildStdTypePath(tree, init_node, module_path);
-        if (path.len == 0) return null;
-
-        const dot = std.mem.findScalarLast(u8, path, '.');
-        const parent = if (dot) |i| path[0..i] else "";
-        const field_name = if (dot) |i| path[i + 1 ..] else path;
-        return self.findStdlibDecl(parent, field_name);
-    }
-    return null;
+    const dot = std.mem.findScalarLast(u8, path, '.');
+    const parent = if (dot) |i| path[0..i] else "";
+    const field_name = if (dot) |i| path[i + 1 ..] else path;
+    return self.findStdlibDecl(parent, field_name);
 }
 
 /// Finds a root declaration by name without following aliases. Unlike
@@ -420,25 +448,8 @@ pub fn findModuleDecl(
     self.graph.addModulePublic(module_path);
     const mod = self.graph.getModule(module_path) orelse return null;
     const tree = &mod.tree;
-
-    for (tree.rootDecls()) |decl| {
-        const tag = tree.nodeTag(decl);
-        switch (tag) {
-            .fn_decl => {
-                var buf: [1]Ast.Node.Index = undefined;
-                const fn_proto = tree.fullFnProto(&buf, decl) orelse continue;
-                const name_token = fn_proto.name_token orelse continue;
-                if (!tokenIs(tree, name_token, name)) continue;
-            },
-            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
-                const var_decl = tree.fullVarDecl(decl) orelse continue;
-                if (!tokenIs(tree, var_decl.ast.mut_token + 1, name)) continue;
-            },
-            else => continue,
-        }
-        return methodDefForDecl(tree, decl, mod.path);
-    }
-    return null;
+    const root = self.findRootDecl(tree, name) orelse return null;
+    return methodDefForDecl(tree, root.node, mod.path);
 }
 
 /// Finds the declaration a field access names, without following aliases.
@@ -515,35 +526,12 @@ fn findDeclNodeByName(
     name: []const u8,
     module_path: []const u8,
 ) ?MethodDef {
-    _ = self;
-    for (tree.rootDecls()) |decl| {
-        const tag = tree.nodeTag(decl);
-        if (tag == .fn_decl) {
-            var buf: [1]Ast.Node.Index = undefined;
-            const fn_proto = tree.fullFnProto(&buf, decl) orelse continue;
-            const fn_name_token = fn_proto.name_token orelse continue;
-            if (tokenIs(tree, fn_name_token, name)) {
-                return .{
-                    .module_path = module_path,
-                    .node = decl,
-                    .name_token = fn_name_token,
-                };
-            }
-        } else if (tag == .simple_var_decl or tag == .aligned_var_decl or
-            tag == .local_var_decl or tag == .global_var_decl)
-        {
-            const var_decl = tree.fullVarDecl(decl) orelse continue;
-            const name_token = var_decl.ast.mut_token + 1;
-            if (tokenIs(tree, name_token, name)) {
-                return .{
-                    .module_path = module_path,
-                    .node = decl,
-                    .name_token = name_token,
-                };
-            }
-        }
-    }
-    return null;
+    const root = self.findRootDecl(tree, name) orelse return null;
+    return .{
+        .module_path = module_path,
+        .node = root.node,
+        .name_token = root.name_token,
+    };
 }
 
 /// Returns true if the given node evaluates to a type rather than an instance.
@@ -717,52 +705,47 @@ fn findDeclInModule(
     name: []const u8,
     module_path: []const u8,
 ) ?DeclResult {
-    for (tree.rootDecls()) |decl_node| {
-        const decl_tag = tree.nodeTag(decl_node);
-        switch (decl_tag) {
-            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
-                const var_decl = tree.fullVarDecl(decl_node) orelse continue;
-                const name_token = var_decl.ast.mut_token + 1;
-                if (!tokenIs(tree, name_token, name)) continue;
+    const root = self.findRootDecl(tree, name) orelse return null;
+    const decl_node = root.node;
+    const decl_tag = tree.nodeTag(decl_node);
+    if (decl_tag != .simple_var_decl and decl_tag != .aligned_var_decl and
+        decl_tag != .local_var_decl and decl_tag != .global_var_decl) return null;
 
-                const init_node = var_decl.ast.init_node.unwrap() orelse continue;
-                const init_tag = tree.nodeTag(init_node);
+    const var_decl = tree.fullVarDecl(decl_node) orelse return null;
+    const init_node = var_decl.ast.init_node.unwrap() orelse return null;
+    const init_tag = tree.nodeTag(init_node);
 
-                // Check if it's an @import
-                if (init_tag == .builtin_call_two or init_tag == .builtin_call_two_comma) {
-                    const main_token = tree.nodeMainToken(init_node);
-                    const builtin_name = tree.tokenSlice(main_token);
-                    if (std.mem.eql(u8, builtin_name, "@import")) {
-                        var buf: [2]Ast.Node.Index = undefined;
-                        const params = tree.builtinCallParams(&buf, init_node) orelse continue;
-                        if (params.len == 0) continue;
+    // Check if it's an @import
+    if (init_tag == .builtin_call_two or init_tag == .builtin_call_two_comma) {
+        const main_token = tree.nodeMainToken(init_node);
+        const builtin_name = tree.tokenSlice(main_token);
+        if (std.mem.eql(u8, builtin_name, "@import")) {
+            var buf: [2]Ast.Node.Index = undefined;
+            const params = tree.builtinCallParams(&buf, init_node) orelse return null;
+            if (params.len == 0) return null;
 
-                        const arg_token = tree.nodeMainToken(params[0]);
-                        const raw_path = tree.tokenSlice(arg_token);
-                        if (raw_path.len < 2 or raw_path[0] != '"') continue;
+            const arg_token = tree.nodeMainToken(params[0]);
+            const raw_path = tree.tokenSlice(arg_token);
+            if (raw_path.len < 2 or raw_path[0] != '"') return null;
 
-                        const import_str = raw_path[1 .. raw_path.len - 1];
-                        if (std.mem.endsWith(u8, import_str, ".zig")) {
-                            const module_dir = Io.Dir.path.dirname(module_path) orelse ".";
-                            const resolved = Io.Dir.path.join(
-                                self.allocator,
-                                &.{ module_dir, import_str },
-                            ) catch continue;
-                            defer self.allocator.free(resolved);
-                            const canonical = self.graph.canonicalPath(resolved) catch continue;
-                            const owned = self.allocator.dupe(u8, canonical) catch continue;
-                            return .{ .import_path = owned };
-                        }
-                    }
-                }
-
-                // It's a type declaration
-                if (isContainerDecl(init_tag)) {
-                    return .{ .type_node = init_node };
-                }
-            },
-            else => {},
+            const import_str = raw_path[1 .. raw_path.len - 1];
+            if (std.mem.endsWith(u8, import_str, ".zig")) {
+                const module_dir = Io.Dir.path.dirname(module_path) orelse ".";
+                const resolved = Io.Dir.path.join(
+                    self.allocator,
+                    &.{ module_dir, import_str },
+                ) catch return null;
+                defer self.allocator.free(resolved);
+                const canonical = self.graph.canonicalPath(resolved) catch return null;
+                const owned = self.allocator.dupe(u8, canonical) catch return null;
+                return .{ .import_path = owned };
+            }
         }
+    }
+
+    // It's a type declaration
+    if (isContainerDecl(init_tag)) {
+        return .{ .type_node = init_node };
     }
     return null;
 }
@@ -804,69 +787,52 @@ fn findMethodInFileAsStructDepth(
     const mod = self.graph.getModule(module_path) orelse return null;
     const tree = &mod.tree;
 
-    for (tree.rootDecls()) |decl| {
-        const tag = tree.nodeTag(decl);
-        if (tag == .fn_decl) {
-            var buf: [1]Ast.Node.Index = undefined;
-            const fn_proto = tree.fullFnProto(&buf, decl) orelse continue;
-            const fn_name_token = fn_proto.name_token orelse continue;
-            if (tokenIs(tree, fn_name_token, method_name)) {
-                return .{
-                    .module_path = mod.path,
-                    .node = decl,
-                    .name_token = fn_name_token,
-                };
-            }
-        } else if (tag == .simple_var_decl or tag == .aligned_var_decl or
-            tag == .local_var_decl or tag == .global_var_decl)
-        {
-            // Handle const declarations (may be aliases to functions)
-            const var_decl = tree.fullVarDecl(decl) orelse continue;
-            const name_token = var_decl.ast.mut_token + 1;
-            if (!tokenIs(tree, name_token, method_name)) continue;
+    const root = self.findRootDecl(tree, method_name) orelse return null;
+    const decl = root.node;
+    const tag = tree.nodeTag(decl);
+    if (tag == .fn_decl) {
+        return .{
+            .module_path = mod.path,
+            .node = decl,
+            .name_token = root.name_token,
+        };
+    }
+    if (tag != .simple_var_decl and tag != .aligned_var_decl and
+        tag != .local_var_decl and tag != .global_var_decl) return null;
 
-            const init_node = var_decl.ast.init_node.unwrap() orelse continue;
-            const init_tag = tree.nodeTag(init_node);
+    // Handle const declarations (may be aliases to functions)
+    const var_decl = tree.fullVarDecl(decl) orelse return null;
+    const init_node = var_decl.ast.init_node.unwrap() orelse return null;
+    const init_tag = tree.nodeTag(init_node);
 
-            if (init_tag == .identifier) {
-                // It's an alias like `const ArrayListUnmanaged = ArrayList;`
-                // Follow the alias to find the actual function
-                const alias_target = tree.tokenSlice(tree.nodeMainToken(init_node));
-                return self.findMethodInFileAsStructDepth(module_path, alias_target, depth + 1);
-            } else if (init_tag == .fn_decl) {
-                // Inline function definition
-                var buf: [1]Ast.Node.Index = undefined;
-                const fn_proto = tree.fullFnProto(&buf, init_node) orelse continue;
-                const fn_name_token = fn_proto.name_token orelse name_token;
-                return .{
-                    .module_path = mod.path,
-                    .node = init_node,
-                    .name_token = fn_name_token,
-                };
-            }
-        }
+    if (init_tag == .identifier) {
+        // It's an alias like `const ArrayListUnmanaged = ArrayList;`
+        // Follow the alias to find the actual function
+        const alias_target = tree.tokenSlice(tree.nodeMainToken(init_node));
+        return self.findMethodInFileAsStructDepth(module_path, alias_target, depth + 1);
+    }
+    if (init_tag == .fn_decl) {
+        // Inline function definition
+        var buf: [1]Ast.Node.Index = undefined;
+        const fn_proto = tree.fullFnProto(&buf, init_node) orelse return null;
+        const fn_name_token = fn_proto.name_token orelse root.name_token;
+        return .{
+            .module_path = mod.path,
+            .node = init_node,
+            .name_token = fn_name_token,
+        };
     }
     return null;
 }
 
 fn findTypeDecl(self: *TypeResolver, tree: *const Ast, type_name: []const u8) ?Ast.Node.Index {
-    _ = self;
-
-    for (tree.rootDecls()) |decl_node| {
-        const decl_tag = tree.nodeTag(decl_node);
-        switch (decl_tag) {
-            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
-                const var_decl = tree.fullVarDecl(decl_node) orelse continue;
-                const name_token = var_decl.ast.mut_token + 1;
-                if (tokenIs(tree, name_token, type_name)) {
-                    const init_node = var_decl.ast.init_node.unwrap() orelse continue;
-                    return init_node;
-                }
-            },
-            else => {},
-        }
-    }
-    return null;
+    const root = self.findRootDecl(tree, type_name) orelse return null;
+    const decl_node = root.node;
+    const decl_tag = tree.nodeTag(decl_node);
+    if (decl_tag != .simple_var_decl and decl_tag != .aligned_var_decl and
+        decl_tag != .local_var_decl and decl_tag != .global_var_decl) return null;
+    const var_decl = tree.fullVarDecl(decl_node) orelse return null;
+    return var_decl.ast.init_node.unwrap();
 }
 
 fn findMethodInType(
@@ -1128,29 +1094,22 @@ fn findDeclarationInModule(
     name: []const u8,
     module_path: []const u8,
 ) ?TypeInfo {
-    for (tree.rootDecls()) |decl_node| {
-        const decl_tag = tree.nodeTag(decl_node);
-        switch (decl_tag) {
-            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
-                const var_decl = tree.fullVarDecl(decl_node) orelse continue;
-                const name_token = var_decl.ast.mut_token + 1;
-                if (tokenIs(tree, name_token, name)) {
-                    const decl_name = tree.tokenSlice(name_token);
-                    return self.resolveVarDeclWithName(tree, decl_node, module_path, decl_name);
-                }
-            },
-            .fn_decl => {
-                var buf: [1]Ast.Node.Index = undefined;
-                const fn_proto = tree.fullFnProto(&buf, decl_node) orelse continue;
-                const fn_name_token = fn_proto.name_token orelse continue;
-                if (tokenIs(tree, fn_name_token, name)) {
-                    return self.resolveFnDecl(tree, decl_node, module_path);
-                }
-            },
-            else => {},
-        }
-    }
-    return null;
+    const root = self.findRootDecl(tree, name) orelse return null;
+    const decl_node = root.node;
+    return switch (tree.nodeTag(decl_node)) {
+        .simple_var_decl,
+        .aligned_var_decl,
+        .local_var_decl,
+        .global_var_decl,
+        => self.resolveVarDeclWithName(
+            tree,
+            decl_node,
+            module_path,
+            tree.tokenSlice(root.name_token),
+        ),
+        .fn_decl => self.resolveFnDecl(tree, decl_node, module_path),
+        else => null,
+    };
 }
 
 fn resolveVarDecl(
@@ -1653,15 +1612,9 @@ fn resolveCallByName(
     module_path: []const u8,
     args_key: []const u8,
 ) TypeInfo {
-    for (tree.rootDecls()) |decl_node| {
-        if (tree.nodeTag(decl_node) != .fn_decl) continue;
-        var buf: [1]Ast.Node.Index = undefined;
-        const fn_proto = tree.fullFnProto(&buf, decl_node) orelse continue;
-        const name_token = fn_proto.name_token orelse continue;
-        if (!tokenIs(tree, name_token, fn_name)) continue;
-        return self.resolveCallReturn(tree, decl_node, module_path, null, args_key);
-    }
-    return .unknown;
+    const root = self.findRootDecl(tree, fn_name) orelse return .unknown;
+    if (tree.nodeTag(root.node) != .fn_decl) return .unknown;
+    return self.resolveCallReturn(tree, root.node, module_path, null, args_key);
 }
 
 fn resolveMethodCall(
@@ -1684,7 +1637,7 @@ fn resolveMethodCall(
             // (`mod.someFn(...)`), not inside a named container.
             const is_module = u.kind == .module;
             const fn_node = if (is_module)
-                findFnAtModuleRoot(mod_tree, method_name) orelse return .unknown
+                self.findFnAtModuleRoot(mod_tree, method_name) orelse return .unknown
             else
                 self.findFnInType(mod_tree, u.name, method_name) orelse return .unknown;
             return self.resolveCallReturn(mod_tree, fn_node, u.module_path, lhs_type, args_key);
@@ -1841,7 +1794,7 @@ fn resolveCalledFn(
     switch (tree.nodeTag(fn_expr)) {
         .identifier => {
             const name = tree.tokenSlice(tree.nodeMainToken(fn_expr));
-            const node = findFnAtModuleRoot(tree, name) orelse return null;
+            const node = self.findFnAtModuleRoot(tree, name) orelse return null;
             return .{ .module_path = module_path, .node = node };
         },
         .field_access => {
@@ -1853,7 +1806,10 @@ fn resolveCalledFn(
                     if (u.kind == .module) {
                         self.graph.addModulePublic(u.module_path);
                         const mod = self.graph.getModule(u.module_path) orelse return null;
-                        const node = findFnAtModuleRoot(&mod.tree, field_name) orelse return null;
+                        const node = self.findFnAtModuleRoot(
+                            &mod.tree,
+                            field_name,
+                        ) orelse return null;
                         return .{ .module_path = mod.path, .node = node };
                     }
                 },
@@ -2083,45 +2039,30 @@ fn resolveModuleRootDecl(
     name: []const u8,
     module_path: []const u8,
 ) TypeInfo {
-    for (tree.rootDecls()) |decl_node| {
-        switch (tree.nodeTag(decl_node)) {
-            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
-                const var_decl = tree.fullVarDecl(decl_node) orelse continue;
-                const name_token = var_decl.ast.mut_token + 1;
-                if (!tokenIs(tree, name_token, name)) continue;
-                const init_node = var_decl.ast.init_node.unwrap() orelse continue;
-                // A container decl names a type in this module.
-                if (isContainerDecl(tree.nodeTag(init_node))) {
-                    return .{ .user_type = .{
-                        .module_path = module_path,
-                        .name = name,
-                        .kind = .type_decl,
-                    } };
-                }
-                return self.resolveNodeType(tree, init_node, module_path);
-            },
-            .fn_decl => {
-                var buf: [1]Ast.Node.Index = undefined;
-                const fn_proto = tree.fullFnProto(&buf, decl_node) orelse continue;
-                const fn_name_token = fn_proto.name_token orelse continue;
-                if (!tokenIs(tree, fn_name_token, name)) continue;
-                return self.resolveFnDecl(tree, decl_node, module_path);
-            },
-            else => {},
-        }
+    const root = self.findRootDecl(tree, name) orelse return .unknown;
+    const decl_node = root.node;
+    switch (tree.nodeTag(decl_node)) {
+        .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
+            const var_decl = tree.fullVarDecl(decl_node) orelse return .unknown;
+            const init_node = var_decl.ast.init_node.unwrap() orelse return .unknown;
+            // A container decl names a type in this module.
+            if (isContainerDecl(tree.nodeTag(init_node))) {
+                return .{ .user_type = .{
+                    .module_path = module_path,
+                    .name = name,
+                    .kind = .type_decl,
+                } };
+            }
+            return self.resolveNodeType(tree, init_node, module_path);
+        },
+        .fn_decl => return self.resolveFnDecl(tree, decl_node, module_path),
+        else => return .unknown,
     }
-    return .unknown;
 }
 
-fn findFnAtModuleRoot(tree: *const Ast, fn_name: []const u8) ?Ast.Node.Index {
-    for (tree.rootDecls()) |decl_node| {
-        if (tree.nodeTag(decl_node) != .fn_decl) continue;
-        var buf: [1]Ast.Node.Index = undefined;
-        const fn_proto = tree.fullFnProto(&buf, decl_node) orelse continue;
-        const name_token = fn_proto.name_token orelse continue;
-        if (tokenIs(tree, name_token, fn_name)) return decl_node;
-    }
-    return null;
+fn findFnAtModuleRoot(self: *TypeResolver, tree: *const Ast, fn_name: []const u8) ?Ast.Node.Index {
+    const root = self.findRootDecl(tree, fn_name) orelse return null;
+    return if (tree.nodeTag(root.node) == .fn_decl) root.node else null;
 }
 
 fn findFnInType(
@@ -2130,35 +2071,30 @@ fn findFnInType(
     type_name: []const u8,
     fn_name: []const u8,
 ) ?Ast.Node.Index {
-    _ = self;
-    for (tree.rootDecls()) |decl_node| {
-        const decl_tag = tree.nodeTag(decl_node);
-        switch (decl_tag) {
-            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
-                const var_decl = tree.fullVarDecl(decl_node) orelse continue;
-                const name_token = var_decl.ast.mut_token + 1;
-                if (!tokenIs(tree, name_token, type_name)) continue;
-                const init_node = var_decl.ast.init_node.unwrap() orelse continue;
-                // `const Name = @This();` at the file root makes the file a
-                // struct whose methods are the root functions.
-                if (isThisCall(tree, init_node)) {
-                    return findFnAtModuleRoot(tree, fn_name);
-                }
-                if (!isContainerDecl(tree.nodeTag(init_node))) continue;
+    const root = self.findRootDecl(tree, type_name) orelse return null;
+    const decl_node = root.node;
+    const decl_tag = tree.nodeTag(decl_node);
+    if (decl_tag != .simple_var_decl and decl_tag != .aligned_var_decl and
+        decl_tag != .local_var_decl and decl_tag != .global_var_decl) return null;
 
-                var members_buf: [2]Ast.Node.Index = undefined;
-                const container = tree.fullContainerDecl(&members_buf, init_node) orelse continue;
-                for (container.ast.members) |member| {
-                    if (tree.nodeTag(member) != .fn_decl) continue;
-                    var fn_buf: [1]Ast.Node.Index = undefined;
-                    const fn_proto = tree.fullFnProto(&fn_buf, member) orelse continue;
-                    const fn_name_token = fn_proto.name_token orelse continue;
-                    if (tokenIs(tree, fn_name_token, fn_name)) {
-                        return member;
-                    }
-                }
-            },
-            else => {},
+    const var_decl = tree.fullVarDecl(decl_node) orelse return null;
+    const init_node = var_decl.ast.init_node.unwrap() orelse return null;
+    // `const Name = @This();` at the file root makes the file a
+    // struct whose methods are the root functions.
+    if (isThisCall(tree, init_node)) {
+        return self.findFnAtModuleRoot(tree, fn_name);
+    }
+    if (!isContainerDecl(tree.nodeTag(init_node))) return null;
+
+    var members_buf: [2]Ast.Node.Index = undefined;
+    const container = tree.fullContainerDecl(&members_buf, init_node) orelse return null;
+    for (container.ast.members) |member| {
+        if (tree.nodeTag(member) != .fn_decl) continue;
+        var fn_buf: [1]Ast.Node.Index = undefined;
+        const fn_proto = tree.fullFnProto(&fn_buf, member) orelse continue;
+        const fn_name_token = fn_proto.name_token orelse continue;
+        if (tokenIs(tree, fn_name_token, fn_name)) {
+            return member;
         }
     }
     return null;
@@ -2224,20 +2160,16 @@ fn stdTypeMatches(self: *TypeResolver, path: []const u8, u: TypeInfo.UserType) b
 fn isRootSelfAlias(self: *TypeResolver, module_path: []const u8, name: []const u8) bool {
     const mod = self.graph.getModule(module_path) orelse return false;
     const tree = &mod.tree;
-    for (tree.rootDecls()) |decl_node| {
-        switch (tree.nodeTag(decl_node)) {
-            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
-                const var_decl = tree.fullVarDecl(decl_node) orelse continue;
-                if (!tokenIs(tree, var_decl.ast.mut_token + 1, name)) {
-                    continue;
-                }
-                const init_node = var_decl.ast.init_node.unwrap() orelse return false;
-                return isThisCall(tree, init_node);
-            },
-            else => {},
-        }
+    const root = self.findRootDecl(tree, name) orelse return false;
+    const decl_node = root.node;
+    switch (tree.nodeTag(decl_node)) {
+        .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
+            const var_decl = tree.fullVarDecl(decl_node) orelse return false;
+            const init_node = var_decl.ast.init_node.unwrap() orelse return false;
+            return isThisCall(tree, init_node);
+        },
+        else => return false,
     }
-    return false;
 }
 
 fn resolveReturnType(
@@ -2741,12 +2673,10 @@ fn identifierIsTypeRef(
     const name = tree.tokenSlice(tree.nodeMainToken(node));
     if (resolvePrimitiveType(name) != null) return true;
     if (std.mem.eql(u8, name, "type")) return true;
-    for (tree.rootDecls()) |decl_node| {
+    if (self.findRootDecl(tree, name)) |root| {
+        const decl_node = root.node;
         switch (tree.nodeTag(decl_node)) {
             .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
-                const var_decl = tree.fullVarDecl(decl_node) orelse continue;
-                const name_token = var_decl.ast.mut_token + 1;
-                if (!tokenIs(tree, name_token, name)) continue;
                 return self.varDeclIsTypeRef(tree, decl_node, module_path);
             },
             else => {},

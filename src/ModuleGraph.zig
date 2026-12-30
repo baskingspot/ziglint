@@ -20,6 +20,8 @@ root_dir: []const u8,
 /// Each module is its own allocation: the resolver keeps pointers to a
 /// module's tree while it loads others, which grows this map.
 modules: std.StringHashMapUnmanaged(*Module),
+/// Reverse lookup from a module's tree address, for cached declaration indexes.
+modules_by_tree: std.AutoHashMapUnmanaged(*const Ast, *Module),
 /// Canonical paths, keyed by the path that was looked up. Caching them avoids
 /// repeated `realpath` calls, which are slow on macOS.
 canonical_paths: std.StringHashMapUnmanaged([:0]const u8),
@@ -51,11 +53,18 @@ pub const DeclIndex = struct {
     /// Functions and tests.
     scopes: []const Decl,
     variables: []const Decl,
+    /// Root declarations keyed by name. Keys point into the module source.
+    roots: std.StringHashMapUnmanaged(RootDecl),
 
     pub const Decl = struct {
         node: Ast.Node.Index,
         first: Ast.TokenIndex,
         last: Ast.TokenIndex,
+    };
+
+    pub const RootDecl = struct {
+        node: Ast.Node.Index,
+        name_token: Ast.TokenIndex,
     };
 
     fn init(allocator: Allocator, tree: *const Ast) Allocator.Error!DeclIndex {
@@ -80,12 +89,36 @@ pub const DeclIndex = struct {
                 .last = tree.lastToken(node),
             });
         }
+        var roots: std.StringHashMapUnmanaged(RootDecl) = .empty;
+        errdefer roots.deinit(allocator);
+        for (tree.rootDecls()) |decl| {
+            const name_token: Ast.TokenIndex = switch (tree.nodeTag(decl)) {
+                .fn_decl => blk: {
+                    var buf: [1]Ast.Node.Index = undefined;
+                    const proto = tree.fullFnProto(&buf, decl) orelse continue;
+                    break :blk proto.name_token orelse continue;
+                },
+                .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => blk: {
+                    const var_decl = tree.fullVarDecl(decl) orelse continue;
+                    break :blk var_decl.ast.mut_token + 1;
+                },
+                else => continue,
+            };
+            const name = tree.tokenSlice(name_token);
+            if (roots.contains(name)) continue;
+            try roots.put(allocator, name, .{ .node = decl, .name_token = name_token });
+        }
         const owned_scopes = try scopes.toOwnedSlice(allocator);
         errdefer allocator.free(owned_scopes);
-        return .{ .scopes = owned_scopes, .variables = try variables.toOwnedSlice(allocator) };
+        return .{
+            .scopes = owned_scopes,
+            .variables = try variables.toOwnedSlice(allocator),
+            .roots = roots,
+        };
     }
 
     fn deinit(self: *DeclIndex, allocator: Allocator) void {
+        self.roots.deinit(allocator);
         allocator.free(self.scopes);
         allocator.free(self.variables);
         self.* = undefined;
@@ -118,6 +151,7 @@ pub fn initEnv(
         .zig_lib_path = zig_lib_path,
         .root_dir = root_dir,
         .modules = .empty,
+        .modules_by_tree = .empty,
         .canonical_paths = .empty,
         .environ_map = environ_map,
         .project_maps = .empty,
@@ -138,6 +172,7 @@ pub fn deinit(self: *ModuleGraph) void {
         self.allocator.destroy(mod);
     }
     self.modules.deinit(self.allocator);
+    self.modules_by_tree.deinit(self.allocator);
     var path_iter = self.canonical_paths.iterator();
     while (path_iter.next()) |entry| {
         self.allocator.free(entry.key_ptr.*);
@@ -254,6 +289,8 @@ fn addModule(self: *ModuleGraph, path: []const u8) !void {
         .zir = zir,
     };
     try self.modules.put(self.allocator, canonical, mod);
+    // ziglint-ignore: Z026 -- the name index is an optimization, not correctness
+    self.modules_by_tree.put(self.allocator, &mod.tree, mod) catch {};
 
     try self.addImports(mod);
 }
@@ -734,6 +771,13 @@ pub fn declIndex(self: *ModuleGraph, module: *const Module) Allocator.Error!*con
     const owned = self.modules.get(module.path).?;
     if (owned.decl_index == null) owned.decl_index = try .init(self.allocator, &owned.tree);
     return &owned.decl_index.?;
+}
+
+/// The declaration index for a tree owned by a loaded module, or null when
+/// the tree is unknown or the index cannot be allocated.
+pub fn declIndexForTree(self: *ModuleGraph, tree: *const Ast) ?*const DeclIndex {
+    const module = self.modules_by_tree.get(tree) orelse return null;
+    return self.declIndex(module) catch null;
 }
 
 pub fn zirCount(self: *const ModuleGraph) usize {
