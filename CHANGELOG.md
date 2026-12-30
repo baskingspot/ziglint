@@ -5,6 +5,8 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-30
+
 ### Added
 
 - Z042 is an opt-in rule that requires `Allocator` parameters and struct
