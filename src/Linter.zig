@@ -41,6 +41,8 @@ diagnostics: std.ArrayList(Diagnostic),
 seen_imports: std.StringHashMapUnmanaged(Ast.TokenIndex),
 type_resolver: ?*TypeResolver,
 module_path: ?[]const u8,
+/// The current tree's declaration index, looked up once per lint.
+module_decl_index: ?*const ModuleGraph.DeclIndex,
 config: *const Config,
 allocated_contexts: std.ArrayList([]const u8),
 /// Backing storage for `Diagnostic.fixes` slices, freed at deinit.
@@ -275,6 +277,7 @@ fn initLinterWithTree(
         .seen_imports = .empty,
         .type_resolver = type_resolver,
         .module_path = module_path,
+        .module_decl_index = null,
         .config = config orelse &default_config,
         .allocated_contexts = .empty,
         .allocated_fixes = .empty,
@@ -354,6 +357,10 @@ pub fn lint(self: *Linter) void {
     self.checkFileAsStruct();
 
     const setup_start = if (timer) |t| timerRead(self.io.?, t) else 0;
+    self.module_decl_index = if (self.type_resolver) |resolver|
+        resolver.graph.declIndexForTree(&self.tree)
+    else
+        null;
     self.buildPublicTypesMap();
     self.collectAllIdentifiers();
     self.buildParentMap();
@@ -1529,15 +1536,13 @@ fn findEnclosingStructName(self: *Linter, start_node: Ast.Node.Index) ?[]const u
 
 fn findContainingTopLevelStructName(self: *Linter, node: Ast.Node.Index) ?[]const u8 {
     const node_token = self.tree.nodeMainToken(node);
-    if (self.type_resolver) |resolver| {
-        if (resolver.graph.declIndexForTree(&self.tree)) |idx| {
-            const scope = idx.enclosingRootScope(node_token) orelse return null;
-            const var_decl = self.tree.fullVarDecl(scope.node) orelse return null;
-            const init_node = var_decl.ast.init_node.unwrap() orelse return null;
-            var buf: [2]Ast.Node.Index = undefined;
-            _ = self.tree.fullContainerDecl(&buf, init_node) orelse return null;
-            return self.tree.tokenSlice(var_decl.ast.mut_token + 1);
-        }
+    if (self.module_decl_index) |idx| {
+        const scope = idx.enclosingRootScope(node_token) orelse return null;
+        const var_decl = self.tree.fullVarDecl(scope.node) orelse return null;
+        const init_node = var_decl.ast.init_node.unwrap() orelse return null;
+        var buf: [2]Ast.Node.Index = undefined;
+        _ = self.tree.fullContainerDecl(&buf, init_node) orelse return null;
+        return self.tree.tokenSlice(var_decl.ast.mut_token + 1);
     }
     for (self.tree.rootDecls()) |decl| {
         const var_decl = self.tree.fullVarDecl(decl) orelse continue;
@@ -4787,11 +4792,9 @@ fn findTopLevelTypeNode(self: *Linter, name: []const u8) ?Ast.Node.Index {
 }
 
 fn findTopLevelVarDecl(self: *Linter, name: []const u8) ?Ast.full.VarDecl {
-    if (self.type_resolver) |resolver| {
-        if (resolver.graph.declIndexForTree(&self.tree)) |idx| {
-            const root = idx.roots.get(name) orelse return null;
-            return self.tree.fullVarDecl(root.node);
-        }
+    if (self.module_decl_index) |idx| {
+        const root = idx.roots.get(name) orelse return null;
+        return self.tree.fullVarDecl(root.node);
     }
     for (self.tree.rootDecls()) |decl| {
         const var_decl = self.tree.fullVarDecl(decl) orelse continue;
@@ -5776,7 +5779,7 @@ fn checkDeprecatedIdentifier(self: *Linter, node: Ast.Node.Index) void {
     const name_token = self.tree.nodeMainToken(node);
     const name = tokenText(&self.tree, name_token);
     var def: TypeResolver.MethodDef = undefined;
-    if (resolver.graph.declIndexForTree(&self.tree)) |idx| {
+    if (self.module_decl_index) |idx| {
         const root = idx.roots.get(name) orelse return;
         def = .{ .module_path = mod_path, .node = root.node, .name_token = root.name_token };
     } else {
@@ -5951,7 +5954,7 @@ fn checkDeprecatedCall(self: *Linter, node: Ast.Node.Index) void {
         // Direct function call in the same module (e.g., `DeprecatedFunc()`)
         name_token = self.tree.nodeMainToken(fn_expr);
         fn_name = tokenText(&self.tree, name_token);
-        if (resolver.graph.declIndexForTree(&self.tree)) |idx| {
+        if (self.module_decl_index) |idx| {
             if (idx.roots.get(fn_name) == null) return;
         }
 
