@@ -47,6 +47,8 @@ allocated_fixes: std.ArrayList([]Fix),
 ignore_ranges: std.ArrayList(IgnoreRange),
 /// Single-line `ziglint-ignore:` directives, built once per lint.
 line_ignores: std.ArrayList(LineIgnore),
+/// Byte offset of the start of each source line, built when line ignores exist.
+line_starts: std.ArrayList(usize),
 public_types: std.StringHashMapUnmanaged(void),
 imported_types: std.StringHashMapUnmanaged(void),
 import_bindings: std.StringHashMapUnmanaged(ImportInfo),
@@ -229,6 +231,7 @@ fn initLinter(
         .allocated_fixes = .empty,
         .ignore_ranges = .empty,
         .line_ignores = .empty,
+        .line_starts = .empty,
         .public_types = .empty,
         .imported_types = .empty,
         .import_bindings = .empty,
@@ -254,6 +257,7 @@ pub fn deinit(self: *Linter) void {
     self.allocated_fixes.deinit(self.allocator);
     self.ignore_ranges.deinit(self.allocator);
     self.line_ignores.deinit(self.allocator);
+    self.line_starts.deinit(self.allocator);
     self.tree.deinit(self.allocator);
     self.diagnostics.deinit(self.allocator);
     self.seen_imports.deinit(self.allocator);
@@ -6519,6 +6523,8 @@ fn isIgnored(self: *Linter, line: usize, rule: rules.Rule) bool {
         if (line >= range.start and line < range.end and (range.mask & bit) != 0) return true;
     }
 
+    if (self.line_ignores.items.len == 0) return false;
+
     // Check inline directive on this line
     if (self.lineHasIgnore(line, bit)) return true;
 
@@ -6545,6 +6551,7 @@ fn lineHasIgnore(self: *Linter, line: usize, bit: u64) bool {
 /// True when any single-line ignore directive covers `line`: one attached to
 /// the line itself, or one in the contiguous comment block above it.
 fn hasSingleLineIgnore(self: *Linter, line: usize) bool {
+    if (self.line_ignores.items.len == 0) return false;
     if (self.lineHasAnyIgnore(line)) return true;
 
     var check_line = line;
@@ -6617,6 +6624,15 @@ fn buildIgnores(self: *Linter) void {
 
     // A block that is never closed runs to the end of the file.
     closeIgnoreBlock(self, &depth, &start, all_rules_mask, line + 1);
+
+    if (self.line_ignores.items.len > 0) self.buildLineStarts();
+}
+
+fn buildLineStarts(self: *Linter) void {
+    self.line_starts.append(self.allocator, 0) catch return;
+    for (self.source, 0..) |c, i| {
+        if (c == '\n') self.line_starts.append(self.allocator, i + 1) catch return;
+    }
 }
 
 /// Advances past a quoted literal. An unterminated literal stops at the newline
@@ -6734,21 +6750,13 @@ fn parseRuleMask(text: []const u8, empty_mask: u64) u64 {
 }
 
 fn getLineText(self: *Linter, line: usize) []const u8 {
-    const line_start = if (line == 0) 0 else blk: {
-        var newlines: usize = 0;
-        for (self.source, 0..) |c, i| {
-            if (c == '\n') {
-                newlines += 1;
-                if (newlines == line) break :blk i + 1;
-            }
-        }
-        break :blk self.source.len;
-    };
-
-    const line_end = for (self.source[line_start..], line_start..) |c, i| {
-        if (c == '\n') break i;
-    } else self.source.len;
-
+    if (line >= self.line_starts.items.len) return "";
+    const line_start = self.line_starts.items[line];
+    if (line_start >= self.source.len) return "";
+    const line_end = if (line + 1 < self.line_starts.items.len)
+        self.line_starts.items[line + 1] - 1
+    else
+        self.source.len;
     return self.source[line_start..line_end];
 }
 
