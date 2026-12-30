@@ -812,6 +812,52 @@ test "fixSource: catch returning the payload becomes try" {
     try testing.expect(std.mem.find(u8, fixed, "const x = try work();") != null);
 }
 
+test "fixSource: catch switch returning each error becomes try" {
+    const config: Config = .{};
+    const source =
+        \\fn work() !u32 {
+        \\    return 1;
+        \\}
+        \\fn run() !void {
+        \\    const x = work() catch |err| switch (err) {
+        \\        error.Foo => return error.Foo,
+        \\        error.Bar => return error.Bar,
+        \\    };
+        \\    _ = x;
+        \\}
+        \\
+    ;
+    var stats: Stats = .{};
+    const filter: Filter = .{ .config = &config };
+    const fixed = (try fixSource(testing.allocator, source, filter, &stats)).?;
+    defer testing.allocator.free(fixed);
+
+    try testing.expect(std.mem.find(u8, fixed, "const x = try work();") != null);
+}
+
+test "fixSource: catch return switch returning each error becomes try" {
+    const config: Config = .{};
+    const source =
+        \\fn work() !u32 {
+        \\    return 1;
+        \\}
+        \\fn run() !void {
+        \\    const x = work() catch |err| return switch (err) {
+        \\        error.Foo => error.Foo,
+        \\        error.Bar => error.Bar,
+        \\    };
+        \\    _ = x;
+        \\}
+        \\
+    ;
+    var stats: Stats = .{};
+    const filter: Filter = .{ .config = &config };
+    const fixed = (try fixSource(testing.allocator, source, filter, &stats)).?;
+    defer testing.allocator.free(fixed);
+
+    try testing.expect(std.mem.find(u8, fixed, "const x = try work();") != null);
+}
+
 test "fixSource: catch in return position is left for the user" {
     // `return try work()` is exactly what Z017 asks to hoist, so the Z025 fix
     // would trade one diagnostic for another.
@@ -1085,4 +1131,69 @@ test "fixSource: Z038 fixes assignment, return, and struct field calls" {
         \\};
         \\
     , fixed);
+}
+
+test "fixSource: branch returns in a switch become one return" {
+    const config: Config = .{};
+    const source =
+        \\fn pick(x: u32) u32 {
+        \\    switch (x) {
+        \\        0 => return 10,
+        \\        else => return 20,
+        \\    }
+        \\}
+        \\
+    ;
+    const fixed = (try fixWith(config, source)).?;
+    defer testing.allocator.free(fixed);
+
+    try testing.expectEqualStrings(
+        \\fn pick(x: u32) u32 {
+        \\    return switch (x) {
+        \\        0 => 10,
+        \\        else => 20,
+        \\    };
+        \\}
+        \\
+    , fixed);
+}
+
+test "fixSource: branch returns in an if-else become one return" {
+    const config: Config = .{};
+    const source =
+        \\fn pick(flag: bool) u32 {
+        \\    if (flag) {
+        \\        return 1;
+        \\    } else {
+        \\        return 2;
+        \\    }
+        \\}
+        \\
+    ;
+    const fixed = (try fixWith(config, source)).?;
+    defer testing.allocator.free(fixed);
+
+    try testing.expectEqualStrings(
+        \\fn pick(flag: bool) u32 {
+        \\    return if (flag) 1 else 2;
+        \\}
+        \\
+    , fixed);
+}
+
+test "fixSource: branch returns with a comment keep the report and skip the edit" {
+    const config: Config = .{};
+    const source =
+        \\fn pick(x: u32) u32 {
+        \\    switch (x) {
+        \\        0 => {
+        \\            // keep me
+        \\            return 10;
+        \\        },
+        \\        else => return 20,
+        \\    }
+        \\}
+        \\
+    ;
+    try testing.expectEqual(null, try fixWith(config, source));
 }

@@ -51,6 +51,7 @@ pub const Rule = enum(u16) {
     Z040 = 40,
     Z041 = 41,
     Z042 = 42,
+    Z043 = 43,
 
     /// Returns the config struct type for this rule.
     /// All config types have `enabled: bool` (default varies per rule).
@@ -288,14 +289,25 @@ pub const Rule = enum(u16) {
                 );
             },
             // redundant catch: `catch |err| return err` -> use `try`
+            // context is "payload\x00switch" for switch bodies, otherwise the payload.
             // catch=purple, try=purple, expr=yellow, punctuation=dim
             .Z025 => {
-                try writer.print(
-                    "redundant {s}catch{s}: " ++
-                        "{s}`{s}{s}catch{s} {s}|{s}{s}{s}{s}| " ++
-                        "{s}{s}return{s} {s}{s}{s}`{s} -> use {s}try{s}",
-                    .{ p, r, d, r, p, r, d, r, y, context, d, r, p, r, y, context, d, r, p, r },
-                );
+                const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
+                const payload = context[0..sep];
+                if (sep < context.len) {
+                    try writer.print(
+                        "redundant {s}catch{s}: the {s}switch{s} returns each matched " ++
+                            "error unchanged -> use {s}try{s}",
+                        .{ p, r, p, r, p, r },
+                    );
+                } else {
+                    try writer.print(
+                        "redundant {s}catch{s}: " ++
+                            "{s}`{s}{s}catch{s} {s}|{s}{s}{s}{s}| " ++
+                            "{s}{s}return{s} {s}{s}{s}`{s} -> use {s}try{s}",
+                        .{ p, r, d, r, p, r, d, r, y, payload, d, r, p, r, y, payload, d, r, p, r },
+                    );
+                }
             },
             // suppressed error: empty catch block swallows errors
             // catch=purple, punctuation=dim
@@ -438,6 +450,11 @@ pub const Rule = enum(u16) {
                     .{ kind, y, name, r, y, r, y, r },
                 );
             },
+            .Z043 => try writer.print(
+                "all branches return; prefer {s}`{s}{s}return{s} {s}{s}{s}{s} ...`{s} " ++
+                    "over returning in every branch",
+                .{ d, r, p, r, y, context, r, d, r },
+            ),
         }
     }
 };

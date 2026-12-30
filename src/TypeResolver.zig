@@ -2870,12 +2870,14 @@ fn memberDeclIsType(
     decl: Ast.Node.Index,
     module_path: []const u8,
 ) bool {
-    switch (tree.nodeTag(decl)) {
-        .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
-            return self.varDeclIsTypeRef(tree, decl, module_path);
-        },
-        else => return false,
-    }
+    return switch (tree.nodeTag(decl)) {
+        .simple_var_decl,
+        .aligned_var_decl,
+        .local_var_decl,
+        .global_var_decl,
+        => self.varDeclIsTypeRef(tree, decl, module_path),
+        else => false,
+    };
 }
 
 fn builtinCallIsTypeRef(_: *TypeResolver, tree: *const Ast, node: Ast.Node.Index) bool {

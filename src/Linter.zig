@@ -2491,6 +2491,7 @@ fn visitNode(self: *Linter, node: Ast.Node.Index) void {
             self.checkNamedAllocatorField(node);
         },
         .@"return" => self.checkReturn(node),
+        .@"switch", .switch_comma, .@"if" => self.checkBranchReturns(node),
         .call_one, .call_one_comma, .call, .call_comma => {
             self.checkCallArgs(node);
             self.checkRedundantAsInCallArgs(node);
@@ -3927,9 +3928,6 @@ fn checkCatchReturnAll(self: *Linter) void {
         if (self.tree.nodeTag(node) != .@"catch") continue;
 
         const data = self.tree.nodeData(node).node_and_node;
-        const rhs = data[1];
-
-        if (self.tree.nodeTag(rhs) != .@"return") continue;
 
         // Must have a capture payload: `catch |err|`
         const catch_token = self.tree.nodeMainToken(node);
@@ -3939,22 +3937,315 @@ fn checkCatchReturnAll(self: *Linter) void {
         const payload_token = pipe_token + 1;
         const payload_name = self.tree.tokenSlice(payload_token);
 
-        // The return expression must be an identifier matching the payload
-        const return_expr = self.tree.nodeData(rhs).opt_node.unwrap() orelse continue;
-        if (self.tree.nodeTag(return_expr) != .identifier) continue;
-        const return_name = self.tree.tokenSlice(self.tree.nodeMainToken(return_expr));
-
-        if (!std.mem.eql(u8, payload_name, return_name)) continue;
+        const body = data[1];
+        const form: ?CatchRethrowForm = switch (self.tree.nodeTag(body)) {
+            .@"return" => self.returnRethrowsPayload(body, payload_name),
+            .@"switch", .switch_comma => blk: {
+                const ok = self.switchRethrowsPayload(body, payload_name, .returns);
+                break :blk if (ok) .switch_form else null;
+            },
+            else => null,
+        };
+        const rethrow_form = form orelse continue;
 
         const loc = self.tree.tokenLocation(0, catch_token);
-        self.reportWithFixes(loc, .Z025, payload_name, self.catchReturnFixes(node, data[0]));
+        const context = if (rethrow_form == .switch_form)
+            self.catchSwitchContext(payload_name)
+        else
+            payload_name;
+        self.reportWithFixes(loc, .Z025, context, self.catchTryFixes(node, data[0]));
     }
 }
 
-/// Z025's fix replaces the whole `catch |e| return e` tail with `try` in front
-/// of the operand. Only operands that bind tighter than `try` qualify; moving
-/// `try` inside a binary expression would change meaning.
-fn catchReturnFixes(self: *Linter, node: Ast.Node.Index, operand: Ast.Node.Index) []const Fix {
+const CatchRethrowForm = enum { direct, switch_form };
+
+/// Whether `return_node` returns the catch payload unchanged, either directly
+/// or through a switch whose prongs evaluate to the matched error.
+fn returnRethrowsPayload(
+    self: *Linter,
+    return_node: Ast.Node.Index,
+    payload_name: []const u8,
+) ?CatchRethrowForm {
+    const return_expr = self.tree.nodeData(return_node).opt_node.unwrap() orelse return null;
+    switch (self.tree.nodeTag(return_expr)) {
+        .identifier => {
+            const return_name = self.tree.tokenSlice(self.tree.nodeMainToken(return_expr));
+            return if (std.mem.eql(u8, payload_name, return_name)) .direct else null;
+        },
+        .@"switch", .switch_comma => {
+            return if (self.switchRethrowsPayload(return_expr, payload_name, .value))
+                .switch_form
+            else
+                null;
+        },
+        else => return null,
+    }
+}
+
+const SwitchProngMode = enum {
+    /// Prongs are `return <error>` statements, as in `catch |e| switch (e) { ... }`.
+    returns,
+    /// Prong bodies are the error values themselves, as in `catch |e| return switch (e) { ... }`.
+    value,
+};
+
+/// Whether `switch (err)` returns the matched error unchanged on every prong.
+fn switchRethrowsPayload(
+    self: *Linter,
+    switch_node: Ast.Node.Index,
+    payload_name: []const u8,
+    mode: SwitchProngMode,
+) bool {
+    const full_switch = self.tree.fullSwitch(switch_node) orelse return false;
+
+    const condition = full_switch.ast.condition;
+    if (self.tree.nodeTag(condition) != .identifier) return false;
+    const condition_name = self.tree.tokenSlice(self.tree.nodeMainToken(condition));
+    if (!std.mem.eql(u8, condition_name, payload_name)) return false;
+
+    if (full_switch.ast.cases.len == 0) return false;
+
+    for (full_switch.ast.cases) |case_node| {
+        const case = self.tree.fullSwitchCase(case_node) orelse return false;
+        if (!self.switchCaseRethrowsPayload(case, payload_name, mode)) return false;
+    }
+    return true;
+}
+
+fn switchCaseRethrowsPayload(
+    self: *Linter,
+    case: Ast.full.SwitchCase,
+    payload_name: []const u8,
+    mode: SwitchProngMode,
+) bool {
+    var prong_name: ?[]const u8 = null;
+    if (case.payload_token) |token| {
+        if (self.tree.tokenTag(token) != .identifier) return false;
+        prong_name = self.tree.tokenSlice(token);
+    }
+
+    const expr = switch (mode) {
+        .returns => self.switchCaseReturnExpr(case.ast.target_expr) orelse return false,
+        .value => case.ast.target_expr,
+    };
+
+    switch (self.tree.nodeTag(expr)) {
+        .identifier => {
+            const name = self.tree.tokenSlice(self.tree.nodeMainToken(expr));
+            if (std.mem.eql(u8, name, payload_name)) return true;
+            if (prong_name) |prong| return std.mem.eql(u8, name, prong);
+            return false;
+        },
+        .error_value => {
+            // An else prong could return one named error for any remaining
+            // error, so it only proves identity when it returns the payload.
+            if (case.ast.values.len == 0) return false;
+            const returned = self.errorValueName(expr) orelse return false;
+            for (case.ast.values) |value| {
+                const matched = self.errorValueName(value) orelse return false;
+                if (!std.mem.eql(u8, matched, returned)) return false;
+            }
+            return true;
+        },
+        else => return false,
+    }
+}
+
+/// Unwraps a prong's `return <expr>` payload, allowing a single-statement block.
+fn switchCaseReturnExpr(self: *Linter, target: Ast.Node.Index) ?Ast.Node.Index {
+    var node = target;
+    switch (self.tree.nodeTag(node)) {
+        .block_two, .block_two_semicolon, .block, .block_semicolon => {
+            var buf: [2]Ast.Node.Index = undefined;
+            const stmts = self.tree.blockStatements(&buf, node) orelse return null;
+            if (stmts.len != 1) return null;
+            node = stmts[0];
+        },
+        else => {},
+    }
+    if (self.tree.nodeTag(node) != .@"return") return null;
+    return self.tree.nodeData(node).opt_node.unwrap();
+}
+
+fn errorValueName(self: *Linter, node: Ast.Node.Index) ?[]const u8 {
+    if (self.tree.nodeTag(node) != .error_value) return null;
+    const name_token = self.tree.nodeMainToken(node) + 2;
+    if (self.tree.tokenTag(name_token) != .identifier) return null;
+    return self.tree.tokenSlice(name_token);
+}
+
+/// Z025's switch form uses a null-separated context so its message differs.
+fn catchSwitchContext(self: *Linter, payload_name: []const u8) []const u8 {
+    const context = self.allocator.print(
+        "{s}\x00switch",
+        .{payload_name},
+    ) catch return payload_name;
+    self.trackContext(context);
+    return context;
+}
+
+/// Z043: a statement-level switch or if whose branches all return can return
+/// its value once instead. The fix moves `return` in front of the construct and
+/// strips the per-branch returns.
+fn checkBranchReturns(self: *Linter, node: Ast.Node.Index) void {
+    if (!self.config.isRuleEnabled(.Z043)) return;
+
+    if (self.parent_map.len == 0) return;
+    const parent = self.parent_map[@backingInt(node)].unwrap() orelse return;
+    switch (self.tree.nodeTag(parent)) {
+        .block, .block_semicolon, .block_two, .block_two_semicolon => {},
+        else => return,
+    }
+
+    var fixes: std.ArrayList(Fix) = .empty;
+    defer fixes.deinit(self.allocator);
+    var fixable = true;
+
+    const kind: []const u8 = switch (self.tree.nodeTag(node)) {
+        .@"switch", .switch_comma => blk: {
+            const full_switch = self.tree.fullSwitch(node) orelse return;
+            if (full_switch.label_token != null) return;
+            if (full_switch.ast.cases.len == 0) return;
+            for (full_switch.ast.cases) |case_node| {
+                const case = self.tree.fullSwitchCase(case_node) orelse return;
+                if (!self.collectBranchReturn(case.ast.target_expr, &fixes, &fixable)) return;
+            }
+            break :blk "switch";
+        },
+        .@"if" => blk: {
+            const full_if = self.tree.fullIf(node) orelse return;
+            const else_expr = full_if.ast.else_expr.unwrap() orelse return;
+            if (!self.collectBranchReturn(full_if.ast.then_expr, &fixes, &fixable)) return;
+            if (!self.collectBranchReturn(else_expr, &fixes, &fixable)) return;
+            break :blk "if";
+        },
+        else => return,
+    };
+
+    const loc = self.tree.tokenLocation(0, self.tree.nodeMainToken(node));
+
+    if (!fixable) {
+        self.report(loc, .Z043, kind);
+        return;
+    }
+
+    const node_start: u32 = @intCast(self.tree.tokenStart(self.tree.firstToken(node)));
+    const node_end: u32 = @intCast(self.nodeEndToken(node));
+
+    // Insertion at the start precedes every branch edit in source order.
+    fixes.insert(self.allocator, 0, .{
+        .start = node_start,
+        .end = node_start,
+        .replacement = "return ",
+    }) catch {
+        self.report(loc, .Z043, kind);
+        return;
+    };
+
+    if (!self.hasFollowingSemicolon(node_end)) {
+        fixes.append(self.allocator, .{
+            .start = node_end,
+            .end = node_end,
+            .replacement = ";",
+        }) catch {
+            self.report(loc, .Z043, kind);
+            return;
+        };
+    }
+
+    self.reportWithFixes(loc, .Z043, kind, self.ownFixes(fixes.items));
+}
+
+fn hasFollowingSemicolon(self: *Linter, offset: u32) bool {
+    var i: usize = offset;
+    while (i < self.source.len) : (i += 1) {
+        switch (self.source[i]) {
+            ' ', '\t', '\r', '\n' => {},
+            ';' => return true,
+            else => return false,
+        }
+    }
+    return false;
+}
+
+/// True when `branch` returns on every path. Each per-branch `return` wrapper
+/// gets one edit that replaces the wrapper with its expression source.
+fn collectBranchReturn(
+    self: *Linter,
+    branch: Ast.Node.Index,
+    fixes: *std.ArrayList(Fix),
+    fixable: *bool,
+) bool {
+    switch (self.tree.nodeTag(branch)) {
+        .@"return" => return self.collectReturnFix(branch, branch, fixes, fixable),
+        .block_two, .block_two_semicolon, .block, .block_semicolon => {
+            var buf: [2]Ast.Node.Index = undefined;
+            const stmts = self.tree.blockStatements(&buf, branch) orelse return false;
+            if (stmts.len != 1) return false;
+            if (self.tree.nodeTag(stmts[0]) != .@"return") return false;
+            return self.collectReturnFix(branch, stmts[0], fixes, fixable);
+        },
+        .@"if" => {
+            const full_if = self.tree.fullIf(branch) orelse return false;
+            const else_expr = full_if.ast.else_expr.unwrap() orelse return false;
+            return self.collectBranchReturn(full_if.ast.then_expr, fixes, fixable) and
+                self.collectBranchReturn(else_expr, fixes, fixable);
+        },
+        .@"switch", .switch_comma => {
+            const full_switch = self.tree.fullSwitch(branch) orelse return false;
+            if (full_switch.ast.cases.len == 0) return false;
+            for (full_switch.ast.cases) |case_node| {
+                const case = self.tree.fullSwitchCase(case_node) orelse return false;
+                if (!self.collectBranchReturn(case.ast.target_expr, fixes, fixable)) return false;
+            }
+            return true;
+        },
+        else => return false,
+    }
+}
+
+fn collectReturnFix(
+    self: *Linter,
+    outer: Ast.Node.Index,
+    return_node: Ast.Node.Index,
+    fixes: *std.ArrayList(Fix),
+    fixable: *bool,
+) bool {
+    const expr = self.tree.nodeData(return_node).opt_node.unwrap() orelse return false;
+
+    const outer_start = self.tree.tokenStart(self.tree.firstToken(outer));
+    const outer_end = self.nodeEndToken(outer);
+    const expr_start = self.tree.tokenStart(self.tree.firstToken(expr));
+    const expr_end = self.nodeEndToken(expr);
+
+    // A comment in the discarded wrapper would be lost, so keep the report
+    // and skip the edit.
+    if (self.containsComment(outer_start, expr_start) or
+        self.containsComment(expr_end, outer_end))
+    {
+        fixable.* = false;
+    } else {
+        fixes.append(self.allocator, .{
+            .start = @intCast(outer_start),
+            .end = @intCast(outer_end),
+            .replacement = self.source[expr_start..expr_end],
+        }) catch {
+            fixable.* = false;
+        };
+    }
+    return true;
+}
+
+fn containsComment(self: *Linter, start: usize, end: usize) bool {
+    if (start >= end or end > self.source.len) return false;
+    const text = self.source[start..end];
+    return std.mem.find(u8, text, "//") != null or std.mem.find(u8, text, "/*") != null;
+}
+
+/// Z025's fix replaces the whole `catch |e| return e` or switch tail with `try`
+/// in front of the operand. Only operands that bind tighter than `try` qualify;
+/// moving `try` inside a binary expression would change meaning.
+fn catchTryFixes(self: *Linter, node: Ast.Node.Index, operand: Ast.Node.Index) []const Fix {
     if (!bindsTighterThanTry(self.tree.nodeTag(operand))) return &.{};
 
     // `return foo() catch |e| return e` already reads as intent, and `return
@@ -11622,6 +11913,129 @@ test "Z025: no false positive on clean code" {
     try testing.expectEqual(0, linter.diagnosticCount(.Z025));
 }
 
+test "Z025: detect catch switch returning each error" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn foo() !u32 {
+        \\    const a = bar() catch |err| switch (err) {
+        \\        error.Foo => return error.Foo,
+        \\        error.Bar => return error.Bar,
+        \\    };
+        \\    return a;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z025));
+}
+
+test "Z025: detect catch switch with else returning the payload" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn foo() !u32 {
+        \\    const a = bar() catch |err| switch (err) {
+        \\        error.Foo => return error.Foo,
+        \\        else => return err,
+        \\    };
+        \\    return a;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z025));
+}
+
+test "Z025: detect catch return switch returning each error" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn foo() !u32 {
+        \\    const a = bar() catch |err| return switch (err) {
+        \\        error.Foo => error.Foo,
+        \\        error.Bar => error.Bar,
+        \\    };
+        \\    return a;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z025));
+}
+
+test "Z025: allow catch return switch mapping to a different error" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn foo() !u32 {
+        \\    const a = bar() catch |err| return switch (err) {
+        \\        error.Foo => error.Other,
+        \\        error.Bar => error.Bar,
+        \\    };
+        \\    return a;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z025));
+}
+
+test "Z025: allow catch switch mapping to a different error" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn foo() !u32 {
+        \\    const a = bar() catch |err| switch (err) {
+        \\        error.Foo => return error.Other,
+        \\        error.Bar => return error.Bar,
+        \\    };
+        \\    return a;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z025));
+}
+
+test "Z025: allow catch switch with side effects" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn foo() !u32 {
+        \\    const a = bar() catch |err| switch (err) {
+        \\        error.Foo => {
+        \\            log.err("failed: {}", .{err});
+        \\            return error.Foo;
+        \\        },
+        \\        error.Bar => return error.Bar,
+        \\    };
+        \\    return a;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z025));
+}
+
+test "Z025: allow catch switch with one arm returning another error" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn foo() !u32 {
+        \\    const a = bar() catch |err| switch (err) {
+        \\        error.Foo => return error.Foo,
+        \\        else => return error.Other,
+        \\    };
+        \\    return a;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z025));
+}
+
+test "Z025: allow catch switch on a different value" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn foo() !u32 {
+        \\    const a = bar() catch |err| switch (baz()) {
+        \\        error.Foo => return error.Foo,
+        \\        error.Bar => return error.Bar,
+        \\    };
+        \\    return a;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z025));
+}
+
 test "Z026: detect empty catch block" {
     var linter: Linter = .init(testing.allocator,
         \\fn foo() void {
@@ -14276,4 +14690,109 @@ test "Z042: disabled by default" {
     defer linter.deinit();
     linter.lint();
     try testing.expectEqual(0, linter.diagnosticCount(.Z042));
+}
+
+test "Z043: detect switch returning from every branch" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn pick(x: u32) u32 {
+        \\    switch (x) {
+        \\        0 => return 10,
+        \\        else => return 20,
+        \\    }
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z043));
+}
+
+test "Z043: detect if-else returning from every branch" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn pick(flag: bool) u32 {
+        \\    if (flag) {
+        \\        return 1;
+        \\    } else {
+        \\        return 2;
+        \\    }
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z043));
+}
+
+test "Z043: detect else-if chains returning from every branch" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn pick(x: u32) u32 {
+        \\    if (x == 0) {
+        \\        return 1;
+        \\    } else if (x == 1) {
+        \\        return 2;
+        \\    } else {
+        \\        return 3;
+        \\    }
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z043));
+}
+
+test "Z043: allow a guard clause without else" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn pick(flag: bool) u32 {
+        \\    if (flag) return 1;
+        \\    return 2;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z043));
+}
+
+test "Z043: allow a branch with side effects" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn pick(x: u32) u32 {
+        \\    switch (x) {
+        \\        0 => {
+        \\            log(x);
+        \\            return 10;
+        \\        },
+        \\        else => return 20,
+        \\    }
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z043));
+}
+
+test "Z043: allow void returns" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn pick(flag: bool) void {
+        \\    if (flag) {
+        \\        return;
+        \\    } else {
+        \\        return;
+        \\    }
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z043));
+}
+
+test "Z043: skip a switch used as a value" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn pick(x: u32) u32 {
+        \\    const value = switch (x) {
+        \\        0 => return 10,
+        \\        else => return 20,
+        \\    };
+        \\    return value;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z043));
 }

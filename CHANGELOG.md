@@ -18,6 +18,8 @@ Changes a user of ziglint notices, newest first, in the
   removals wait for a major release. A clean run prints nothing and exits 0;
   findings or an unreadable input exit 1. Errors and `--verbose` output stay
   on stderr.
+- Z043 prefers returning the whole switch or if when every branch returns.
+  It reports statement-level constructs and fixes them to one return expression.
 - Z041 reports the deprecated capitalized optimize mode names in `.zig` and
   `.zon` code, comments, and string literals. Code uses the resolved optimize
   type, so another enum's `.Debug` or `.ReleaseFast` does not report. The rule
@@ -28,6 +30,7 @@ Changes a user of ziglint notices, newest first, in the
 
 ### Changed
 
+- Z025 also reports a `catch` that returns each matched error unchanged, including a handler that branches on the error and returns it in every arm. The fix rewrites it to `try` where the operand allows the rewrite.
 - Z029 and Z038 find more cases: calls through a local value, and values inside `if`, `switch`, `orelse`, struct fields, and array elements. A static `Type.function()` call no longer skips its first parameter.
 - Z020 names the innermost struct that contains `@This()`.
 - Z026 allows an empty `catch` inside a `switch` under `defer` or `errdefer`.
