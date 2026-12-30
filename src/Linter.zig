@@ -1433,6 +1433,16 @@ fn findEnclosingStructName(self: *Linter, start_node: Ast.Node.Index) ?[]const u
 
 fn findContainingTopLevelStructName(self: *Linter, node: Ast.Node.Index) ?[]const u8 {
     const node_token = self.tree.nodeMainToken(node);
+    if (self.type_resolver) |resolver| {
+        if (resolver.graph.declIndexForTree(&self.tree)) |idx| {
+            const scope = idx.enclosingRootScope(node_token) orelse return null;
+            const var_decl = self.tree.fullVarDecl(scope.node) orelse return null;
+            const init_node = var_decl.ast.init_node.unwrap() orelse return null;
+            var buf: [2]Ast.Node.Index = undefined;
+            _ = self.tree.fullContainerDecl(&buf, init_node) orelse return null;
+            return self.tree.tokenSlice(var_decl.ast.mut_token + 1);
+        }
+    }
     for (self.tree.rootDecls()) |decl| {
         const var_decl = self.tree.fullVarDecl(decl) orelse continue;
         const init_node = var_decl.ast.init_node.unwrap() orelse continue;
@@ -3284,6 +3294,14 @@ fn checkAnonymousStructInit(self: *Linter, node: Ast.Node.Index) void {
     var buf: [2]Ast.Node.Index = undefined;
     const si = self.tree.fullStructInit(&buf, node) orelse return;
     if (si.ast.fields.len == 0) return;
+    var has_call_field = false;
+    for (si.ast.fields) |field_expr| {
+        if (self.couldBeAnonymousCall(field_expr)) {
+            has_call_field = true;
+            break;
+        }
+    }
+    if (!has_call_field) return;
     const resolver = self.type_resolver orelse return;
     const expected = self.expectedValueType(node) orelse return;
     for (si.ast.fields) |field_expr| {
@@ -3295,6 +3313,22 @@ fn checkAnonymousStructInit(self: *Linter, node: Ast.Node.Index) void {
         if (!resolver.sameType(effective, info.receiver_type)) continue;
         self.reportAnonymousCall(info, self.tree.firstToken(field_expr), null);
     }
+}
+
+/// Cheap syntactic check matching `anonymousCallInfo`: a call, or `try` over
+/// a call, to a `T.method` field access.
+fn couldBeAnonymousCall(self: *Linter, expr: Ast.Node.Index) bool {
+    var node = expr;
+    if (self.tree.nodeTag(node) == .@"try") {
+        node = self.tree.nodeData(node).node;
+    }
+    switch (self.tree.nodeTag(node)) {
+        .call_one, .call_one_comma, .call, .call_comma => {},
+        else => return false,
+    }
+    var buf: [1]Ast.Node.Index = undefined;
+    const call = self.tree.fullCall(&buf, node) orelse return false;
+    return self.tree.nodeTag(call.ast.fn_expr) == .field_access;
 }
 
 fn structInitFieldName(self: *Linter, expr: Ast.Node.Index) ?struct {
@@ -4838,6 +4872,7 @@ fn checkTestingExpect(self: *Linter) void {
         var call_buf: [1]Ast.Node.Index = undefined;
         const call = self.tree.fullCall(&call_buf, node) orelse continue;
         if (call.ast.params.len != 1) continue;
+        if (!self.calleeIsNamed(call.ast.fn_expr, "expect")) continue;
         if (!self.resolvesToStdPath(call.ast.fn_expr, &.{ "testing", "expect" }, 0)) continue;
 
         const replacement = self.matchTestingExpectArg(call.ast.params[0]) orelse continue;
@@ -4900,6 +4935,17 @@ fn isComptimeOnlyTypeIdent(self: *Linter, node: Ast.Node.Index) bool {
     return std.mem.eql(u8, name, "type") or
         std.mem.eql(u8, name, "comptime_int") or
         std.mem.eql(u8, name, "comptime_float");
+}
+
+/// True when `fn_expr` names a function called `name`, either bare or as
+/// the last member of a field access. A cheap filter before type resolution.
+fn calleeIsNamed(self: *Linter, fn_expr: Ast.Node.Index, name: []const u8) bool {
+    const token = switch (self.tree.nodeTag(fn_expr)) {
+        .identifier => self.tree.nodeMainToken(fn_expr),
+        .field_access => self.tree.nodeData(fn_expr).node_and_token[1],
+        else => return false,
+    };
+    return std.mem.eql(u8, self.tree.tokenSlice(token), name);
 }
 
 fn resolvesToStdPath(
@@ -5620,6 +5666,9 @@ fn checkDeprecatedIdentifier(self: *Linter, node: Ast.Node.Index) void {
 
     const name_token = self.tree.nodeMainToken(node);
     const name = self.tree.tokenSlice(name_token);
+    if (resolver.graph.declIndexForTree(&self.tree)) |idx| {
+        if (idx.roots.get(name) == null) return;
+    }
 
     var def = resolver.findModuleDecl(mod_path, name) orelse return;
     var depth: u8 = 0;
