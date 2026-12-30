@@ -13,6 +13,8 @@ const testing = std.testing;
 const Ast = std.zig.Ast;
 const Zir = std.zig.Zir;
 
+const stdx = @import("stdx");
+
 const ModuleGraph = @import("ModuleGraph.zig");
 
 const TypeResolver = @This();
@@ -40,7 +42,7 @@ const MethodKeyContext = struct {
     }
 };
 
-const MethodCache = std.HashMapUnmanaged(MethodKey, CachedMethod, MethodKeyContext, 80);
+const MethodCache = stdx.swiss.Custom(MethodKeyContext, MethodKey, CachedMethod);
 
 /// A self-referential declaration (`const testing = testing;`, `const a = b;
 /// const b = a;`) would otherwise recurse until the stack overflows. The
@@ -244,7 +246,7 @@ pub fn init(allocator: Allocator, graph: *ModuleGraph) TypeResolver {
         .graph = graph,
         .owned_types = .empty,
         .owned_paths = .empty,
-        .method_cache = .empty,
+        .method_cache = .initContext(.{}),
         .local_alias_depth = 0,
         .resolving = undefined,
         .resolving_len = 0,
