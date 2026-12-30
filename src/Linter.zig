@@ -35,6 +35,8 @@ allocator: Allocator,
 source: [:0]const u8,
 path: []const u8,
 tree: Ast,
+/// False when the tree belongs to a ModuleGraph module and is borrowed.
+owns_tree: bool,
 diagnostics: std.ArrayList(Diagnostic),
 seen_imports: std.StringHashMapUnmanaged(Ast.TokenIndex),
 type_resolver: ?*TypeResolver,
@@ -204,6 +206,29 @@ pub fn initWithSemantics(
     return initLinter(allocator, source, path, type_resolver, module_path, config);
 }
 
+/// A linter over a syntax tree the caller owns, such as a loaded module's.
+/// `deinit` does not free the tree.
+pub fn initWithBorrowedTree(
+    allocator: Allocator,
+    source: [:0]const u8,
+    path: []const u8,
+    tree: Ast,
+    type_resolver: *TypeResolver,
+    module_path: []const u8,
+    config: ?*const Config,
+) Linter {
+    return initLinterWithTree(
+        allocator,
+        source,
+        path,
+        tree,
+        false,
+        type_resolver,
+        module_path,
+        config,
+    );
+}
+
 /// Every field is written here and none carry a default, so a new field is a
 /// decision at the constructor instead of a value that appears from nowhere
 /// (house rule: a public struct names its constructor and requires its fields).
@@ -215,13 +240,37 @@ fn initLinter(
     module_path: ?[]const u8,
     config: ?*const Config,
 ) Linter {
+    const tree: Ast = Ast.parse(allocator, source, .{
+        .mode = if (isZonFile(path)) .zon else .zig,
+    }) catch unreachable;
+    return initLinterWithTree(
+        allocator,
+        source,
+        path,
+        tree,
+        true,
+        type_resolver,
+        module_path,
+        config,
+    );
+}
+
+fn initLinterWithTree(
+    allocator: Allocator,
+    source: [:0]const u8,
+    path: []const u8,
+    tree: Ast,
+    owns_tree: bool,
+    type_resolver: ?*TypeResolver,
+    module_path: ?[]const u8,
+    config: ?*const Config,
+) Linter {
     return .{
         .allocator = allocator,
         .source = source,
         .path = path,
-        .tree = Ast.parse(allocator, source, .{
-            .mode = if (isZonFile(path)) .zon else .zig,
-        }) catch unreachable,
+        .tree = tree,
+        .owns_tree = owns_tree,
         .diagnostics = .empty,
         .seen_imports = .empty,
         .type_resolver = type_resolver,
@@ -258,7 +307,7 @@ pub fn deinit(self: *Linter) void {
     self.ignore_ranges.deinit(self.allocator);
     self.line_ignores.deinit(self.allocator);
     self.line_starts.deinit(self.allocator);
-    self.tree.deinit(self.allocator);
+    if (self.owns_tree) self.tree.deinit(self.allocator);
     self.diagnostics.deinit(self.allocator);
     self.seen_imports.deinit(self.allocator);
     self.public_types.deinit(self.allocator);
@@ -398,6 +447,39 @@ pub fn lint(self: *Linter) void {
     }
 }
 
+/// Reports whether the token's text is `name`. Checks the source prefix first
+/// because `Ast.tokenSlice` runs the tokenizer for identifiers and builtins.
+fn tokenIs(tree: *const Ast, token: Ast.TokenIndex, name: []const u8) bool {
+    if (!std.mem.startsWith(u8, tree.source[tree.tokenStart(token)..], name)) return false;
+    return std.mem.eql(u8, tree.tokenSlice(token), name);
+}
+
+fn isIdentByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c >= 0x80;
+}
+
+/// The token's bytes without re-tokenizing. Plain identifiers, keywords, and
+/// @builtins scan directly; a quoted identifier falls back to `tokenSlice`.
+fn tokenText(tree: *const Ast, token: Ast.TokenIndex) []const u8 {
+    const start = tree.tokenStart(token);
+    const src = tree.source[start..];
+    if (src.len == 0) return src;
+    var i: usize = 0;
+    if (src[0] == '@') i = 1;
+    if (i < src.len and src[i] == '"') return tree.tokenSlice(token);
+    while (i < src.len and isIdentByte(src[i])) : (i += 1) {}
+    if (i == 0) return tree.tokenSlice(token);
+    return src[0..i];
+}
+
+fn tokenTextEql(tree: *const Ast, a: Ast.TokenIndex, b: Ast.TokenIndex) bool {
+    if (a == b) return true;
+    const start_a = tree.tokenStart(a);
+    const start_b = tree.tokenStart(b);
+    if (tree.source[start_a] != tree.source[start_b]) return false;
+    return std.mem.eql(u8, tokenText(tree, a), tokenText(tree, b));
+}
+
 fn timerRead(io: Io, timer: Io.Clock.Timestamp) u64 {
     const elapsed_ns = timer.untilNow(io).raw.toNanoseconds();
     return @intCast(@max(elapsed_ns, 0));
@@ -455,7 +537,7 @@ fn checkParseErrors(self: *Linter) void {
             continue;
         };
 
-        var loc = self.tree.tokenLocation(0, err.token);
+        var loc = self.tokenLocation(err.token);
         loc.column += self.tree.errorOffset(err);
         self.report(loc, .Z003, context);
     }
@@ -472,14 +554,14 @@ fn checkUnusedImports(self: *Linter) void {
 
         // Discarded imports `_ = @import(...)` are always unused
         if (info.is_discard) {
-            const loc = self.tree.tokenLocation(0, info.name_token);
+            const loc = self.tokenLocation(info.name_token);
             self.reportWithFixes(loc, .Z013, name, self.declarationDeletionFixes(info.node));
             continue;
         }
 
         // Check if the bound name is used elsewhere
         if (!self.used_identifiers.contains(name)) {
-            const loc = self.tree.tokenLocation(0, info.name_token);
+            const loc = self.tokenLocation(info.name_token);
             self.reportWithFixes(loc, .Z013, name, self.declarationDeletionFixes(info.node));
         }
     }
@@ -532,7 +614,7 @@ fn checkUnusedDecls(self: *Linter) void {
         if (std.mem.eql(u8, name, "_")) continue;
         if (self.used_identifiers.contains(name)) continue;
 
-        const loc = self.tree.tokenLocation(0, decl.name_token);
+        const loc = self.tokenLocation(decl.name_token);
         self.report(loc, .Z037, name);
     }
 }
@@ -594,7 +676,7 @@ fn checkAliasUsage(self: *Linter) void {
         }
 
         const root = identifierPathRoot(&self.tree, node);
-        const loc = self.tree.tokenLocation(0, self.tree.nodeMainToken(root));
+        const loc = self.tokenLocation(self.tree.nodeMainToken(root));
         const path = self.getNodeSource(node);
         const context = self.allocator.print("{s}\x00{s}", .{ alias.name, path }) catch continue;
         self.trackContext(context);
@@ -636,27 +718,33 @@ fn isAliasComparison(self: *Linter, candidate: Ast.Node.Index, alias_name: []con
     const candidate_first = self.tree.firstToken(candidate);
     const candidate_last = self.tree.lastToken(candidate);
 
-    for (0..self.tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
-        switch (self.tree.nodeTag(node)) {
+    // A call or equality can mention the alias only if it encloses the
+    // candidate, so walk the parent chain instead of the whole node table.
+    var current = candidate;
+    while (self.parent_map[@backingInt(current)].unwrap()) |parent| {
+        switch (self.tree.nodeTag(parent)) {
             .call_one, .call_one_comma, .call, .call_comma => {
-                const args = self.callArgsRange(node) orelse continue;
-                if (candidate_first < args.first or candidate_last > args.last) continue;
-                if (self.rangeMentionsAlias(
-                    args.first,
-                    args.last,
-                    candidate,
-                    alias_name,
-                )) return true;
+                if (self.callArgsRange(parent)) |args| {
+                    if (candidate_first >= args.first and candidate_last <= args.last) {
+                        if (self.rangeMentionsAlias(
+                            args.first,
+                            args.last,
+                            candidate,
+                            alias_name,
+                        )) return true;
+                    }
+                }
             },
             .equal_equal, .bang_equal => {
-                const first = self.tree.firstToken(node);
-                const last = self.tree.lastToken(node);
-                if (candidate_first < first or candidate_last > last) continue;
-                if (self.rangeMentionsAlias(first, last, candidate, alias_name)) return true;
+                const first = self.tree.firstToken(parent);
+                const last = self.tree.lastToken(parent);
+                if (candidate_first >= first and candidate_last <= last) {
+                    if (self.rangeMentionsAlias(first, last, candidate, alias_name)) return true;
+                }
             },
             else => {},
         }
+        current = parent;
     }
     return false;
 }
@@ -671,14 +759,11 @@ fn rangeMentionsAlias(
     const candidate_first = self.tree.firstToken(candidate);
     const candidate_last = self.tree.lastToken(candidate);
 
-    for (0..self.tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
-        if (self.tree.nodeTag(node) != .identifier) continue;
-
-        const token = self.tree.nodeMainToken(node);
-        if (token < first or token > last) continue;
+    var token = first;
+    while (token <= last) : (token += 1) {
+        if (self.tree.tokenTag(token) != .identifier) continue;
         if (token >= candidate_first and token <= candidate_last) continue;
-        if (std.mem.eql(u8, self.tree.tokenSlice(token), alias_name)) return true;
+        if (tokenIs(&self.tree, token, alias_name)) return true;
     }
     return false;
 }
@@ -686,14 +771,22 @@ fn rangeMentionsAlias(
 fn collectAliases(self: *Linter, aliases: *std.ArrayList(Alias)) void {
     for (0..self.tree.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        switch (self.tree.nodeTag(node)) {
+            .simple_var_decl,
+            .aligned_var_decl,
+            .local_var_decl,
+            .global_var_decl,
+            => {},
+            else => continue,
+        }
         const var_decl = self.tree.fullVarDecl(node) orelse continue;
-        if (!std.mem.eql(u8, self.tree.tokenSlice(var_decl.ast.mut_token), "const")) continue;
+        if (!tokenIs(&self.tree, var_decl.ast.mut_token, "const")) continue;
 
         const init_node = var_decl.ast.init_node.unwrap() orelse continue;
         if (self.tree.nodeTag(init_node) != .field_access) continue;
         if (!isIdentifierPath(&self.tree, init_node)) continue;
 
-        const name = self.tree.tokenSlice(var_decl.ast.mut_token + 1);
+        const name = tokenText(&self.tree, var_decl.ast.mut_token + 1);
         if (std.mem.eql(u8, name, "_")) continue;
 
         aliases.append(self.allocator, .{ .name = name, .rhs_node = init_node }) catch return;
@@ -768,19 +861,15 @@ fn pathsEqual(tree: *const Ast, a: Ast.Node.Index, b: Ast.Node.Index) bool {
     if (a_tag != tree.nodeTag(b)) return false;
 
     return switch (a_tag) {
-        .identifier => std.mem.eql(
-            u8,
-            tree.tokenSlice(tree.nodeMainToken(a)),
-            tree.tokenSlice(tree.nodeMainToken(b)),
+        .identifier => tokenTextEql(
+            tree,
+            tree.nodeMainToken(a),
+            tree.nodeMainToken(b),
         ),
         .field_access => blk: {
             const a_data = tree.nodeData(a).node_and_token;
             const b_data = tree.nodeData(b).node_and_token;
-            if (!std.mem.eql(
-                u8,
-                tree.tokenSlice(a_data[1]),
-                tree.tokenSlice(b_data[1]),
-            )) break :blk false;
+            if (!tokenTextEql(tree, a_data[1], b_data[1])) break :blk false;
             break :blk pathsEqual(tree, a_data[0], b_data[0]);
         },
         else => false,
@@ -1078,6 +1167,12 @@ fn getNodeChildren(self: *Linter, node: Ast.Node.Index) ChildList {
         // its enclosing function: `b.lazyDependency(...) orelse return` lost
         // the receiver, so the deprecation check had nothing to resolve.
         .@"orelse",
+        .equal_equal,
+        .bang_equal,
+        .less_than,
+        .greater_than,
+        .less_or_equal,
+        .greater_or_equal,
         .bool_and,
         .bool_or,
         .bit_and,
@@ -1113,6 +1208,8 @@ fn getNodeChildren(self: *Linter, node: Ast.Node.Index) ChildList {
 }
 
 fn checkThisBuiltin(self: *Linter) void {
+    if (!self.config.isRuleEnabled(.Z019) and !self.config.isRuleEnabled(.Z020) and
+        !self.config.isRuleEnabled(.Z021) and !self.config.isRuleEnabled(.Z022)) return;
     for (0..self.tree.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         const tag = self.tree.nodeTag(node);
@@ -1120,11 +1217,10 @@ fn checkThisBuiltin(self: *Linter) void {
         // Look for @This() calls
         if (tag != .builtin_call_two and tag != .builtin_call_two_comma) continue;
         const main_token = self.tree.nodeMainToken(node);
-        const builtin_name = self.tree.tokenSlice(main_token);
-        if (!std.mem.eql(u8, builtin_name, "@This")) continue;
+        if (!tokenIs(&self.tree, main_token, "@This")) continue;
 
         // Found @This() - check if it's valid
-        const loc = self.tree.tokenLocation(0, main_token);
+        const loc = self.tokenLocation(main_token);
 
         // Check 1: Is it in the form `const X = @This();`?
         const parent = self.parent_map[@backingInt(node)].unwrap() orelse {
@@ -1222,7 +1318,7 @@ fn checkInlineImports(self: *Linter) void {
         var current = node;
         while (true) {
             const parent = self.parent_map[@backingInt(current)].unwrap() orelse {
-                const loc = self.tree.tokenLocation(0, main_token);
+                const loc = self.tokenLocation(main_token);
                 self.report(loc, .Z028, "");
                 break;
             };
@@ -1241,12 +1337,12 @@ fn checkInlineImports(self: *Linter) void {
                     // the callee is unrelated, so the import stays inline.
                     var call_buf: [1]Ast.Node.Index = undefined;
                     const call = self.tree.fullCall(&call_buf, parent) orelse {
-                        const loc = self.tree.tokenLocation(0, main_token);
+                        const loc = self.tokenLocation(main_token);
                         self.report(loc, .Z028, "");
                         break;
                     };
                     if (call.ast.fn_expr != current) {
-                        const loc = self.tree.tokenLocation(0, main_token);
+                        const loc = self.tokenLocation(main_token);
                         self.report(loc, .Z028, "");
                         break;
                     }
@@ -1255,26 +1351,26 @@ fn checkInlineImports(self: *Linter) void {
                 },
                 .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
                     const var_decl = self.tree.fullVarDecl(parent) orelse {
-                        const loc = self.tree.tokenLocation(0, main_token);
+                        const loc = self.tokenLocation(main_token);
                         self.report(loc, .Z028, "");
                         break;
                     };
                     const mut_token = self.tree.tokenSlice(var_decl.ast.mut_token);
                     const init_node = var_decl.ast.init_node.unwrap() orelse {
-                        const loc = self.tree.tokenLocation(0, main_token);
+                        const loc = self.tokenLocation(main_token);
                         self.report(loc, .Z028, "");
                         break;
                     };
                     // Must be `const` and the init must be our current node (or an ancestor)
                     if (!std.mem.eql(u8, mut_token, "const") or init_node != current) {
-                        const loc = self.tree.tokenLocation(0, main_token);
+                        const loc = self.tokenLocation(main_token);
                         self.report(loc, .Z028, "");
                         break;
                     }
                     // Check that the var decl is at file level (not inside a function)
                     // Allow imports in test blocks
                     if (!self.isAtFileLevel(parent) and !self.isInTestBlock(parent)) {
-                        const loc = self.tree.tokenLocation(0, main_token);
+                        const loc = self.tokenLocation(main_token);
                         self.report(loc, .Z028, "");
                     }
                     break;
@@ -1291,12 +1387,12 @@ fn checkInlineImports(self: *Linter) void {
                             if (self.isInTestBlock(parent)) break;
                         }
                     }
-                    const loc = self.tree.tokenLocation(0, main_token);
+                    const loc = self.tokenLocation(main_token);
                     self.report(loc, .Z028, "");
                     break;
                 },
                 else => {
-                    const loc = self.tree.tokenLocation(0, main_token);
+                    const loc = self.tokenLocation(main_token);
                     self.report(loc, .Z028, "");
                     break;
                 },
@@ -2134,7 +2230,7 @@ fn checkArgumentOrder(self: *Linter, node: Ast.Node.Index) void {
             // This parameter is out of order
             const token = param.name_token orelse
                 (if (param.type_expr) |te| self.tree.nodeMainToken(te) else continue);
-            const loc = self.tree.tokenLocation(0, token);
+            const loc = self.tokenLocation(token);
 
             const context = self.allocator.print("{s}\x00{s}", .{
                 kind.name(),
@@ -2488,7 +2584,7 @@ fn reportPrivateType(
     is_error: bool,
 ) void {
     const name_token = fn_proto.name_token orelse return;
-    const loc = self.tree.tokenLocation(0, name_token);
+    const loc = self.tokenLocation(name_token);
     const rule: rules.Rule = if (is_error) .Z015 else .Z012;
     self.report(loc, rule, type_name);
 }
@@ -2630,7 +2726,7 @@ fn checkFnDecl(self: *Linter, node: Ast.Node.Index) void {
     self.checkNamedAllocatorParams(fn_proto);
 
     const name_token = fn_proto.name_token orelse return;
-    const name = self.tree.tokenSlice(name_token);
+    const name = tokenText(&self.tree, name_token);
     self.trackContainerDecl(node, name_token, false);
 
     const returns_type = if (fn_proto.ast.return_type.unwrap()) |ret| blk: {
@@ -2640,19 +2736,19 @@ fn checkFnDecl(self: *Linter, node: Ast.Node.Index) void {
 
     if (returns_type) {
         if (!isPascalCase(name)) {
-            const loc = self.tree.tokenLocation(0, name_token);
+            const loc = self.tokenLocation(name_token);
             self.report(loc, .Z005, name);
         }
     } else {
         if (!isValidFunctionName(name)) {
-            const loc = self.tree.tokenLocation(0, name_token);
+            const loc = self.tokenLocation(name_token);
             self.report(loc, .Z001, name);
         }
     }
 
     // Check for underscore prefix
     if (self.config.isRuleEnabled(.Z031) and hasUnderscorePrefix(name)) {
-        const loc = self.tree.tokenLocation(0, name_token);
+        const loc = self.tokenLocation(name_token);
         self.report(loc, .Z031, name);
     }
 
@@ -2669,7 +2765,7 @@ fn checkFnDecl(self: *Linter, node: Ast.Node.Index) void {
             @memcpy(context[name.len + 1 ..], suggestion);
             self.trackContext(context);
             self.trackContext(suggestion);
-            const loc = self.tree.tokenLocation(0, name_token);
+            const loc = self.tokenLocation(name_token);
             self.report(loc, .Z032, context);
         }
     }
@@ -2750,7 +2846,7 @@ fn reportNamedAllocator(
         self.allocator.free(context);
         return;
     };
-    self.report(self.tree.tokenLocation(0, name_token), .Z042, context);
+    self.report(self.tokenLocation(name_token), .Z042, context);
 }
 
 fn checkDeinitUndefined(self: *Linter, node: Ast.Node.Index, fn_proto: Ast.full.FnProto) void {
@@ -2778,7 +2874,7 @@ fn checkDeinitUndefined(self: *Linter, node: Ast.Node.Index, fn_proto: Ast.full.
 
     // A deferred write would run after the receiver's allocation is freed.
     if (lifetime.deferred_invalidation_after_destroy) {
-        const loc = self.tree.tokenLocation(0, name_token);
+        const loc = self.tokenLocation(name_token);
         self.reportDeinitUndefined(
             loc,
             param_name,
@@ -2788,7 +2884,7 @@ fn checkDeinitUndefined(self: *Linter, node: Ast.Node.Index, fn_proto: Ast.full.
     }
 
     if (lifetime.invalidation_after_destroy) {
-        const loc = self.tree.tokenLocation(0, name_token);
+        const loc = self.tokenLocation(name_token);
         self.reportDeinitUndefined(loc, param_name, "invalidates receiver after destruction");
         return;
     }
@@ -2798,7 +2894,7 @@ fn checkDeinitUndefined(self: *Linter, node: Ast.Node.Index, fn_proto: Ast.full.
 
     // Check for returns reached before this receiver is invalidated.
     if (self.hasUnsafeReturn(body_node, param_name, false)) {
-        const loc = self.tree.tokenLocation(0, name_token);
+        const loc = self.tokenLocation(name_token);
         self.reportDeinitUndefined(loc, param_name, "has early return before invalidation");
         return;
     }
@@ -2810,7 +2906,7 @@ fn checkDeinitUndefined(self: *Linter, node: Ast.Node.Index, fn_proto: Ast.full.
     if (self.lastStatementIsSelfUndefined(body_node, param_name)) return;
 
     // None of the valid patterns found
-    const loc = self.tree.tokenLocation(0, name_token);
+    const loc = self.tokenLocation(name_token);
     self.reportDeinitUndefined(loc, param_name, "");
 }
 
@@ -3045,7 +3141,7 @@ fn checkVarDecl(self: *Linter, node: Ast.Node.Index) void {
     const var_decl = self.tree.fullVarDecl(node) orelse return;
 
     const name_token = var_decl.ast.mut_token + 1;
-    const name = self.tree.tokenSlice(name_token);
+    const name = tokenText(&self.tree, name_token);
     self.trackImportBinding(node, var_decl, name_token);
     const is_import = if (self.import_bindings.get(name)) |info|
         info.name_token == name_token
@@ -3055,26 +3151,26 @@ fn checkVarDecl(self: *Linter, node: Ast.Node.Index) void {
 
     if (name.len > 0 and name[0] == '_' and name.len > 1 and name[1] != '_') {
         if (var_decl.ast.init_node != .none) {
-            const loc = self.tree.tokenLocation(0, name_token);
+            const loc = self.tokenLocation(name_token);
             self.report(loc, .Z002, name);
         }
     }
 
     if (!isSnakeCase(name) and !isTypeAlias(self, var_decl) and !isFunctionAlias(self, var_decl)) {
-        const loc = self.tree.tokenLocation(0, name_token);
+        const loc = self.tokenLocation(name_token);
         self.report(loc, .Z006, name);
     }
 
     // Check for underscore prefix
     if (self.config.isRuleEnabled(.Z031) and hasUnderscorePrefix(name)) {
-        const loc = self.tree.tokenLocation(0, name_token);
+        const loc = self.tokenLocation(name_token);
         self.report(loc, .Z031, name);
     }
 
     // Check that error sets are PascalCase
     if (var_decl.ast.init_node.unwrap()) |init_node| {
         if (self.tree.nodeTag(init_node) == .error_set_decl and !isPascalCase(name)) {
-            const loc = self.tree.tokenLocation(0, name_token);
+            const loc = self.tokenLocation(name_token);
             self.report(loc, .Z014, name);
         }
     }
@@ -3100,7 +3196,7 @@ fn checkVarDecl(self: *Linter, node: Ast.Node.Index) void {
                     self.allocator.free(context);
                     return;
                 };
-                const loc = self.tree.tokenLocation(0, var_decl.ast.mut_token);
+                const loc = self.tokenLocation(var_decl.ast.mut_token);
                 self.report(loc, .Z004, context);
             }
         }
@@ -3118,7 +3214,7 @@ fn checkVarDecl(self: *Linter, node: Ast.Node.Index) void {
             @memcpy(context[name.len + 1 ..], suggestion);
             self.trackContext(context);
             self.trackContext(suggestion);
-            const loc = self.tree.tokenLocation(0, name_token);
+            const loc = self.tokenLocation(name_token);
             self.report(loc, .Z032, context);
         }
     }
@@ -3131,7 +3227,7 @@ fn checkVarDecl(self: *Linter, node: Ast.Node.Index) void {
             context[name.len] = 0;
             @memcpy(context[name.len + 1 ..], word);
             self.trackContext(context);
-            const loc = self.tree.tokenLocation(0, name_token);
+            const loc = self.tokenLocation(name_token);
             self.report(loc, .Z033, context);
         }
     }
@@ -3243,7 +3339,7 @@ fn reportAnonymousCall(
     loc_token: Ast.TokenIndex,
     name_token: ?Ast.TokenIndex,
 ) void {
-    const loc = self.tree.tokenLocation(0, loc_token);
+    const loc = self.tokenLocation(loc_token);
     const fixes = self.anonymousMethodFixes(
         name_token,
         info.fn_expr,
@@ -3752,8 +3848,8 @@ fn declLiteralFixes(
 ) []const Fix {
     const first_token = self.tree.firstToken(receiver_node);
     const last_token = self.tree.lastToken(receiver_node);
-    if (self.tree.tokenLocation(0, first_token).line !=
-        self.tree.tokenLocation(0, field_token).line) return &.{};
+    if (self.tokenLocation(first_token).line !=
+        self.tokenLocation(field_token).line) return &.{};
 
     const receiver_end = self.tree.tokenStart(last_token) +
         self.tree.tokenSlice(last_token).len;
@@ -3788,8 +3884,8 @@ fn anonymousMethodFixes(
     if (std.mem.findScalar(u8, type_source, '\n') != null) return &.{};
 
     const first_token = self.tree.firstToken(receiver_node);
-    if (self.tree.tokenLocation(0, first_token).line !=
-        self.tree.tokenLocation(0, field_token).line) return &.{};
+    if (self.tokenLocation(first_token).line !=
+        self.tokenLocation(field_token).line) return &.{};
 
     const last_token = self.tree.lastToken(receiver_node);
     const receiver_end = self.tree.tokenStart(last_token) +
@@ -3839,7 +3935,7 @@ fn checkRedundantAsInVarDecl(self: *Linter, var_decl: Ast.full.VarDecl) void {
 
     // Compare types
     if (std.mem.eql(u8, decl_type_name, as_type_name)) {
-        const loc = self.tree.tokenLocation(0, self.tree.nodeMainToken(init_node));
+        const loc = self.tokenLocation(self.tree.nodeMainToken(init_node));
         self.reportWithFixes(loc, .Z018, as_type_name, self.redundantAsFixes(init_node));
     }
 }
@@ -3853,11 +3949,12 @@ fn trackImportBinding(
     const init_node = var_decl.ast.init_node.unwrap() orelse return;
 
     // Check if this is a @import call
+    const init_tag = self.tree.nodeTag(init_node);
+    if (init_tag != .builtin_call_two and init_tag != .builtin_call_two_comma) return;
     const main_token = self.tree.nodeMainToken(init_node);
-    const builtin_name = self.tree.tokenSlice(main_token);
-    if (!std.mem.eql(u8, builtin_name, "@import")) return;
+    if (!tokenIs(&self.tree, main_token, "@import")) return;
 
-    const name = self.tree.tokenSlice(name_token);
+    const name = tokenText(&self.tree, name_token);
     const is_discard = std.mem.eql(u8, name, "_");
     const is_pub = self.isPublicDecl(node);
 
@@ -3903,9 +4000,10 @@ fn checkDupeImport(
     const init_node = var_decl.ast.init_node.unwrap() orelse return;
 
     // Check if this is a @import call
+    const init_tag = self.tree.nodeTag(init_node);
+    if (init_tag != .builtin_call_two and init_tag != .builtin_call_two_comma) return;
     const main_token = self.tree.nodeMainToken(init_node);
-    const builtin_name = self.tree.tokenSlice(main_token);
-    if (!std.mem.eql(u8, builtin_name, "@import")) return;
+    if (!tokenIs(&self.tree, main_token, "@import")) return;
 
     // Get the import argument
     var buf: [2]Ast.Node.Index = undefined;
@@ -3917,7 +4015,7 @@ fn checkDupeImport(
 
     // Check for duplicate
     if (self.seen_imports.get(import_path)) |_| {
-        const loc = self.tree.tokenLocation(0, name_token);
+        const loc = self.tokenLocation(name_token);
         // Deleting the duplicate is only safe when nothing refers to its name;
         // a used second binding would leave dangling references.
         const name = self.tree.tokenSlice(name_token);
@@ -3956,11 +4054,12 @@ fn checkReturnTry(self: *Linter, return_node: Ast.Node.Index, return_expr: Ast.N
     const expr_source = self.getNodeSource(try_expr);
     const truncated = truncateExpr(expr_source);
 
-    const loc = self.tree.tokenLocation(0, self.tree.nodeMainToken(return_node));
+    const loc = self.tokenLocation(self.tree.nodeMainToken(return_node));
     self.report(loc, .Z017, truncated);
 }
 
 fn checkCatchReturnAll(self: *Linter) void {
+    if (!self.config.isRuleEnabled(.Z025)) return;
     for (0..self.tree.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         if (self.tree.nodeTag(node) != .@"catch") continue;
@@ -3990,7 +4089,7 @@ fn checkCatchReturnAll(self: *Linter) void {
         };
         const rethrow_form = form orelse continue;
 
-        const loc = self.tree.tokenLocation(0, catch_token);
+        const loc = self.tokenLocation(catch_token);
         const context = if (rethrow_form == .switch_form)
             self.catchSwitchContext(payload_name)
         else
@@ -4172,7 +4271,7 @@ fn checkBranchReturns(self: *Linter, node: Ast.Node.Index) void {
         else => return,
     };
 
-    const loc = self.tree.tokenLocation(0, self.tree.nodeMainToken(node));
+    const loc = self.tokenLocation(self.tree.nodeMainToken(node));
 
     if (!fixable) {
         self.report(loc, .Z043, kind);
@@ -4346,6 +4445,7 @@ fn bindsTighterThanTry(tag: Ast.Node.Tag) bool {
 }
 
 fn checkEmptyCatchAll(self: *Linter) void {
+    if (!self.config.isRuleEnabled(.Z026)) return;
     for (0..self.tree.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         if (self.tree.nodeTag(node) != .@"catch") continue;
@@ -4359,12 +4459,13 @@ fn checkEmptyCatchAll(self: *Linter) void {
         if (self.isUnderDefer(node)) continue;
 
         const catch_token = self.tree.nodeMainToken(node);
-        const loc = self.tree.tokenLocation(0, catch_token);
+        const loc = self.tokenLocation(catch_token);
         self.report(loc, .Z026, "");
     }
 }
 
 fn checkInstanceDeclAccess(self: *Linter) void {
+    if (!self.config.isRuleEnabled(.Z027)) return;
     const resolver = self.type_resolver orelse return;
     const mod_path = self.module_path orelse return;
 
@@ -4377,9 +4478,9 @@ fn checkInstanceDeclAccess(self: *Linter) void {
         const field_token = data[1];
         const field_name = self.tree.tokenSlice(field_token);
 
-        if (resolver.isTypeRef(mod_path, lhs_node)) continue;
-
         const lhs_type = resolver.typeOf(mod_path, lhs_node);
+        if (lhs_type != .user_type) continue;
+        if (resolver.isTypeRef(mod_path, lhs_node)) continue;
         if (!resolver.isContainerLevelDecl(lhs_type, field_name)) continue;
 
         const type_name = switch (lhs_type) {
@@ -4387,7 +4488,7 @@ fn checkInstanceDeclAccess(self: *Linter) void {
             else => continue,
         };
 
-        const loc = self.tree.tokenLocation(0, field_token);
+        const loc = self.tokenLocation(field_token);
         const context = self.allocator.print("{s}\x00{s}", .{
             field_name, type_name,
         }) catch continue;
@@ -4424,7 +4525,7 @@ fn checkPrintLiteralArgs(self: *Linter) void {
         if (!self.isEmptyArgsTuple(call.ast.params[1])) continue;
         if (!self.isIoWriterExpr(node, callee_data[0])) continue;
 
-        const loc = self.tree.tokenLocation(0, method_token);
+        const loc = self.tokenLocation(method_token);
         self.reportWithFixes(loc, .Z034, "", self.printLiteralFixes(method_token, call.ast.params));
     }
 }
@@ -4686,6 +4787,12 @@ fn findTopLevelTypeNode(self: *Linter, name: []const u8) ?Ast.Node.Index {
 }
 
 fn findTopLevelVarDecl(self: *Linter, name: []const u8) ?Ast.full.VarDecl {
+    if (self.type_resolver) |resolver| {
+        if (resolver.graph.declIndexForTree(&self.tree)) |idx| {
+            const root = idx.roots.get(name) orelse return null;
+            return self.tree.fullVarDecl(root.node);
+        }
+    }
     for (self.tree.rootDecls()) |decl| {
         const var_decl = self.tree.fullVarDecl(decl) orelse continue;
         const name_token = var_decl.ast.mut_token + 1;
@@ -4876,7 +4983,7 @@ fn checkTestingExpect(self: *Linter) void {
         if (!self.resolvesToStdPath(call.ast.fn_expr, &.{ "testing", "expect" }, 0)) continue;
 
         const replacement = self.matchTestingExpectArg(call.ast.params[0]) orelse continue;
-        const loc = self.tree.tokenLocation(0, self.tree.lastToken(call.ast.fn_expr));
+        const loc = self.tokenLocation(self.tree.lastToken(call.ast.fn_expr));
         self.report(loc, .Z036, replacement);
     }
 }
@@ -5021,7 +5128,7 @@ fn checkRedundantAsInReturn(
 
     // Compare types
     if (std.mem.eql(u8, as_type_name, fn_return_name)) {
-        const loc = self.tree.tokenLocation(0, self.tree.nodeMainToken(return_node));
+        const loc = self.tokenLocation(self.tree.nodeMainToken(return_node));
         self.reportWithFixes(loc, .Z018, as_type_name, self.redundantAsFixes(return_expr));
     }
 }
@@ -5042,8 +5149,8 @@ fn redundantAsFixes(self: *Linter, node: Ast.Node.Index) []const Fix {
     const close = self.tree.lastToken(node);
     if (!std.mem.eql(u8, self.tree.tokenSlice(close), ")")) return &.{};
 
-    const as_loc = self.tree.tokenLocation(0, as_token);
-    const close_loc = self.tree.tokenLocation(0, close);
+    const as_loc = self.tokenLocation(as_token);
+    const close_loc = self.tokenLocation(close);
     if (as_loc.line != close_loc.line) return &.{};
 
     const prefix_start = self.tree.tokenStart(as_token);
@@ -5110,7 +5217,7 @@ fn checkRedundantAsInCallArgs(self: *Linter, node: Ast.Node.Index) void {
         const param_type_name = self.getTypeNodeNameFromTree(fn_tree, type_node) orelse continue;
 
         if (std.mem.eql(u8, as_type_name, param_type_name)) {
-            const loc = self.tree.tokenLocation(0, self.tree.nodeMainToken(arg));
+            const loc = self.tokenLocation(self.tree.nodeMainToken(arg));
             self.reportWithFixes(loc, .Z029, as_type_name, self.redundantAsFixes(arg));
         }
     }
@@ -5188,7 +5295,7 @@ fn checkRedundantAsInArrayInit(self: *Linter, node: Ast.Node.Index) void {
     for (array_init.ast.elements) |elem| {
         const as_type_name = self.getAsTypeName(elem) orelse continue;
         if (std.mem.eql(u8, as_type_name, elem_type_name)) {
-            const loc = self.tree.tokenLocation(0, self.tree.nodeMainToken(elem));
+            const loc = self.tokenLocation(self.tree.nodeMainToken(elem));
             self.reportWithFixes(loc, .Z029, as_type_name, self.redundantAsFixes(elem));
         }
     }
@@ -5236,7 +5343,7 @@ fn checkRedundantAsInStructInit(self: *Linter, node: Ast.Node.Index) void {
             field_name,
         ) orelse continue;
         if (std.mem.eql(u8, as_type_name, field_type_name)) {
-            const loc = self.tree.tokenLocation(0, self.tree.nodeMainToken(field_value));
+            const loc = self.tokenLocation(self.tree.nodeMainToken(field_value));
             self.reportWithFixes(loc, .Z029, as_type_name, self.redundantAsFixes(field_value));
         }
     }
@@ -5379,7 +5486,7 @@ fn legacyOptimizeStdSupported(self: *Linter) bool {
 
 fn checkLegacyOptimizeEnumLiteral(self: *Linter, node: Ast.Node.Index) void {
     const token = self.tree.nodeMainToken(node);
-    const name = self.tree.tokenSlice(token);
+    const name = tokenText(&self.tree, token);
     _ = rules.legacyOptimizeModeReplacement(name) orelse return;
     if (isZonFile(self.path)) {
         if (!self.isZonOptimizeValue(node)) return;
@@ -5388,7 +5495,7 @@ fn checkLegacyOptimizeEnumLiteral(self: *Linter, node: Ast.Node.Index) void {
         if (!isLegacyOptimizeType(expected)) return;
     }
 
-    self.report(self.tree.tokenLocation(0, token), .Z041, name);
+    self.report(self.tokenLocation(token), .Z041, name);
 }
 
 fn isZonOptimizeValue(self: *Linter, node: Ast.Node.Index) bool {
@@ -5405,11 +5512,11 @@ fn checkLegacyOptimizeFieldAccess(self: *Linter, node: Ast.Node.Index) void {
     const resolver = self.type_resolver orelse return;
     const mod_path = self.module_path orelse return;
     const data = self.tree.nodeData(node).node_and_token;
-    const name = self.tree.tokenSlice(data[1]);
+    const name = tokenText(&self.tree, data[1]);
     _ = rules.legacyOptimizeModeReplacement(name) orelse return;
     if (!isLegacyOptimizeType(resolver.typeOf(mod_path, data[0]))) return;
 
-    self.report(self.tree.tokenLocation(0, data[1]), .Z041, name);
+    self.report(self.tokenLocation(data[1]), .Z041, name);
 }
 
 fn isLegacyOptimizeType(info: TypeResolver.TypeInfo) bool {
@@ -5666,11 +5773,13 @@ fn checkDeprecatedIdentifier(self: *Linter, node: Ast.Node.Index) void {
 
     const name_token = self.tree.nodeMainToken(node);
     const name = self.tree.tokenSlice(name_token);
+    var def: TypeResolver.MethodDef = undefined;
     if (resolver.graph.declIndexForTree(&self.tree)) |idx| {
-        if (idx.roots.get(name) == null) return;
+        const root = idx.roots.get(name) orelse return;
+        def = .{ .module_path = mod_path, .node = root.node, .name_token = root.name_token };
+    } else {
+        def = resolver.findModuleDecl(mod_path, name) orelse return;
     }
-
-    var def = resolver.findModuleDecl(mod_path, name) orelse return;
     var depth: u8 = 0;
     while (depth < 8) : (depth += 1) {
         if (self.isAliasDeclarationInit(node, def)) return;
@@ -5839,7 +5948,10 @@ fn checkDeprecatedCall(self: *Linter, node: Ast.Node.Index) void {
     } else if (fn_expr_tag == .identifier) {
         // Direct function call in the same module (e.g., `DeprecatedFunc()`)
         name_token = self.tree.nodeMainToken(fn_expr);
-        fn_name = self.tree.tokenSlice(name_token);
+        fn_name = tokenText(&self.tree, name_token);
+        if (resolver.graph.declIndexForTree(&self.tree)) |idx| {
+            if (idx.roots.get(fn_name) == null) return;
+        }
 
         // Look up the function in the current module
         method_def = resolver.findFnInCurrentModule(mod_path, fn_name);
@@ -5962,7 +6074,7 @@ fn checkDefDeprecation(
         ) orelse return false;
         defer self.allocator.free(doc);
 
-        const loc = self.tree.tokenLocation(0, name_token);
+        const loc = self.tokenLocation(name_token);
         const msg = self.allocator.print(
             "'{s}' is deprecated: {s}",
             .{ display_name, deprecationSummary(doc) },
@@ -5989,7 +6101,7 @@ fn checkDefDeprecation(
         // Cache before reporting (cache failure is non-critical)
         self.deprecation_cache.put(self.allocator, cache_key, true) catch return true;
 
-        const loc = self.tree.tokenLocation(0, name_token);
+        const loc = self.tokenLocation(name_token);
         const msg = self.allocator.print(
             "'{s}' is deprecated: {s}",
             .{ display_name, deprecationSummary(doc) },
@@ -6056,7 +6168,7 @@ fn checkCompoundAssert(self: *Linter, node: Ast.Node.Index) void {
     // Only flag `and` - `assert(a or b)` is not equivalent to `assert(a); assert(b);`
     if (arg_tag != .bool_and) return;
 
-    const loc = self.tree.tokenLocation(0, self.tree.nodeMainToken(node));
+    const loc = self.tokenLocation(self.tree.nodeMainToken(node));
     self.report(loc, .Z016, "and");
 }
 
@@ -6121,7 +6233,7 @@ fn checkRedundantType(self: *Linter, node: Ast.Node.Index, check_field_access: b
         const struct_init = self.tree.fullStructInit(&buf, node) orelse return;
         const type_node = struct_init.ast.type_expr.unwrap() orelse return;
         const type_token = self.tree.nodeMainToken(type_node);
-        const loc = self.tree.tokenLocation(0, type_token);
+        const loc = self.tokenLocation(type_token);
         // Get the fields part (everything after the type name)
         const full_expr = self.getNodeSource(node);
         const type_name = self.tree.tokenSlice(type_token);
@@ -6173,7 +6285,7 @@ fn checkRedundantType(self: *Linter, node: Ast.Node.Index, check_field_access: b
             }
         }
 
-        const loc = self.tree.tokenLocation(0, self.tree.nodeMainToken(lhs));
+        const loc = self.tokenLocation(self.tree.nodeMainToken(lhs));
         // Full expression is "Type.field"
         const full_expr = truncateExpr(self.getNodeSource(node));
         const msg = self.allocator.print(".{s}\x00{s}", .{ field_name, full_expr }) catch return;
@@ -6674,7 +6786,7 @@ fn buildIgnores(self: *Linter) void {
     // A block that is never closed runs to the end of the file.
     closeIgnoreBlock(self, &depth, &start, all_rules_mask, line + 1);
 
-    if (self.line_ignores.items.len > 0) self.buildLineStarts();
+    self.buildLineStarts();
 }
 
 fn buildLineStarts(self: *Linter) void {
@@ -6682,6 +6794,32 @@ fn buildLineStarts(self: *Linter) void {
     for (self.source, 0..) |c, i| {
         if (c == '\n') self.line_starts.append(self.allocator, i + 1) catch return;
     }
+}
+
+/// Line and column of `token`, looked up in the line-start index instead of
+/// scanning the source from byte zero on every diagnostic.
+fn tokenLocation(self: *Linter, token: Ast.TokenIndex) Ast.Location {
+    const token_start = self.tree.tokenStart(token);
+    var lo: usize = 0;
+    var hi: usize = self.line_starts.items.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (self.line_starts.items[mid] <= token_start) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    const line = if (lo > 0) lo - 1 else 0;
+    const line_start = self.line_starts.items[line];
+    var line_end = line_start;
+    while (line_end < self.source.len and self.source[line_end] != '\n') line_end += 1;
+    return .{
+        .line = line,
+        .column = token_start - line_start,
+        .line_start = line_start,
+        .line_end = line_end,
+    };
 }
 
 /// Advances past a quoted literal. An unterminated literal stops at the newline
@@ -6810,6 +6948,7 @@ fn getLineText(self: *Linter, line: usize) []const u8 {
 }
 
 fn checkLineLength(self: *Linter) void {
+    if (!self.config.isRuleEnabled(.Z024)) return;
     const max_len = self.config.getLineLength();
     var line_num: usize = 0;
     var line_start: usize = 0;

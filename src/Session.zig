@@ -79,10 +79,11 @@ pub fn linter(self: *Session, path: []const u8, config: *const Config) ?Linter {
     const graph = if (self.graph) |*graph| graph else return null;
     const module = graph.getModule(path) orelse return null;
     if (self.resolver == null) self.resolver = .init(self.allocator, graph);
-    return .initWithSemantics(
+    return .initWithBorrowedTree(
         self.allocator,
         module.source,
         module.path,
+        module.tree,
         &self.resolver.?,
         module.path,
         config,

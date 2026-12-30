@@ -116,18 +116,41 @@ pub fn fixSource(
     while (stats.passes < max_passes) {
         var maybe_resolver: ?TypeResolver = null;
         var module_path: []const u8 = "";
+        var module_tree: ?Ast = null;
+        var module_source: ?[:0]const u8 = null;
         if (filter.semantics) |sem| {
             module_path = sem.module_path;
             if (sem.graph.setModuleSource(sem.module_path, current)) |_| {
-                if (sem.graph.getModule(sem.module_path)) |mod| module_path = mod.path;
+                if (sem.graph.getModule(sem.module_path)) |mod| {
+                    module_path = mod.path;
+                    module_tree = mod.tree;
+                    module_source = mod.source;
+                }
                 maybe_resolver = .init(arena, sem.graph);
             } else |_| {}
         }
 
-        var linter: Linter = if (maybe_resolver) |*resolver|
-            .initWithSemantics(arena, current, "", resolver, module_path, &filter.config.*)
-        else
-            .init(arena, current, "", &filter.config.*);
+        var linter: Linter = if (maybe_resolver) |*resolver| blk: {
+            if (module_tree) |tree| {
+                break :blk Linter.initWithBorrowedTree(
+                    arena,
+                    module_source.?,
+                    "",
+                    tree,
+                    resolver,
+                    module_path,
+                    &filter.config.*,
+                );
+            }
+            break :blk Linter.initWithSemantics(
+                arena,
+                current,
+                "",
+                resolver,
+                module_path,
+                &filter.config.*,
+            );
+        } else .init(arena, current, "", &filter.config.*);
         defer linter.deinit();
         linter.lint();
 
