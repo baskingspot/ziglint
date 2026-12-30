@@ -1197,3 +1197,23 @@ test "fixSource: branch returns with a comment keep the report and skip the edit
     ;
     try testing.expectEqual(null, try fixWith(config, source));
 }
+
+test "fixSource: catch block returning the payload becomes try" {
+    const config: Config = .{};
+    const source =
+        \\fn work() !u32 {
+        \\    return 1;
+        \\}
+        \\fn run() !void {
+        \\    const x = work() catch |err| {
+        \\        return err;
+        \\    };
+        \\    _ = x;
+        \\}
+        \\
+    ;
+    const fixed = (try fixWith(config, source)).?;
+    defer testing.allocator.free(fixed);
+
+    try testing.expect(std.mem.find(u8, fixed, "const x = try work();") != null);
+}

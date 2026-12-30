@@ -3940,6 +3940,10 @@ fn checkCatchReturnAll(self: *Linter) void {
         const body = data[1];
         const form: ?CatchRethrowForm = switch (self.tree.nodeTag(body)) {
             .@"return" => self.returnRethrowsPayload(body, payload_name),
+            .block_two, .block_two_semicolon, .block, .block_semicolon => blk: {
+                const expr = self.switchCaseReturnExpr(body) orelse break :blk null;
+                break :blk self.returnExprRethrowsPayload(expr, payload_name);
+            },
             .@"switch", .switch_comma => blk: {
                 const ok = self.switchRethrowsPayload(body, payload_name, .returns);
                 break :blk if (ok) .switch_form else null;
@@ -3967,6 +3971,14 @@ fn returnRethrowsPayload(
     payload_name: []const u8,
 ) ?CatchRethrowForm {
     const return_expr = self.tree.nodeData(return_node).opt_node.unwrap() orelse return null;
+    return self.returnExprRethrowsPayload(return_expr, payload_name);
+}
+
+fn returnExprRethrowsPayload(
+    self: *Linter,
+    return_expr: Ast.Node.Index,
+    payload_name: []const u8,
+) ?CatchRethrowForm {
     switch (self.tree.nodeTag(return_expr)) {
         .identifier => {
             const return_name = self.tree.tokenSlice(self.tree.nodeMainToken(return_expr));
@@ -14795,4 +14807,18 @@ test "Z043: skip a switch used as a value" {
     defer linter.deinit();
     linter.lint();
     try testing.expectEqual(0, linter.diagnosticCount(.Z043));
+}
+
+test "Z025: detect catch block returning the payload" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn foo() !u32 {
+        \\    const a = bar() catch |err| {
+        \\        return err;
+        \\    };
+        \\    return a;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z025));
 }

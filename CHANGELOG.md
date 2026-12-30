@@ -30,7 +30,7 @@ Changes a user of ziglint notices, newest first, in the
 
 ### Changed
 
-- Z025 also reports a `catch` that returns each matched error unchanged, including a handler that branches on the error and returns it in every arm. The fix rewrites it to `try` where the operand allows the rewrite.
+- Z025 also reports a `catch` that returns each matched error unchanged, including a block with only that return and a handler that branches on the error and returns it in every arm. The fix rewrites it to `try` where the operand allows the rewrite.
 - Z029 and Z038 find more cases: calls through a local value, and values inside `if`, `switch`, `orelse`, struct fields, and array elements. A static `Type.function()` call no longer skips its first parameter.
 - Z020 names the innermost struct that contains `@This()`.
 - Z026 allows an empty `catch` inside a `switch` under `defer` or `errdefer`.
