@@ -53,6 +53,12 @@ pub const DeclIndex = struct {
     /// Functions and tests.
     scopes: []const Decl,
     variables: []const Decl,
+    /// Top-level declarations, ordered by first token.
+    root_scopes: []const Decl,
+    /// Variable declarations ordered by name, with `vars_by_name` pointing
+    /// into ranges of them.
+    named_vars: []const Decl,
+    vars_by_name: std.StringHashMapUnmanaged(Range),
     /// Root declarations keyed by name. Keys point into the module source.
     roots: std.StringHashMapUnmanaged(RootDecl),
 
@@ -67,11 +73,23 @@ pub const DeclIndex = struct {
         name_token: Ast.TokenIndex,
     };
 
+    pub const Range = struct {
+        start: u32,
+        len: u32,
+    };
+
+    const NamedVar = struct {
+        name: []const u8,
+        decl: Decl,
+    };
+
     fn init(allocator: Allocator, tree: *const Ast) Allocator.Error!DeclIndex {
         var scopes: std.ArrayList(Decl) = .empty;
         errdefer scopes.deinit(allocator);
         var variables: std.ArrayList(Decl) = .empty;
         errdefer variables.deinit(allocator);
+        var named: std.ArrayList(NamedVar) = .empty;
+        defer named.deinit(allocator);
         for (tree.nodes.items(.tag), 0..) |tag, i| {
             const decls = switch (tag) {
                 .fn_decl, .test_decl => &scopes,
@@ -83,12 +101,51 @@ pub const DeclIndex = struct {
                 else => continue,
             };
             const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
-            try decls.append(allocator, .{
+            const decl: Decl = .{
                 .node = node,
                 .first = tree.firstToken(node),
                 .last = tree.lastToken(node),
+            };
+            try decls.append(allocator, decl);
+            if (decls == &variables) {
+                const var_decl = tree.fullVarDecl(node) orelse continue;
+                try named.append(allocator, .{
+                    .name = tree.tokenSlice(var_decl.ast.mut_token + 1),
+                    .decl = decl,
+                });
+            }
+        }
+
+        std.mem.sort(NamedVar, named.items, {}, namedVarLessThan);
+        var named_vars: std.ArrayList(Decl) = .empty;
+        errdefer named_vars.deinit(allocator);
+        try named_vars.ensureTotalCapacity(allocator, named.items.len);
+        var vars_by_name: std.StringHashMapUnmanaged(Range) = .empty;
+        errdefer vars_by_name.deinit(allocator);
+        var i: usize = 0;
+        while (i < named.items.len) {
+            const name = named.items[i].name;
+            const start = named_vars.items.len;
+            while (i < named.items.len and std.mem.eql(u8, named.items[i].name, name)) : (i += 1) {
+                named_vars.appendAssumeCapacity(named.items[i].decl);
+            }
+            try vars_by_name.put(allocator, name, .{
+                .start = @intCast(start),
+                .len = @intCast(named_vars.items.len - start),
             });
         }
+
+        var root_scopes: std.ArrayList(Decl) = .empty;
+        errdefer root_scopes.deinit(allocator);
+        for (tree.rootDecls()) |decl| {
+            try root_scopes.append(allocator, .{
+                .node = decl,
+                .first = tree.firstToken(decl),
+                .last = tree.lastToken(decl),
+            });
+        }
+        std.mem.sort(Decl, root_scopes.items, {}, declFirstLessThan);
+
         var roots: std.StringHashMapUnmanaged(RootDecl) = .empty;
         errdefer roots.deinit(allocator);
         for (tree.rootDecls()) |decl| {
@@ -110,20 +167,62 @@ pub const DeclIndex = struct {
         }
         const owned_scopes = try scopes.toOwnedSlice(allocator);
         errdefer allocator.free(owned_scopes);
+        const owned_root_scopes = try root_scopes.toOwnedSlice(allocator);
+        errdefer allocator.free(owned_root_scopes);
         return .{
             .scopes = owned_scopes,
             .variables = try variables.toOwnedSlice(allocator),
+            .root_scopes = owned_root_scopes,
+            .named_vars = try named_vars.toOwnedSlice(allocator),
+            .vars_by_name = vars_by_name,
             .roots = roots,
         };
     }
 
     fn deinit(self: *DeclIndex, allocator: Allocator) void {
         self.roots.deinit(allocator);
+        self.vars_by_name.deinit(allocator);
+        allocator.free(self.named_vars);
+        allocator.free(self.root_scopes);
         allocator.free(self.scopes);
         allocator.free(self.variables);
         self.* = undefined;
     }
+
+    /// Variable declarations with `name`, in source order.
+    pub fn varsNamed(self: *const DeclIndex, name: []const u8) []const Decl {
+        const range = self.vars_by_name.get(name) orelse return &.{};
+        return self.named_vars[range.start..][0..range.len];
+    }
+
+    /// The top-level declaration that contains `token`, or null.
+    pub fn enclosingRootScope(self: *const DeclIndex, token: Ast.TokenIndex) ?Decl {
+        var lo: usize = 0;
+        var hi: usize = self.root_scopes.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.root_scopes[mid].first <= token) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo == 0) return null;
+        const candidate = self.root_scopes[lo - 1];
+        if (token > candidate.last) return null;
+        return candidate;
+    }
 };
+
+fn namedVarLessThan(_: void, lhs: DeclIndex.NamedVar, rhs: DeclIndex.NamedVar) bool {
+    const order = std.mem.order(u8, lhs.name, rhs.name);
+    if (order != .eq) return order == .lt;
+    return lhs.decl.first < rhs.decl.first;
+}
+
+fn declFirstLessThan(_: void, lhs: DeclIndex.Decl, rhs: DeclIndex.Decl) bool {
+    return lhs.first < rhs.first;
+}
 
 pub fn init(
     allocator: Allocator,
@@ -234,10 +333,13 @@ pub fn setModuleSource(
         index.deinit(self.allocator);
         mod.decl_index = null;
     }
+    _ = self.modules_by_tree.remove(&mod.tree);
     mod.tree.deinit(self.allocator);
     self.allocator.free(mod.source);
     mod.source = owned;
     mod.tree = tree;
+    // ziglint-ignore: Z026 -- the name index is an optimization, not correctness
+    self.modules_by_tree.put(self.allocator, &mod.tree, mod) catch {};
     try self.addImports(mod);
 }
 
@@ -1036,4 +1138,31 @@ test "declIndex follows a change of the module's source" {
     const after = try graph.declIndex(module);
     try testing.expectEqual(2, after.scopes.len);
     try testing.expectEqual(0, after.variables.len);
+}
+
+test "declIndex finds variables by name and the enclosing root scope" {
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(testing.io, .{
+        .sub_path = "main.zig",
+        .data = "const A = 1;\n" ++
+            "fn f() void {\n    const A = 2;\n    const B = A;\n    _ = B;\n}\n" ++
+            "const C = 3;\n",
+    });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "main.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+    const module = graph.getModule(path).?;
+    const index = try graph.declIndex(module);
+
+    try testing.expectEqual(2, index.varsNamed("A").len);
+    try testing.expectEqual(1, index.varsNamed("B").len);
+    try testing.expectEqual(1, index.varsNamed("C").len);
+    try testing.expectEqual(0, index.varsNamed("nope").len);
+
+    const decl_a = index.varsNamed("A")[0];
+    const scope = index.enclosingRootScope(decl_a.first).?;
+    try testing.expectEqual(@as(Ast.TokenIndex, 0), scope.first);
 }

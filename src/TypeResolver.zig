@@ -1023,38 +1023,66 @@ fn resolveLocalAlias(
     const target_token = tree.nodeMainToken(target_node);
     var scope_first: Ast.TokenIndex = 0;
     var scope_last: Ast.TokenIndex = std.math.maxInt(Ast.TokenIndex);
-    for (tree.rootDecls()) |decl| {
-        const first = tree.firstToken(decl);
-        const last = tree.lastToken(decl);
-        if (target_token >= first and target_token <= last) {
-            scope_first = first;
-            scope_last = last;
-            break;
+    const index: ?*const ModuleGraph.DeclIndex = self.graph.declIndexForTree(tree);
+    if (index) |idx| {
+        if (idx.enclosingRootScope(target_token)) |scope| {
+            scope_first = scope.first;
+            scope_last = scope.last;
+        }
+    } else {
+        for (tree.rootDecls()) |decl| {
+            const first = tree.firstToken(decl);
+            const last = tree.lastToken(decl);
+            if (target_token >= first and target_token <= last) {
+                scope_first = first;
+                scope_last = last;
+                break;
+            }
         }
     }
 
     var found: ?TypeInfo = null;
-    for (0..tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
-        switch (tree.nodeTag(node)) {
-            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
-                const var_decl = tree.fullVarDecl(node) orelse continue;
-                if (!tokenIs(tree, var_decl.ast.mut_token + 1, name)) continue;
-                if (tree.firstToken(node) < scope_first or tree.lastToken(node) > scope_last) {
-                    continue;
-                }
-                if (!self.varDeclIsTypeRef(tree, node, module_path)) continue;
-                const init_node = var_decl.ast.init_node.unwrap() orelse continue;
-                const info = self.resolveNodeType(tree, init_node, module_path);
-                if (info == .unknown) continue;
-                if (found) |prev| {
-                    // Shadowed aliases with different meanings are not guessed at.
-                    if (!prev.eql(info)) return null;
-                } else {
-                    found = info;
-                }
-            },
-            else => {},
+    const candidates: []const ModuleGraph.DeclIndex.Decl = if (index) |idx|
+        idx.varsNamed(name)
+    else
+        &.{};
+    if (index == null) {
+        for (0..tree.nodes.len) |i| {
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+            switch (tree.nodeTag(node)) {
+                .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
+                    const var_decl = tree.fullVarDecl(node) orelse continue;
+                    if (!tokenIs(tree, var_decl.ast.mut_token + 1, name)) continue;
+                    if (tree.firstToken(node) < scope_first or tree.lastToken(node) > scope_last) {
+                        continue;
+                    }
+                    if (!self.varDeclIsTypeRef(tree, node, module_path)) continue;
+                    const init_node = var_decl.ast.init_node.unwrap() orelse continue;
+                    const info = self.resolveNodeType(tree, init_node, module_path);
+                    if (info == .unknown) continue;
+                    if (found) |prev| {
+                        if (!prev.eql(info)) return null;
+                    } else {
+                        found = info;
+                    }
+                },
+                else => {},
+            }
+        }
+        return found;
+    }
+    for (candidates) |candidate| {
+        if (candidate.first < scope_first or candidate.last > scope_last) continue;
+        const var_decl = tree.fullVarDecl(candidate.node) orelse continue;
+        if (!self.varDeclIsTypeRef(tree, candidate.node, module_path)) continue;
+        const init_node = var_decl.ast.init_node.unwrap() orelse continue;
+        const info = self.resolveNodeType(tree, init_node, module_path);
+        if (info == .unknown) continue;
+        if (found) |prev| {
+            // Shadowed aliases with different meanings are not guessed at.
+            if (!prev.eql(info)) return null;
+        } else {
+            found = info;
         }
     }
     return found;
@@ -1426,38 +1454,28 @@ fn isBuiltinImportCall(tree: *const Ast, node: Ast.Node.Index) bool {
 
 /// Checks if an identifier is bound to @import("std").
 fn isStdImportAlias(self: *TypeResolver, tree: *const Ast, name: []const u8) bool {
-    _ = self;
-    for (tree.rootDecls()) |decl_node| {
-        const decl_tag = tree.nodeTag(decl_node);
-        switch (decl_tag) {
-            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
-                const var_decl = tree.fullVarDecl(decl_node) orelse continue;
-                const name_token = var_decl.ast.mut_token + 1;
-                if (!tokenIs(tree, name_token, name)) continue;
+    const root = self.findRootDecl(tree, name) orelse return false;
+    const decl_node = root.node;
+    const decl_tag = tree.nodeTag(decl_node);
+    if (decl_tag != .simple_var_decl and decl_tag != .aligned_var_decl and
+        decl_tag != .local_var_decl and decl_tag != .global_var_decl) return false;
 
-                const init_node = var_decl.ast.init_node.unwrap() orelse continue;
-                const init_tag = tree.nodeTag(init_node);
+    const var_decl = tree.fullVarDecl(decl_node) orelse return false;
+    const init_node = var_decl.ast.init_node.unwrap() orelse return false;
+    const init_tag = tree.nodeTag(init_node);
+    if (init_tag != .builtin_call_two and init_tag != .builtin_call_two_comma) return false;
 
-                if (init_tag == .builtin_call_two or init_tag == .builtin_call_two_comma) {
-                    const main_token = tree.nodeMainToken(init_node);
-                    const builtin_name = tree.tokenSlice(main_token);
-                    if (std.mem.eql(u8, builtin_name, "@import")) {
-                        var buf: [2]Ast.Node.Index = undefined;
-                        const params = tree.builtinCallParams(&buf, init_node) orelse continue;
-                        if (params.len == 0) continue;
+    const main_token = tree.nodeMainToken(init_node);
+    const builtin_name = tree.tokenSlice(main_token);
+    if (!std.mem.eql(u8, builtin_name, "@import")) return false;
 
-                        const arg_token = tree.nodeMainToken(params[0]);
-                        const raw_path = tree.tokenSlice(arg_token);
-                        if (raw_path.len >= 5 and std.mem.eql(u8, raw_path, "\"std\"")) {
-                            return true;
-                        }
-                    }
-                }
-            },
-            else => {},
-        }
-    }
-    return false;
+    var buf: [2]Ast.Node.Index = undefined;
+    const params = tree.builtinCallParams(&buf, init_node) orelse return false;
+    if (params.len == 0) return false;
+
+    const arg_token = tree.nodeMainToken(params[0]);
+    const raw_path = tree.tokenSlice(arg_token);
+    return raw_path.len >= 5 and std.mem.eql(u8, raw_path, "\"std\"");
 }
 
 /// Builtin calls whose result is a type.
