@@ -11,6 +11,8 @@ const Ast = std.zig.Ast;
 const AstGen = std.zig.AstGen;
 const Zir = std.zig.Zir;
 
+const token_text = @import("token_text.zig");
+
 const ModuleGraph = @This();
 
 allocator: Allocator,
@@ -61,6 +63,8 @@ pub const DeclIndex = struct {
     vars_by_name: std.StringHashMapUnmanaged(Range),
     /// Root declarations keyed by name. Keys point into the module source.
     roots: std.StringHashMapUnmanaged(RootDecl),
+    /// Container members keyed by their container node and name.
+    members: std.HashMapUnmanaged(MemberKey, RootDecl, MemberKeyContext, 80),
 
     pub const Decl = struct {
         node: Ast.Node.Index,
@@ -76,6 +80,23 @@ pub const DeclIndex = struct {
     pub const Range = struct {
         start: u32,
         len: u32,
+    };
+
+    pub const MemberKey = struct {
+        container: Ast.Node.Index,
+        name: []const u8,
+    };
+
+    const MemberKeyContext = struct {
+        pub fn hash(_: MemberKeyContext, key: MemberKey) u64 {
+            var h: std.hash.Wyhash = .init(@backingInt(key.container));
+            h.update(key.name);
+            return h.final();
+        }
+
+        pub fn eql(_: MemberKeyContext, a: MemberKey, b: MemberKey) bool {
+            return a.container == b.container and std.mem.eql(u8, a.name, b.name);
+        }
     };
 
     const NamedVar = struct {
@@ -110,7 +131,7 @@ pub const DeclIndex = struct {
             if (decls == &variables) {
                 const var_decl = tree.fullVarDecl(node) orelse continue;
                 try named.append(allocator, .{
-                    .name = tree.tokenSlice(var_decl.ast.mut_token + 1),
+                    .name = token_text.text(tree, var_decl.ast.mut_token + 1),
                     .decl = decl,
                 });
             }
@@ -146,6 +167,53 @@ pub const DeclIndex = struct {
         }
         std.mem.sort(Decl, root_scopes.items, {}, declFirstLessThan);
 
+        var members: std.HashMapUnmanaged(MemberKey, RootDecl, MemberKeyContext, 80) = .empty;
+        errdefer members.deinit(allocator);
+        for (tree.nodes.items(.tag), 0..) |tag, node_index| {
+            const container_tag = switch (tag) {
+                .container_decl,
+                .container_decl_trailing,
+                .container_decl_two,
+                .container_decl_two_trailing,
+                .container_decl_arg,
+                .container_decl_arg_trailing,
+                .tagged_union,
+                .tagged_union_trailing,
+                .tagged_union_two,
+                .tagged_union_two_trailing,
+                .tagged_union_enum_tag,
+                .tagged_union_enum_tag_trailing,
+                => true,
+                else => false,
+            };
+            if (!container_tag) continue;
+            const container_node: Ast.Node.Index = @fromBackingInt(@intCast(node_index));
+            var cbuf: [2]Ast.Node.Index = undefined;
+            const full = tree.fullContainerDecl(&cbuf, container_node) orelse continue;
+            for (full.ast.members) |member| {
+                const name_token: Ast.TokenIndex = switch (tree.nodeTag(member)) {
+                    .fn_decl => blk: {
+                        var fbuf: [1]Ast.Node.Index = undefined;
+                        const proto = tree.fullFnProto(&fbuf, member) orelse continue;
+                        break :blk proto.name_token orelse continue;
+                    },
+                    .simple_var_decl,
+                    .aligned_var_decl,
+                    .local_var_decl,
+                    .global_var_decl,
+                    => blk: {
+                        const var_decl = tree.fullVarDecl(member) orelse continue;
+                        break :blk var_decl.ast.mut_token + 1;
+                    },
+                    else => continue,
+                };
+                const name = token_text.text(tree, name_token);
+                const key: MemberKey = .{ .container = container_node, .name = name };
+                if (members.contains(key)) continue;
+                try members.put(allocator, key, .{ .node = member, .name_token = name_token });
+            }
+        }
+
         var roots: std.StringHashMapUnmanaged(RootDecl) = .empty;
         errdefer roots.deinit(allocator);
         for (tree.rootDecls()) |decl| {
@@ -161,7 +229,7 @@ pub const DeclIndex = struct {
                 },
                 else => continue,
             };
-            const name = tree.tokenSlice(name_token);
+            const name = token_text.text(tree, name_token);
             if (roots.contains(name)) continue;
             try roots.put(allocator, name, .{ .node = decl, .name_token = name_token });
         }
@@ -176,10 +244,12 @@ pub const DeclIndex = struct {
             .named_vars = try named_vars.toOwnedSlice(allocator),
             .vars_by_name = vars_by_name,
             .roots = roots,
+            .members = members,
         };
     }
 
     fn deinit(self: *DeclIndex, allocator: Allocator) void {
+        self.members.deinit(allocator);
         self.roots.deinit(allocator);
         self.vars_by_name.deinit(allocator);
         allocator.free(self.named_vars);
@@ -193,6 +263,15 @@ pub const DeclIndex = struct {
     pub fn varsNamed(self: *const DeclIndex, name: []const u8) []const Decl {
         const range = self.vars_by_name.get(name) orelse return &.{};
         return self.named_vars[range.start..][0..range.len];
+    }
+
+    /// The first named member declared directly in `container`.
+    pub fn findMember(
+        self: *const DeclIndex,
+        container: Ast.Node.Index,
+        name: []const u8,
+    ) ?RootDecl {
+        return self.members.get(.{ .container = container, .name = name });
     }
 
     /// The top-level declaration that contains `token`, or null.
@@ -514,8 +593,7 @@ fn checkForImport(
     }
 
     const main_token = tree.nodeMainToken(node);
-    const builtin_name = tree.tokenSlice(main_token);
-    if (!std.mem.eql(u8, builtin_name, "@import")) return;
+    if (!token_text.is(tree, main_token, "@import")) return;
 
     var buf: [2]Ast.Node.Index = undefined;
     const params = tree.builtinCallParams(&buf, node) orelse return;

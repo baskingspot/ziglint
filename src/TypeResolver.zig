@@ -16,6 +16,9 @@ const Zir = std.zig.Zir;
 const stdx = @import("stdx");
 
 const ModuleGraph = @import("ModuleGraph.zig");
+const token_text = @import("token_text.zig");
+const tokenIs = token_text.is;
+const tokenText = token_text.text;
 
 const TypeResolver = @This();
 
@@ -23,6 +26,7 @@ pub const MethodKey = struct {
     source: usize,
     container: u32,
     path: []const u8,
+    type_name: []const u8,
     name: []const u8,
 };
 
@@ -32,13 +36,16 @@ const MethodKeyContext = struct {
         h.update(std.mem.asBytes(&key.source));
         h.update(std.mem.asBytes(&key.container));
         h.update(key.path);
+        h.update(key.type_name);
         h.update(key.name);
         return h.final();
     }
 
     pub fn eql(_: MethodKeyContext, a: MethodKey, b: MethodKey) bool {
         return a.source == b.source and a.container == b.container and
-            std.mem.eql(u8, a.path, b.path) and std.mem.eql(u8, a.name, b.name);
+            std.mem.eql(u8, a.path, b.path) and
+            std.mem.eql(u8, a.type_name, b.type_name) and
+            std.mem.eql(u8, a.name, b.name);
     }
 };
 
@@ -66,6 +73,11 @@ owned_paths: std.ArrayList([]u8),
 /// Memoized method and declaration lookups. `source` is the tree's source
 /// pointer for container lookups and 0 for stdlib path lookups.
 method_cache: MethodCache,
+/// Cached std optimize enum support, decided once per resolver.
+optimize_std_supported: ?bool = null,
+/// One-entry cache for the declaration index of the tree in use.
+last_decl_tree: ?*const Ast,
+last_decl_index: ?*const ModuleGraph.DeclIndex,
 /// Guards `resolveLocalAlias` against a self-referential decl chain.
 local_alias_depth: u8,
 /// Call stack of nodes being resolved, used to stop declaration cycles.
@@ -250,6 +262,8 @@ pub fn init(allocator: Allocator, graph: *ModuleGraph) TypeResolver {
         .local_alias_depth = 0,
         .resolving = undefined,
         .resolving_len = 0,
+        .last_decl_tree = null,
+        .last_decl_index = null,
     };
 }
 
@@ -282,12 +296,17 @@ const CachedMethod = union(enum) {
     def: MethodDef,
 };
 
+pub const FieldAccessInfo = struct {
+    std_path: ?[]const u8 = null,
+    decl: ?MethodDef = null,
+};
+
 const RootDecl = ModuleGraph.DeclIndex.RootDecl;
 
 /// Looks up a root declaration through the module's cached name index.
 /// Falls back to a linear scan when the tree does not belong to the graph.
 fn findRootDecl(self: *TypeResolver, tree: *const Ast, name: []const u8) ?RootDecl {
-    if (self.graph.declIndexForTree(tree)) |index| {
+    if (self.declIndexForTree(tree)) |index| {
         return index.roots.get(name);
     }
     for (tree.rootDecls()) |decl| {
@@ -312,6 +331,14 @@ fn findRootDecl(self: *TypeResolver, tree: *const Ast, name: []const u8) ?RootDe
         }
     }
     return null;
+}
+
+fn declIndexForTree(self: *TypeResolver, tree: *const Ast) ?*const ModuleGraph.DeclIndex {
+    if (self.last_decl_tree == tree) return self.last_decl_index;
+    const idx = self.graph.declIndexForTree(tree);
+    self.last_decl_tree = tree;
+    self.last_decl_index = idx;
+    return idx;
 }
 
 fn cacheMethod(self: *TypeResolver, key: MethodKey, cached: CachedMethod) void {
@@ -341,6 +368,27 @@ fn ownType(self: *TypeResolver, info: TypeInfo) ?*const TypeInfo {
 }
 
 /// Resolves the type of an AST node within a module.
+/// Whether the loaded std defines lowercase optimize members. Decides once.
+pub fn stdOptimizeSupported(self: *TypeResolver) bool {
+    if (self.optimize_std_supported) |cached| return cached;
+    const optimize_paths = [_][]const u8{
+        "lang.Optimize",
+        "builtin.Optimize",
+        "lang.OptimizeMode",
+        "builtin.OptimizeMode",
+    };
+    var result = true;
+    for (optimize_paths) |path| {
+        const info: TypeInfo = .{ .std_type = .{ .path = path } };
+        if (self.stdTypeHasField(info, "fast")) |has_fast| {
+            result = has_fast;
+            break;
+        }
+    }
+    self.optimize_std_supported = result;
+    return result;
+}
+
 pub fn typeOf(self: *TypeResolver, module_path: []const u8, node: Ast.Node.Index) TypeInfo {
     const mod = self.graph.getModule(module_path) orelse return .unknown;
     return self.resolveNodeType(&mod.tree, node, module_path);
@@ -399,7 +447,13 @@ pub fn findFnInCurrentModule(
 /// Finds the declaration node for a name in stdlib without following aliases.
 /// Used for deprecation checking where the alias itself may be deprecated.
 pub fn findStdlibDecl(self: *TypeResolver, path: []const u8, name: []const u8) ?MethodDef {
-    const key: MethodKey = .{ .source = 0, .container = 0, .path = path, .name = name };
+    const key: MethodKey = .{
+        .source = 0,
+        .container = 0,
+        .path = path,
+        .type_name = "",
+        .name = name,
+    };
     if (self.method_cache.get(key)) |cached| return switch (cached) {
         .none => null,
         .def => |d| d,
@@ -522,8 +576,17 @@ pub fn findFieldAccessDecl(
 
     const data = tree.nodeData(node).node_and_token;
     const lhs_type = self.resolveNodeType(tree, data[0], module_path);
-    const field_name = tree.tokenSlice(data[1]);
+    const field_name = tokenText(tree, data[1]);
+    return self.fieldAccessDeclFromLhs(tree, lhs_type, field_name);
+}
 
+fn fieldAccessDeclFromLhs(
+    self: *TypeResolver,
+    tree: *const Ast,
+    lhs_type: TypeInfo,
+    field_name: []const u8,
+) ?MethodDef {
+    _ = tree;
     const scope: StdScope = switch (lhs_type) {
         .std_type => |s| self.resolveStdScopePath(s.path) orelse return null,
         .user_type => |u| blk: {
@@ -544,7 +607,7 @@ pub fn findFieldAccessDecl(
 
     self.graph.addModulePublic(scope.module_path);
     const target_mod = self.graph.getModule(scope.module_path) orelse return null;
-    const decl = findDeclNodeInScope(&target_mod.tree, scope.container, field_name) orelse
+    const decl = self.findDeclNodeInScope(&target_mod.tree, scope.container, field_name) orelse
         return null;
     return methodDefForDecl(&target_mod.tree, decl, target_mod.path);
 }
@@ -626,7 +689,7 @@ fn isEnumDecl(self: *TypeResolver, module_path: []const u8, type_name: []const u
     if (!isContainerDecl(tree.nodeTag(type_node))) return false;
     var buf: [2]Ast.Node.Index = undefined;
     const container = tree.fullContainerDecl(&buf, type_node) orelse return false;
-    return std.mem.eql(u8, tree.tokenSlice(container.ast.main_token), "enum");
+    return std.mem.eql(u8, tokenText(tree, container.ast.main_token), "enum");
 }
 
 fn isDeclInContainer(
@@ -672,7 +735,7 @@ fn isReceiverType(tree: *const Ast, node: Ast.Node.Index, container_name: []cons
     return switch (tree.nodeTag(node)) {
         .builtin_call_two, .builtin_call_two_comma => std.mem.eql(
             u8,
-            tree.tokenSlice(tree.nodeMainToken(node)),
+            tokenText(tree, tree.nodeMainToken(node)),
             "@This",
         ),
         .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => blk: {
@@ -680,7 +743,7 @@ fn isReceiverType(tree: *const Ast, node: Ast.Node.Index, container_name: []cons
             break :blk isReceiverType(tree, ptr_type.ast.child_type, container_name);
         },
         .identifier => blk: {
-            const name = tree.tokenSlice(tree.nodeMainToken(node));
+            const name = tokenText(tree, tree.nodeMainToken(node));
             break :blk std.mem.eql(u8, name, "Self") or std.mem.eql(u8, name, container_name);
         },
         else => false,
@@ -690,7 +753,13 @@ fn isReceiverType(tree: *const Ast, node: Ast.Node.Index, container_name: []cons
 /// Resolves a stdlib path like "fs.File" to find the method.
 /// Follows the import chain: std.zig -> fs.zig -> File type -> method
 fn findMethodInStdlib(self: *TypeResolver, path: []const u8, method_name: []const u8) ?MethodDef {
-    const key: MethodKey = .{ .source = 0, .container = 1, .path = path, .name = method_name };
+    const key: MethodKey = .{
+        .source = 0,
+        .container = 1,
+        .path = path,
+        .type_name = "",
+        .name = method_name,
+    };
     if (self.method_cache.get(key)) |cached| return switch (cached) {
         .none => null,
         .def => |d| d,
@@ -788,7 +857,7 @@ fn findDeclInModule(
     // Check if it's an @import
     if (init_tag == .builtin_call_two or init_tag == .builtin_call_two_comma) {
         const main_token = tree.nodeMainToken(init_node);
-        const builtin_name = tree.tokenSlice(main_token);
+        const builtin_name = tokenText(tree, main_token);
         if (std.mem.eql(u8, builtin_name, "@import")) {
             var buf: [2]Ast.Node.Index = undefined;
             const params = tree.builtinCallParams(&buf, init_node) orelse return null;
@@ -821,6 +890,29 @@ fn findDeclInModule(
 }
 
 fn findMethodInModule(
+    self: *TypeResolver,
+    module_path: []const u8,
+    type_name: []const u8,
+    method_name: []const u8,
+) ?MethodDef {
+    const key: MethodKey = .{
+        .source = 0,
+        .container = 2,
+        .path = module_path,
+        .type_name = type_name,
+        .name = method_name,
+    };
+    if (self.method_cache.get(key)) |cached| return switch (cached) {
+        .none => null,
+        .def => |d| d,
+    };
+    const result = self.findMethodInModuleUncached(module_path, type_name, method_name);
+    const cached: CachedMethod = if (result) |d| .{ .def = d } else .none;
+    self.cacheMethod(key, cached);
+    return result;
+}
+
+fn findMethodInModuleUncached(
     self: *TypeResolver,
     module_path: []const u8,
     type_name: []const u8,
@@ -878,7 +970,7 @@ fn findMethodInFileAsStructDepth(
     if (init_tag == .identifier) {
         // It's an alias like `const ArrayListUnmanaged = ArrayList;`
         // Follow the alias to find the actual function
-        const alias_target = tree.tokenSlice(tree.nodeMainToken(init_node));
+        const alias_target = tokenText(tree, tree.nodeMainToken(init_node));
         return self.findMethodInFileAsStructDepth(module_path, alias_target, depth + 1);
     }
     if (init_tag == .fn_decl) {
@@ -916,6 +1008,7 @@ fn findMethodInType(
         .source = @intFromPtr(tree.source.ptr),
         .container = @backingInt(type_node),
         .path = "",
+        .type_name = "",
         .name = method_name,
     };
     if (self.method_cache.get(key)) |cached| return switch (cached) {
@@ -1061,7 +1154,7 @@ fn resolveIdentifier(
     module_path: []const u8,
 ) TypeInfo {
     const main_token = tree.nodeMainToken(node);
-    const name = tree.tokenSlice(main_token);
+    const name = tokenText(tree, main_token);
 
     if (resolvePrimitiveType(name)) |prim| {
         return .{ .primitive = prim };
@@ -1116,7 +1209,7 @@ fn resolveLocalAlias(
     const target_token = tree.nodeMainToken(target_node);
     var scope_first: Ast.TokenIndex = 0;
     var scope_last: Ast.TokenIndex = std.math.maxInt(Ast.TokenIndex);
-    const index: ?*const ModuleGraph.DeclIndex = self.graph.declIndexForTree(tree);
+    const index: ?*const ModuleGraph.DeclIndex = self.declIndexForTree(tree);
     if (index) |idx| {
         if (idx.enclosingRootScope(target_token)) |scope| {
             scope_first = scope.first;
@@ -1226,7 +1319,7 @@ fn findDeclarationInModule(
             tree,
             decl_node,
             module_path,
-            tree.tokenSlice(root.name_token),
+            tokenText(tree, root.name_token),
         ),
         .fn_decl => self.resolveFnDecl(tree, decl_node, module_path),
         else => null,
@@ -1241,7 +1334,7 @@ fn resolveVarDecl(
 ) TypeInfo {
     const var_decl = tree.fullVarDecl(node) orelse return .unknown;
     const name_token = var_decl.ast.mut_token + 1;
-    const name = tree.tokenSlice(name_token);
+    const name = tokenText(tree, name_token);
     return self.resolveVarDeclWithName(tree, node, module_path, name);
 }
 
@@ -1270,7 +1363,7 @@ fn resolveVarDeclWithName(
         // Check for @This() - treat as a user type alias for the current module
         if (init_tag == .builtin_call_two or init_tag == .builtin_call_two_comma) {
             const main_token = tree.nodeMainToken(init_node);
-            const builtin_name = tree.tokenSlice(main_token);
+            const builtin_name = tokenText(tree, main_token);
             if (std.mem.eql(u8, builtin_name, "@This")) {
                 return .{ .user_type = .{
                     .module_path = module_path,
@@ -1311,7 +1404,7 @@ fn resolveFnDecl(_: *TypeResolver, tree: *const Ast, node: Ast.Node.Index, _: []
     if (fn_proto.ast.return_type.unwrap()) |ret_type| {
         const ret_tag = tree.nodeTag(ret_type);
         if (ret_tag == .identifier) {
-            const ret_name = tree.tokenSlice(tree.nodeMainToken(ret_type));
+            const ret_name = tokenText(tree, tree.nodeMainToken(ret_type));
             if (std.mem.eql(u8, ret_name, "type")) {
                 return .type_type;
             }
@@ -1319,6 +1412,30 @@ fn resolveFnDecl(_: *TypeResolver, tree: *const Ast, node: Ast.Node.Index, _: []
     }
 
     return .{ .function = .{ .return_type = null } };
+}
+
+/// Resolves a field access and its declaration from one receiver resolution.
+pub fn fieldAccessInfo(
+    self: *TypeResolver,
+    module_path: []const u8,
+    node: Ast.Node.Index,
+) FieldAccessInfo {
+    const mod = self.graph.getModule(module_path) orelse return .{};
+    const tree = &mod.tree;
+    if (tree.nodeTag(node) != .field_access) return .{};
+
+    const data = tree.nodeData(node).node_and_token;
+    const field_name = tokenText(tree, data[1]);
+    const lhs_type = self.resolveNodeType(tree, data[0], module_path);
+    const field_type = self.resolveFieldAccessWithLhs(tree, node, module_path, lhs_type);
+    const std_path: ?[]const u8 = switch (field_type) {
+        .std_type => |s| if (s.path.len > 0) s.path else null,
+        else => null,
+    };
+    return .{
+        .std_path = std_path,
+        .decl = self.fieldAccessDeclFromLhs(tree, lhs_type, field_name),
+    };
 }
 
 fn resolveFieldAccess(
@@ -1329,10 +1446,20 @@ fn resolveFieldAccess(
 ) TypeInfo {
     const data = tree.nodeData(node).node_and_token;
     const lhs_node = data[0];
-    const field_token = data[1];
-    const field_name = tree.tokenSlice(field_token);
-
     const lhs_type = self.resolveNodeType(tree, lhs_node, module_path);
+    return self.resolveFieldAccessWithLhs(tree, node, module_path, lhs_type);
+}
+
+fn resolveFieldAccessWithLhs(
+    self: *TypeResolver,
+    tree: *const Ast,
+    node: Ast.Node.Index,
+    module_path: []const u8,
+    lhs_type: TypeInfo,
+) TypeInfo {
+    const data = tree.nodeData(node).node_and_token;
+    const lhs_node = data[0];
+    const field_name = tokenText(tree, data[1]);
 
     switch (lhs_type) {
         .std_type => |s| {
@@ -1361,7 +1488,7 @@ fn resolveFieldAccess(
             // A named container: resolve its member declarations.
             if (self.graph.getModule(u.module_path)) |mod| {
                 if (self.findTypeDecl(&mod.tree, u.name)) |tn| {
-                    if (findDeclNodeInScope(&mod.tree, tn, field_name)) |decl| {
+                    if (self.findDeclNodeInScope(&mod.tree, tn, field_name)) |decl| {
                         return self.resolveMemberDecl(&mod.tree, decl, mod.path);
                     }
                 }
@@ -1372,14 +1499,14 @@ fn resolveFieldAccess(
         },
         .type_instance => |inst| {
             const mod = self.graph.getModule(inst.container_module_path) orelse return .unknown;
-            const decl = findDeclNodeInScope(&mod.tree, inst.container_node, field_name) orelse
+            const decl = self.findDeclNodeInScope(&mod.tree, inst.container_node, field_name) orelse
                 return .unknown;
             return self.resolveMemberDecl(&mod.tree, decl, mod.path);
         },
         .unknown => {
             const lhs_tag = tree.nodeTag(lhs_node);
             if (lhs_tag == .identifier) {
-                const lhs_name = tree.tokenSlice(tree.nodeMainToken(lhs_node));
+                const lhs_name = tokenText(tree, tree.nodeMainToken(lhs_node));
                 if (std.mem.eql(u8, lhs_name, "std") or self.isStdImportAlias(tree, lhs_name)) {
                     return .{ .std_type = .{ .path = field_name } };
                 }
@@ -1409,7 +1536,7 @@ fn resolveMemberDecl(
                 const name_token = vd.ast.mut_token + 1;
                 return .{ .user_type = .{
                     .module_path = module_path,
-                    .name = tree.tokenSlice(name_token),
+                    .name = tokenText(tree, name_token),
                     .kind = .type_decl,
                 } };
             }
@@ -1449,7 +1576,7 @@ fn buildStdTypePath(
     // any other root must resolve to a std type, and contributes its path.
     var base: []const u8 = "";
     const root_is_std = if (tree.nodeTag(current) == .identifier) blk: {
-        const root_name = tree.tokenSlice(tree.nodeMainToken(current));
+        const root_name = tokenText(tree, tree.nodeMainToken(current));
         break :blk std.mem.eql(u8, root_name, "std") or
             self.isStdImportAlias(tree, root_name);
     } else false;
@@ -1468,7 +1595,7 @@ fn buildStdTypePath(
     // innermost field token to the end of the outermost.
     const inner = tree.tokenStart(field_tokens[count - 1]);
     const outer_token = field_tokens[0];
-    const outer = tree.tokenStart(outer_token) + tree.tokenSlice(outer_token).len;
+    const outer = tree.tokenStart(outer_token) + tokenText(tree, outer_token).len;
     if (outer > inner and outer <= tree.source.len) {
         return tree.source[inner..outer];
     }
@@ -1484,7 +1611,7 @@ fn joinStdTypePath(
     field_tokens: []const Ast.TokenIndex,
 ) ?[]const u8 {
     var len = base.len;
-    for (field_tokens) |token| len += 1 + tree.tokenSlice(token).len;
+    for (field_tokens) |token| len += 1 + tokenText(tree, token).len;
 
     const path = self.allocator.alloc(u8, len) catch return null;
     @memcpy(path[0..base.len], base);
@@ -1494,7 +1621,7 @@ fn joinStdTypePath(
         i -= 1;
         path[offset] = '.';
         offset += 1;
-        const field = tree.tokenSlice(field_tokens[i]);
+        const field = tokenText(tree, field_tokens[i]);
         @memcpy(path[offset .. offset + field.len], field);
         offset += field.len;
     }
@@ -1519,14 +1646,14 @@ fn isBuiltinImportRoot(
     while (depth < 4) : (depth += 1) {
         if (isBuiltinImportCall(mod_tree, current)) return true;
         if (mod_tree.nodeTag(current) != .identifier) return false;
-        const name = mod_tree.tokenSlice(mod_tree.nodeMainToken(current));
+        const name = tokenText(mod_tree, mod_tree.nodeMainToken(current));
         var next: ?Ast.Node.Index = null;
         for (mod_tree.rootDecls()) |decl_node| {
             const tag = mod_tree.nodeTag(decl_node);
             if (tag != .simple_var_decl and tag != .aligned_var_decl and
                 tag != .local_var_decl and tag != .global_var_decl) continue;
             const var_decl = mod_tree.fullVarDecl(decl_node) orelse continue;
-            if (!std.mem.eql(u8, mod_tree.tokenSlice(var_decl.ast.mut_token + 1), name)) continue;
+            if (!std.mem.eql(u8, tokenText(mod_tree, var_decl.ast.mut_token + 1), name)) continue;
             next = var_decl.ast.init_node.unwrap();
             break;
         }
@@ -1538,7 +1665,7 @@ fn isBuiltinImportRoot(
 fn isBuiltinImportCall(tree: *const Ast, node: Ast.Node.Index) bool {
     const tag = tree.nodeTag(node);
     if (tag != .builtin_call_two and tag != .builtin_call_two_comma) return false;
-    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return false;
+    if (!std.mem.eql(u8, tokenText(tree, tree.nodeMainToken(node)), "@import")) return false;
     var buf: [2]Ast.Node.Index = undefined;
     const params = tree.builtinCallParams(&buf, node) orelse return false;
     if (params.len == 0) return false;
@@ -1559,7 +1686,7 @@ fn isStdImportAlias(self: *TypeResolver, tree: *const Ast, name: []const u8) boo
     if (init_tag != .builtin_call_two and init_tag != .builtin_call_two_comma) return false;
 
     const main_token = tree.nodeMainToken(init_node);
-    const builtin_name = tree.tokenSlice(main_token);
+    const builtin_name = tokenText(tree, main_token);
     if (!std.mem.eql(u8, builtin_name, "@import")) return false;
 
     var buf: [2]Ast.Node.Index = undefined;
@@ -1600,7 +1727,7 @@ fn resolveBuiltinCall(
     module_path: []const u8,
 ) TypeInfo {
     const main_token = tree.nodeMainToken(node);
-    const builtin_name = tree.tokenSlice(main_token);
+    const builtin_name = tokenText(tree, main_token);
 
     if (std.mem.eql(u8, builtin_name, "@import")) {
         var buf: [2]Ast.Node.Index = undefined;
@@ -1692,7 +1819,7 @@ fn resolveFunctionCall(
     const fn_expr_tag = tree.nodeTag(fn_expr);
     switch (fn_expr_tag) {
         .identifier => {
-            const fn_name = tree.tokenSlice(tree.nodeMainToken(fn_expr));
+            const fn_name = tokenText(tree, tree.nodeMainToken(fn_expr));
             return self.resolveCallByName(tree, fn_name, module_path, args_key);
         },
         .field_access => {
@@ -1737,7 +1864,7 @@ fn resolveMethodCall(
 ) TypeInfo {
     const data = tree.nodeData(fn_expr).node_and_token;
     const lhs_node = data[0];
-    const method_name = tree.tokenSlice(data[1]);
+    const method_name = tokenText(tree, data[1]);
     const lhs_type = self.resolveNodeType(tree, lhs_node, module_path);
 
     switch (lhs_type) {
@@ -1810,7 +1937,7 @@ fn resolveStdFnCall(
 fn isTypeReturningFn(tree: *const Ast, fn_proto: Ast.full.FnProto) bool {
     const ret_node = fn_proto.ast.return_type.unwrap() orelse return false;
     if (tree.nodeTag(ret_node) != .identifier) return false;
-    return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(ret_node)), "type");
+    return std.mem.eql(u8, tokenText(tree, tree.nodeMainToken(ret_node)), "type");
 }
 
 fn typeInstance(
@@ -1827,7 +1954,7 @@ fn typeInstance(
     const container = self.findReturnedContainer(mod.path, fn_node, 0) orelse return .type_type;
     return .{ .type_instance = .{
         .module_path = mod.path,
-        .name = mod.tree.tokenSlice(name_token),
+        .name = tokenText(&mod.tree, name_token),
         .fn_node = fn_node,
         .args_key = args_key,
         .container_module_path = container.module_path,
@@ -1904,13 +2031,13 @@ fn resolveCalledFn(
 ) ?FnRef {
     switch (tree.nodeTag(fn_expr)) {
         .identifier => {
-            const name = tree.tokenSlice(tree.nodeMainToken(fn_expr));
+            const name = tokenText(tree, tree.nodeMainToken(fn_expr));
             const node = self.findFnAtModuleRoot(tree, name) orelse return null;
             return .{ .module_path = module_path, .node = node };
         },
         .field_access => {
             const data = tree.nodeData(fn_expr).node_and_token;
-            const field_name = tree.tokenSlice(data[1]);
+            const field_name = tokenText(tree, data[1]);
             const lhs_type = self.resolveNodeType(tree, data[0], module_path);
             switch (lhs_type) {
                 .user_type => |u| {
@@ -1952,10 +2079,19 @@ fn scopeDecls(
 }
 
 fn findDeclNodeInScope(
+    self: *TypeResolver,
     tree: *const Ast,
     container: ?Ast.Node.Index,
     name: []const u8,
 ) ?Ast.Node.Index {
+    if (container) |c| {
+        if (self.declIndexForTree(tree)) |idx| {
+            if (idx.findMember(c, name)) |member| return member.node;
+            return null;
+        }
+    } else if (self.findRootDecl(tree, name)) |root| {
+        return root.node;
+    }
     var buf: [2]Ast.Node.Index = undefined;
     for (scopeDecls(tree, container, &buf)) |decl| {
         switch (tree.nodeTag(decl)) {
@@ -1985,7 +2121,7 @@ fn findFnInScope(self: *TypeResolver, scope: StdScope, name: []const u8, depth: 
     self.graph.addModulePublic(scope.module_path);
     const mod = self.graph.getModule(scope.module_path) orelse return null;
     const tree = &mod.tree;
-    const decl = findDeclNodeInScope(tree, scope.container, name) orelse return null;
+    const decl = self.findDeclNodeInScope(tree, scope.container, name) orelse return null;
     switch (tree.nodeTag(decl)) {
         .fn_decl => {
             var fb: [1]Ast.Node.Index = undefined;
@@ -2002,12 +2138,12 @@ fn findFnInScope(self: *TypeResolver, scope: StdScope, name: []const u8, depth: 
             const init_node = vd.ast.init_node.unwrap() orelse return null;
             switch (tree.nodeTag(init_node)) {
                 .identifier => {
-                    const alias = tree.tokenSlice(tree.nodeMainToken(init_node));
+                    const alias = tokenText(tree, tree.nodeMainToken(init_node));
                     return self.findFnInScope(scope, alias, depth + 1);
                 },
                 .field_access => {
                     const d = tree.nodeData(init_node).node_and_token;
-                    const field_name = tree.tokenSlice(d[1]);
+                    const field_name = tokenText(tree, d[1]);
                     const lhs_scope = self.stdScopeOfExpr(tree, mod.path, d[0]) orelse return null;
                     return self.findFnInScope(lhs_scope, field_name, depth + 1);
                 },
@@ -2059,7 +2195,7 @@ fn descendStdScopeDepth(
     self.graph.addModulePublic(scope.module_path);
     const mod = self.graph.getModule(scope.module_path) orelse return null;
     const tree = &mod.tree;
-    const decl = findDeclNodeInScope(tree, scope.container, name) orelse return null;
+    const decl = self.findDeclNodeInScope(tree, scope.container, name) orelse return null;
     if (tree.nodeTag(decl) != .simple_var_decl and tree.nodeTag(decl) != .aligned_var_decl and
         tree.nodeTag(decl) != .local_var_decl and tree.nodeTag(decl) != .global_var_decl)
     {
@@ -2070,7 +2206,7 @@ fn descendStdScopeDepth(
     switch (tree.nodeTag(init_node)) {
         .builtin_call_two, .builtin_call_two_comma => {
             const main = tree.nodeMainToken(init_node);
-            const builtin_name = tree.tokenSlice(main);
+            const builtin_name = tokenText(tree, main);
             if (std.mem.eql(u8, builtin_name, "@This")) {
                 return .{ .module_path = mod.path };
             }
@@ -2106,12 +2242,12 @@ fn descendStdScopeDepth(
         .tagged_union_enum_tag_trailing,
         => return .{ .module_path = mod.path, .container = init_node },
         .identifier => {
-            const alias = tree.tokenSlice(tree.nodeMainToken(init_node));
+            const alias = tokenText(tree, tree.nodeMainToken(init_node));
             return self.descendStdScopeDepth(scope, alias, depth + 1);
         },
         .field_access => {
             const d = tree.nodeData(init_node).node_and_token;
-            const field_name = tree.tokenSlice(d[1]);
+            const field_name = tokenText(tree, d[1]);
             const lhs_scope = self.stdScopeOfExpr(tree, mod.path, d[0]) orelse return null;
             return self.descendStdScopeDepth(lhs_scope, field_name, depth + 1);
         },
@@ -2215,7 +2351,7 @@ fn isThisCall(tree: *const Ast, node: Ast.Node.Index) bool {
     return switch (tree.nodeTag(node)) {
         .builtin_call_two, .builtin_call_two_comma => std.mem.eql(
             u8,
-            tree.tokenSlice(tree.nodeMainToken(node)),
+            tokenText(tree, tree.nodeMainToken(node)),
             "@This",
         ),
         else => false,
@@ -2345,14 +2481,14 @@ fn resolveReturnNode(
         },
         .identifier => {
             if (self_type) |st| {
-                if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "Self")) {
+                if (std.mem.eql(u8, tokenText(tree, tree.nodeMainToken(node)), "Self")) {
                     return st;
                 }
             }
         },
         .builtin_call_two, .builtin_call_two_comma => {
             if (self_type) |st| {
-                if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@This")) {
+                if (std.mem.eql(u8, tokenText(tree, tree.nodeMainToken(node)), "@This")) {
                     return st;
                 }
             }
@@ -2494,9 +2630,9 @@ fn resolveConstDeclType(
     decl_name: []const u8,
     self_type: TypeInfo,
 ) TypeInfo {
-    const decl = findDeclNodeInScope(tree, container, decl_name) orelse return .unknown;
+    const decl = self.findDeclNodeInScope(tree, container, decl_name) orelse return .unknown;
     const var_decl = tree.fullVarDecl(decl) orelse return .unknown;
-    if (!std.mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token), "const")) {
+    if (!tokenIs(tree, var_decl.ast.mut_token, "const")) {
         return .unknown;
     }
     if (var_decl.ast.type_node.unwrap()) |type_node| {
@@ -2587,7 +2723,7 @@ fn containerTypeForNode(
                 const name_token = vd.ast.mut_token + 1;
                 return .{ .user_type = .{
                     .module_path = module_path,
-                    .name = tree.tokenSlice(name_token),
+                    .name = tokenText(tree, name_token),
                     .kind = .type_decl,
                 } };
             },
@@ -2603,7 +2739,7 @@ fn containerTypeForNode(
                 if (!isThisCall(tree, init_node)) continue;
                 return .{ .user_type = .{
                     .module_path = module_path,
-                    .name = tree.tokenSlice(vd.ast.mut_token + 1),
+                    .name = tokenText(tree, vd.ast.mut_token + 1),
                     .kind = .type_decl,
                 } };
             },
@@ -2630,7 +2766,7 @@ fn containerTypeForNode(
         const name_token = proto.name_token orelse continue;
         return .{ .type_instance = .{
             .module_path = module_path,
-            .name = tree.tokenSlice(name_token),
+            .name = tokenText(tree, name_token),
             .fn_node = candidate,
             .args_key = "",
             .container_module_path = container.module_path,
@@ -2649,7 +2785,7 @@ fn findFieldNode(
     for (scopeDecls(tree, container, &buf)) |decl| {
         switch (tree.nodeTag(decl)) {
             .container_field_init, .container_field_align, .container_field => {
-                if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(decl)), field_name)) {
+                if (std.mem.eql(u8, tokenText(tree, tree.nodeMainToken(decl)), field_name)) {
                     return decl;
                 }
             },
@@ -2767,7 +2903,7 @@ fn varDeclIsTypeRef(
     const var_decl = tree.fullVarDecl(node) orelse return false;
     if (var_decl.ast.type_node.unwrap()) |type_node| {
         if (tree.nodeTag(type_node) == .identifier) {
-            return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(type_node)), "type");
+            return std.mem.eql(u8, tokenText(tree, tree.nodeMainToken(type_node)), "type");
         }
         return false;
     }
@@ -2781,7 +2917,7 @@ fn identifierIsTypeRef(
     node: Ast.Node.Index,
     module_path: []const u8,
 ) bool {
-    const name = tree.tokenSlice(tree.nodeMainToken(node));
+    const name = tokenText(tree, tree.nodeMainToken(node));
     if (resolvePrimitiveType(name) != null) return true;
     if (std.mem.eql(u8, name, "type")) return true;
     if (self.findRootDecl(tree, name)) |root| {
@@ -2816,7 +2952,7 @@ fn fieldAccessIsTypeRef(
 ) bool {
     const data = tree.nodeData(node).node_and_token;
     if (!self.nodeIsTypeRef(tree, data[0], module_path)) return false;
-    const field_name = tree.tokenSlice(data[1]);
+    const field_name = tokenText(tree, data[1]);
 
     // `State.init` is a value of type State, not the type State: check the
     // member declaration, not the type of the member's value.
@@ -2829,12 +2965,12 @@ fn fieldAccessIsTypeRef(
             const is_root = is_module or self.isRootSelfAlias(mod.path, u.name);
             const scope = if (is_root) null else self.findTypeDecl(&mod.tree, u.name);
             if (!is_root and scope == null) return false;
-            const decl = findDeclNodeInScope(&mod.tree, scope, field_name) orelse return false;
+            const decl = self.findDeclNodeInScope(&mod.tree, scope, field_name) orelse return false;
             return self.memberDeclIsType(&mod.tree, decl, mod.path);
         },
         .type_instance => |inst| {
             const mod = self.graph.getModule(inst.container_module_path) orelse return false;
-            const decl = findDeclNodeInScope(
+            const decl = self.findDeclNodeInScope(
                 &mod.tree,
                 inst.container_node,
                 field_name,
@@ -2868,15 +3004,8 @@ fn memberDeclIsType(
 }
 
 fn builtinCallIsTypeRef(_: *TypeResolver, tree: *const Ast, node: Ast.Node.Index) bool {
-    const builtin_name = tree.tokenSlice(tree.nodeMainToken(node));
+    const builtin_name = tokenText(tree, tree.nodeMainToken(node));
     return std.mem.eql(u8, builtin_name, "@import") or isTypeReturningBuiltin(builtin_name);
-}
-
-/// Reports whether the token's text is `name`. Checks the source first because
-/// `Ast.tokenSlice` runs the tokenizer.
-fn tokenIs(tree: *const Ast, token: Ast.TokenIndex, name: []const u8) bool {
-    if (!std.mem.startsWith(u8, tree.source[tree.tokenStart(token)..], name)) return false;
-    return std.mem.eql(u8, tree.tokenSlice(token), name);
 }
 
 test "resolve primitive types" {

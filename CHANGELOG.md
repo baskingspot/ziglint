@@ -11,7 +11,7 @@ Changes a user of ziglint notices, newest first, in the
   less than a tenth of the time.
 - Linting a large tree is faster across the board: line starts, declarations,
   and method lookups are indexed or cached, and the CLI reuses each module's
-  parsed tree. Linting `bs` (322,000 lines) drops from 11.8 s to 0.87 s of CPU
+  parsed tree. Linting `bs` (322,000 lines) drops from 11.8 s to 0.53 s of CPU
   time, with identical diagnostics.
 
 ## [0.14.0] - 2026-12-30

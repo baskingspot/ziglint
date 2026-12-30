@@ -15,6 +15,7 @@ const doc_comments = @import("doc_comments.zig");
 const import_order = @import("import_order.zig");
 const ModuleGraph = @import("ModuleGraph.zig");
 const rules = @import("rules.zig");
+const token_text = @import("token_text.zig");
 const TypeResolver = @import("TypeResolver.zig");
 
 pub const DeprecationKey = struct {
@@ -43,6 +44,8 @@ type_resolver: ?*TypeResolver,
 module_path: ?[]const u8,
 /// The current tree's declaration index, looked up once per lint.
 module_decl_index: ?*const ModuleGraph.DeclIndex,
+/// Resolved types of function parameter type nodes, keyed by node index.
+param_type_cache: std.AutoHashMapUnmanaged(u32, TypeResolver.TypeInfo),
 config: *const Config,
 allocated_contexts: std.ArrayList([]const u8),
 /// Backing storage for `Diagnostic.fixes` slices, freed at deinit.
@@ -53,6 +56,8 @@ ignore_ranges: std.ArrayList(IgnoreRange),
 line_ignores: std.ArrayList(LineIgnore),
 /// Byte offset of the start of each source line, built when line ignores exist.
 line_starts: std.ArrayList(usize),
+/// Over-long lines found during the ignore scan, reported by Z024.
+long_lines: std.ArrayList(LongLine),
 public_types: std.StringHashMapUnmanaged(void),
 imported_types: std.StringHashMapUnmanaged(void),
 import_bindings: std.StringHashMapUnmanaged(ImportInfo),
@@ -70,6 +75,12 @@ rule_timings: std.AutoHashMapUnmanaged(rules.Rule, u64),
 rule_timer: ?Io.Clock.Timestamp,
 
 const default_config: Config = .{};
+
+const LongLine = struct {
+    line: u32,
+    start: usize,
+    end: usize,
+};
 
 const ImportInfo = struct {
     name_token: Ast.TokenIndex,
@@ -278,12 +289,14 @@ fn initLinterWithTree(
         .type_resolver = type_resolver,
         .module_path = module_path,
         .module_decl_index = null,
+        .param_type_cache = .empty,
         .config = config orelse &default_config,
         .allocated_contexts = .empty,
         .allocated_fixes = .empty,
         .ignore_ranges = .empty,
         .line_ignores = .empty,
         .line_starts = .empty,
+        .long_lines = .empty,
         .public_types = .empty,
         .imported_types = .empty,
         .import_bindings = .empty,
@@ -310,6 +323,7 @@ pub fn deinit(self: *Linter) void {
     self.ignore_ranges.deinit(self.allocator);
     self.line_ignores.deinit(self.allocator);
     self.line_starts.deinit(self.allocator);
+    self.long_lines.deinit(self.allocator);
     if (self.owns_tree) self.tree.deinit(self.allocator);
     self.diagnostics.deinit(self.allocator);
     self.seen_imports.deinit(self.allocator);
@@ -320,6 +334,7 @@ pub fn deinit(self: *Linter) void {
     self.used_identifiers.deinit(self.allocator);
     self.deprecation_cache.deinit(self.allocator);
     self.rule_timings.deinit(self.allocator);
+    self.param_type_cache.deinit(self.allocator);
     if (self.parent_map.len > 0) {
         self.allocator.free(self.parent_map);
     }
@@ -454,38 +469,9 @@ pub fn lint(self: *Linter) void {
     }
 }
 
-/// Reports whether the token's text is `name`. Checks the source prefix first
-/// because `Ast.tokenSlice` runs the tokenizer for identifiers and builtins.
-fn tokenIs(tree: *const Ast, token: Ast.TokenIndex, name: []const u8) bool {
-    if (!std.mem.startsWith(u8, tree.source[tree.tokenStart(token)..], name)) return false;
-    return std.mem.eql(u8, tree.tokenSlice(token), name);
-}
-
-fn isIdentByte(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '_' or c >= 0x80;
-}
-
-/// The token's bytes without re-tokenizing. Plain identifiers, keywords, and
-/// @builtins scan directly; a quoted identifier falls back to `tokenSlice`.
-fn tokenText(tree: *const Ast, token: Ast.TokenIndex) []const u8 {
-    const start = tree.tokenStart(token);
-    const src = tree.source[start..];
-    if (src.len == 0) return src;
-    var i: usize = 0;
-    if (src[0] == '@') i = 1;
-    if (i < src.len and src[i] == '"') return tree.tokenSlice(token);
-    while (i < src.len and isIdentByte(src[i])) : (i += 1) {}
-    if (i == 0) return tree.tokenSlice(token);
-    return src[0..i];
-}
-
-fn tokenTextEql(tree: *const Ast, a: Ast.TokenIndex, b: Ast.TokenIndex) bool {
-    if (a == b) return true;
-    const start_a = tree.tokenStart(a);
-    const start_b = tree.tokenStart(b);
-    if (tree.source[start_a] != tree.source[start_b]) return false;
-    return std.mem.eql(u8, tokenText(tree, a), tokenText(tree, b));
-}
+const tokenIs = token_text.is;
+const tokenText = token_text.text;
+const tokenTextEql = token_text.eql;
 
 fn timerRead(io: Io, timer: Io.Clock.Timestamp) u64 {
     const elapsed_ns = timer.untilNow(io).raw.toNanoseconds();
@@ -4780,7 +4766,7 @@ fn findParamTypeNode(self: *Linter, fn_decl: Ast.Node.Index, name: []const u8) ?
     var it = fn_proto.iterate(&self.tree);
     while (it.next()) |param| {
         const name_token = param.name_token orelse continue;
-        if (!std.mem.eql(u8, self.tree.tokenSlice(name_token), name)) continue;
+        if (!tokenIs(&self.tree, name_token, name)) continue;
         return param.type_expr;
     }
     return null;
@@ -5193,10 +5179,20 @@ fn getTypeNodeName(self: *Linter, type_node: Ast.Node.Index) ?[]const u8 {
 }
 
 fn checkRedundantAsInCallArgs(self: *Linter, node: Ast.Node.Index) void {
+    if (!self.config.isRuleEnabled(.Z029)) return;
     var call_buf: [1]Ast.Node.Index = undefined;
     const call = self.tree.fullCall(&call_buf, node) orelse return;
     const params = call.ast.params;
     if (params.len == 0) return;
+
+    var has_as_arg = false;
+    for (params) |arg| {
+        if (self.getAsTypeName(arg) != null) {
+            has_as_arg = true;
+            break;
+        }
+    }
+    if (!has_as_arg) return;
 
     // Resolve the called function's prototype and determine param offset
     const resolved = self.resolveCalledFnProto(call.ast.fn_expr) orelse return;
@@ -5246,13 +5242,22 @@ fn resolveCalledFnProto(self: *Linter, callee_expr: Ast.Node.Index) ?ResolvedFnP
     const tag = self.tree.nodeTag(callee_expr);
     switch (tag) {
         .identifier => {
-            const fn_name = self.tree.tokenSlice(self.tree.nodeMainToken(callee_expr));
+            const fn_name = tokenText(&self.tree, self.tree.nodeMainToken(callee_expr));
+            if (self.module_decl_index) |idx| {
+                const root = idx.roots.get(fn_name) orelse return null;
+                if (self.tree.nodeTag(root.node) != .fn_decl) return null;
+                return .{
+                    .tree = &self.tree,
+                    .module_path = self.module_path,
+                    .fn_node = root.node,
+                };
+            }
             for (self.tree.rootDecls()) |decl_node| {
                 if (self.tree.nodeTag(decl_node) != .fn_decl) continue;
                 var buf: [1]Ast.Node.Index = undefined;
                 const fn_proto = self.tree.fullFnProto(&buf, decl_node) orelse continue;
                 const name_token = fn_proto.name_token orelse continue;
-                if (std.mem.eql(u8, self.tree.tokenSlice(name_token), fn_name)) {
+                if (tokenIs(&self.tree, name_token, fn_name)) {
                     return .{
                         .tree = &self.tree,
                         .module_path = self.module_path,
@@ -5266,7 +5271,7 @@ fn resolveCalledFnProto(self: *Linter, callee_expr: Ast.Node.Index) ?ResolvedFnP
             const mod_path = self.module_path orelse return null;
             const data = self.tree.nodeData(callee_expr).node_and_token;
             const receiver_node = data[0];
-            const method_name = self.tree.tokenSlice(data[1]);
+            const method_name = tokenText(&self.tree, data[1]);
             const receiver_type = if (self.tree.nodeTag(receiver_node) == .identifier)
                 self.lvalueType(receiver_node) orelse return null
             else
@@ -5424,8 +5429,23 @@ fn findContainerFieldTypeInTree(
 }
 
 fn checkCallArgs(self: *Linter, node: Ast.Node.Index) void {
+    if (!self.config.isRuleEnabled(.Z010)) return;
     var call_buf: [1]Ast.Node.Index = undefined;
     const call = self.tree.fullCall(&call_buf, node) orelse return;
+
+    // Only a typed struct initializer argument can report here. Check that
+    // shape before resolving the callee.
+    var has_typed_init = false;
+    for (call.ast.params) |arg| {
+        var struct_buf: [2]Ast.Node.Index = undefined;
+        const struct_init = self.tree.fullStructInit(&struct_buf, arg) orelse continue;
+        if (struct_init.ast.type_expr.unwrap() != null) {
+            has_typed_init = true;
+            break;
+        }
+    }
+    if (!has_typed_init) return;
+
     const resolved = self.resolveCalledFnProto(call.ast.fn_expr) orelse return;
 
     var fn_buf: [1]Ast.Node.Index = undefined;
@@ -5476,17 +5496,7 @@ fn checkLegacyOptimizeModes(self: *Linter) void {
 /// file. Null means no std source or no such enum, not evidence of 0.16.
 fn legacyOptimizeStdSupported(self: *Linter) bool {
     const resolver = self.type_resolver orelse return true;
-    const optimize_paths = [_][]const u8{
-        "lang.Optimize",
-        "builtin.Optimize",
-        "lang.OptimizeMode",
-        "builtin.OptimizeMode",
-    };
-    for (optimize_paths) |path| {
-        const info: TypeResolver.TypeInfo = .{ .std_type = .{ .path = path } };
-        if (resolver.stdTypeHasField(info, "fast")) |has_fast| return has_fast;
-    }
-    return true;
+    return resolver.stdOptimizeSupported();
 }
 
 fn checkLegacyOptimizeEnumLiteral(self: *Linter, node: Ast.Node.Index) void {
@@ -5745,9 +5755,10 @@ fn checkDeprecatedFieldAccess(self: *Linter, node: Ast.Node.Index) void {
     const data = self.tree.nodeData(node).node_and_token;
     const name_token = data[1];
     const field_name = tokenText(&self.tree, name_token);
-    const std_path = stdAccessPath(resolver, mod_path, node);
+    const info = resolver.fieldAccessInfo(mod_path, node);
+    const std_path = info.std_path;
 
-    if (resolver.findFieldAccessDecl(mod_path, node)) |decl| {
+    if (info.decl) |decl| {
         if (self.isAliasDeclarationInit(node, decl)) return;
 
         // Name an import namespace in full (`std.fs.path`), matching the
@@ -5818,17 +5829,6 @@ fn aliasTarget(self: *Linter, def: TypeResolver.MethodDef) ?TypeResolver.MethodD
 
 /// Full stdlib path of a field access (`debug.runtime_safety`), or null when
 /// the expression does not root at `std`.
-fn stdAccessPath(
-    resolver: *TypeResolver,
-    mod_path: []const u8,
-    node: Ast.Node.Index,
-) ?[]const u8 {
-    return switch (resolver.typeOf(mod_path, node)) {
-        .std_type => |s| if (s.path.len > 0) s.path else null,
-        else => null,
-    };
-}
-
 fn isNamespaceDecl(self: *Linter, def: TypeResolver.MethodDef) bool {
     const resolver = self.type_resolver orelse return false;
     const mod = resolver.graph.getModule(def.module_path) orelse return false;
@@ -5998,20 +5998,34 @@ fn receiverType(self: *Linter, receiver_node: Ast.Node.Index) ?TypeResolver.Type
     const resolver = self.type_resolver orelse return null;
     const mod_path = self.module_path orelse return null;
 
+    if (self.tree.nodeTag(receiver_node) == .identifier) {
+        const name = tokenText(&self.tree, self.tree.nodeMainToken(receiver_node));
+        const skip_lookup = std.mem.eql(u8, name, "self") and
+            (self.module_decl_index == null or
+                self.module_decl_index.?.roots.get(name) == null);
+        if (!skip_lookup) {
+            const type_info = resolver.typeOf(mod_path, receiver_node);
+            if (type_info != .unknown) return type_info;
+        }
+        var current = receiver_node;
+        while (true) {
+            const parent = self.parent_map[@backingInt(current)].unwrap() orelse return null;
+            if (self.tree.nodeTag(parent) == .fn_decl) {
+                const type_node = self.findParamTypeNode(parent, name) orelse return null;
+                const key: u32 = @backingInt(type_node);
+                if (self.param_type_cache.get(key)) |cached| return cached;
+                const info = resolver.typeOf(mod_path, type_node);
+                // ziglint-ignore: Z026 -- a cache write is an optimization, not correctness
+                self.param_type_cache.put(self.allocator, key, info) catch {};
+                return info;
+            }
+            current = parent;
+        }
+    }
+
     const type_info = resolver.typeOf(mod_path, receiver_node);
     if (type_info != .unknown) return type_info;
-    if (self.tree.nodeTag(receiver_node) != .identifier) return null;
-
-    const name = self.tree.tokenSlice(self.tree.nodeMainToken(receiver_node));
-    var current = receiver_node;
-    while (true) {
-        const parent = self.parent_map[@backingInt(current)].unwrap() orelse return null;
-        if (self.tree.nodeTag(parent) == .fn_decl) {
-            const type_node = self.findParamTypeNode(parent, name) orelse return null;
-            return resolver.typeOf(mod_path, type_node);
-        }
-        current = parent;
-    }
+    return null;
 }
 
 /// Method lookup treats pointers and optionals as transparent: `self: *Foo`
@@ -6159,19 +6173,17 @@ fn deprecationSummary(doc: []const u8) []const u8 {
 }
 
 fn checkCompoundAssert(self: *Linter, node: Ast.Node.Index) void {
+    if (!self.config.isRuleEnabled(.Z016)) return;
     var buf: [1]Ast.Node.Index = undefined;
     const call = self.tree.fullCall(&buf, node) orelse return;
 
-    const fn_expr = call.ast.fn_expr;
-    if (!self.isStdDebugAssert(fn_expr)) return;
-
-    // Check if argument is a compound bool_and or bool_or
+    // Most calls cannot report Z016. Check the argument shape before
+    // resolving the callee path.
     if (call.ast.params.len == 0) return;
     const arg = call.ast.params[0];
-    const arg_tag = self.tree.nodeTag(arg);
+    if (self.tree.nodeTag(arg) != .bool_and) return;
 
-    // Only flag `and` - `assert(a or b)` is not equivalent to `assert(a); assert(b);`
-    if (arg_tag != .bool_and) return;
+    if (!self.isStdDebugAssert(call.ast.fn_expr)) return;
 
     const loc = self.tokenLocation(self.tree.nodeMainToken(node));
     self.report(loc, .Z016, "and");
@@ -6743,6 +6755,11 @@ fn lineHasAnyIgnore(self: *Linter, line: usize) bool {
 /// mistaken for a directive.
 fn buildIgnores(self: *Linter) void {
     var line: u32 = 0;
+    var line_start: usize = 0;
+    const check_len = self.config.isRuleEnabled(.Z024);
+    const max_len = self.config.getLineLength();
+    // ziglint-ignore: Z026 -- the line index is an optimization, not correctness
+    self.line_starts.append(self.allocator, 0) catch {};
 
     // Depth per rule so nested blocks behave, and the start line of the
     // outermost block for each rule.
@@ -6781,24 +6798,23 @@ fn buildIgnores(self: *Linter) void {
                 }
             },
             '\n' => {
+                if (check_len) self.recordLongLine(line, line_start, i, max_len);
                 line += 1;
                 i += 1;
+                line_start = i;
+                // ziglint-ignore: Z026 -- the line index is an optimization, not correctness
+                self.line_starts.append(self.allocator, i) catch {};
             },
             else => i += 1,
         }
     }
 
+    if (check_len and line_start < self.source.len) {
+        self.recordLongLine(line, line_start, self.source.len, max_len);
+    }
+
     // A block that is never closed runs to the end of the file.
     closeIgnoreBlock(self, &depth, &start, all_rules_mask, line + 1);
-
-    self.buildLineStarts();
-}
-
-fn buildLineStarts(self: *Linter) void {
-    self.line_starts.append(self.allocator, 0) catch return;
-    for (self.source, 0..) |c, i| {
-        if (c == '\n') self.line_starts.append(self.allocator, i + 1) catch return;
-    }
 }
 
 /// Line and column of `token`, looked up in the line-start index instead of
@@ -6955,20 +6971,14 @@ fn getLineText(self: *Linter, line: usize) []const u8 {
 fn checkLineLength(self: *Linter) void {
     if (!self.config.isRuleEnabled(.Z024)) return;
     const max_len = self.config.getLineLength();
-    var line_num: usize = 0;
-    var line_start: usize = 0;
-
-    for (self.source, 0..) |c, i| {
-        if (c == '\n') {
-            self.checkOneLine(line_num, line_start, i, max_len);
-            line_num += 1;
-            line_start = i + 1;
-        }
-    }
-
-    // Check last line if not terminated with newline
-    if (line_start < self.source.len) {
-        self.checkOneLine(line_num, line_start, self.source.len, max_len);
+    for (self.long_lines.items) |long| {
+        const line_len = long.end - long.start;
+        const context = self.allocator.print("{}\x00{}", .{ line_len, max_len }) catch continue;
+        self.allocated_contexts.append(self.allocator, context) catch {
+            self.allocator.free(context);
+            continue;
+        };
+        self.reportLineLength(long.line, context, max_len, long.start, long.end);
     }
 }
 
@@ -6978,25 +6988,16 @@ fn isSpaceTab(byte: u8) bool {
     return byte == ' ' or byte == '\t';
 }
 
-fn checkOneLine(
-    self: *Linter,
-    line_num: usize,
-    line_start: usize,
-    line_end: usize,
-    max_len: u32,
-) void {
+fn recordLongLine(self: *Linter, line: u32, line_start: usize, line_end: usize, max_len: u32) void {
     const has_cr = line_end > line_start and self.source[line_end - 1] == '\r';
     const content_end = if (has_cr) line_end - 1 else line_end;
-    const line_len = content_end - line_start;
-    if (line_len <= max_len) return;
-
-    // Format: "actual_len\x00max_len" for the error message
-    const context = self.allocator.print("{}\x00{}", .{ line_len, max_len }) catch return;
-    self.allocated_contexts.append(self.allocator, context) catch {
-        self.allocator.free(context);
-        return;
-    };
-    self.reportLineLength(line_num, context, max_len, line_start, content_end);
+    if (content_end - line_start <= max_len) return;
+    self.long_lines.append(self.allocator, .{
+        .line = line,
+        .start = line_start,
+        .end = content_end,
+        // ziglint-ignore: Z026 -- a dropped long-line record only loses a diagnostic
+    }) catch {};
 }
 
 fn reportLineLength(
