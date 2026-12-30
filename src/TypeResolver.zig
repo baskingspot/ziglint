@@ -17,6 +17,31 @@ const ModuleGraph = @import("ModuleGraph.zig");
 
 const TypeResolver = @This();
 
+pub const MethodKey = struct {
+    source: usize,
+    container: u32,
+    path: []const u8,
+    name: []const u8,
+};
+
+const MethodKeyContext = struct {
+    pub fn hash(_: MethodKeyContext, key: MethodKey) u64 {
+        var h: std.hash.Wyhash = .init(0);
+        h.update(std.mem.asBytes(&key.source));
+        h.update(std.mem.asBytes(&key.container));
+        h.update(key.path);
+        h.update(key.name);
+        return h.final();
+    }
+
+    pub fn eql(_: MethodKeyContext, a: MethodKey, b: MethodKey) bool {
+        return a.source == b.source and a.container == b.container and
+            std.mem.eql(u8, a.path, b.path) and std.mem.eql(u8, a.name, b.name);
+    }
+};
+
+const MethodCache = std.HashMapUnmanaged(MethodKey, CachedMethod, MethodKeyContext, 80);
+
 /// A self-referential declaration (`const testing = testing;`, `const a = b;
 /// const b = a;`) would otherwise recurse until the stack overflows. The
 /// static stack holds the nodes currently being resolved; re-entering one
@@ -36,6 +61,9 @@ owned_types: std.ArrayList(*TypeInfo),
 /// Joined std paths for aliases such as `Io.Timestamp`, owned for the
 /// resolver's lifetime.
 owned_paths: std.ArrayList([]u8),
+/// Memoized method and declaration lookups. `source` is the tree's source
+/// pointer for container lookups and 0 for stdlib path lookups.
+method_cache: MethodCache,
 /// Guards `resolveLocalAlias` against a self-referential decl chain.
 local_alias_depth: u8,
 /// Call stack of nodes being resolved, used to stop declaration cycles.
@@ -216,6 +244,7 @@ pub fn init(allocator: Allocator, graph: *ModuleGraph) TypeResolver {
         .graph = graph,
         .owned_types = .empty,
         .owned_paths = .empty,
+        .method_cache = .empty,
         .local_alias_depth = 0,
         .resolving = undefined,
         .resolving_len = 0,
@@ -244,6 +273,11 @@ pub const MethodDef = struct {
     module_path: []const u8,
     node: Ast.Node.Index,
     name_token: Ast.TokenIndex,
+};
+
+const CachedMethod = union(enum) {
+    none,
+    def: MethodDef,
 };
 
 const RootDecl = ModuleGraph.DeclIndex.RootDecl;
@@ -278,11 +312,17 @@ fn findRootDecl(self: *TypeResolver, tree: *const Ast, name: []const u8) ?RootDe
     return null;
 }
 
+fn cacheMethod(self: *TypeResolver, key: MethodKey, cached: CachedMethod) void {
+    // ziglint-ignore: Z026 -- cache writes are an optimization, not correctness
+    self.method_cache.put(self.allocator, key, cached) catch {};
+}
+
 pub fn deinit(self: *TypeResolver) void {
     for (self.owned_types.items) |info| self.allocator.destroy(info);
     self.owned_types.deinit(self.allocator);
     for (self.owned_paths.items) |path| self.allocator.free(path);
     self.owned_paths.deinit(self.allocator);
+    self.method_cache.deinit(self.allocator);
     self.* = undefined;
 }
 
@@ -357,6 +397,18 @@ pub fn findFnInCurrentModule(
 /// Finds the declaration node for a name in stdlib without following aliases.
 /// Used for deprecation checking where the alias itself may be deprecated.
 pub fn findStdlibDecl(self: *TypeResolver, path: []const u8, name: []const u8) ?MethodDef {
+    const key: MethodKey = .{ .source = 0, .container = 0, .path = path, .name = name };
+    if (self.method_cache.get(key)) |cached| return switch (cached) {
+        .none => null,
+        .def => |d| d,
+    };
+    const result = self.findStdlibDeclUncached(path, name);
+    const cached: CachedMethod = if (result) |d| .{ .def = d } else .none;
+    self.cacheMethod(key, cached);
+    return result;
+}
+
+fn findStdlibDeclUncached(self: *TypeResolver, path: []const u8, name: []const u8) ?MethodDef {
     const lib_path = self.graph.zig_lib_path orelse return null;
 
     const std_path = Io.Dir.path.join(
@@ -636,6 +688,22 @@ fn isReceiverType(tree: *const Ast, node: Ast.Node.Index, container_name: []cons
 /// Resolves a stdlib path like "fs.File" to find the method.
 /// Follows the import chain: std.zig -> fs.zig -> File type -> method
 fn findMethodInStdlib(self: *TypeResolver, path: []const u8, method_name: []const u8) ?MethodDef {
+    const key: MethodKey = .{ .source = 0, .container = 1, .path = path, .name = method_name };
+    if (self.method_cache.get(key)) |cached| return switch (cached) {
+        .none => null,
+        .def => |d| d,
+    };
+    const result = self.findMethodInStdlibUncached(path, method_name);
+    const cached: CachedMethod = if (result) |d| .{ .def = d } else .none;
+    self.cacheMethod(key, cached);
+    return result;
+}
+
+fn findMethodInStdlibUncached(
+    self: *TypeResolver,
+    path: []const u8,
+    method_name: []const u8,
+) ?MethodDef {
     const lib_path = self.graph.zig_lib_path orelse return null;
 
     // Start at std.zig (lib_dir/std/std.zig)
@@ -836,6 +904,29 @@ fn findTypeDecl(self: *TypeResolver, tree: *const Ast, type_name: []const u8) ?A
 }
 
 fn findMethodInType(
+    self: *TypeResolver,
+    tree: *const Ast,
+    type_node: Ast.Node.Index,
+    method_name: []const u8,
+    module_path: []const u8,
+) ?MethodDef {
+    const key: MethodKey = .{
+        .source = @intFromPtr(tree.source.ptr),
+        .container = @backingInt(type_node),
+        .path = "",
+        .name = method_name,
+    };
+    if (self.method_cache.get(key)) |cached| return switch (cached) {
+        .none => null,
+        .def => |d| d,
+    };
+    const result = self.findMethodInTypeUncached(tree, type_node, method_name, module_path);
+    const cached: CachedMethod = if (result) |d| .{ .def = d } else .none;
+    self.cacheMethod(key, cached);
+    return result;
+}
+
+fn findMethodInTypeUncached(
     self: *TypeResolver,
     tree: *const Ast,
     type_node: Ast.Node.Index,

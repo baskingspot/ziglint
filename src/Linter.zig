@@ -4476,7 +4476,7 @@ fn checkInstanceDeclAccess(self: *Linter) void {
         const data = self.tree.nodeData(node).node_and_token;
         const lhs_node = data[0];
         const field_token = data[1];
-        const field_name = self.tree.tokenSlice(field_token);
+        const field_name = tokenText(&self.tree, field_token);
 
         const lhs_type = resolver.typeOf(mod_path, lhs_node);
         if (lhs_type != .user_type) continue;
@@ -5453,6 +5453,8 @@ fn checkCallArgs(self: *Linter, node: Ast.Node.Index) void {
 /// member names. Comments and strings get a narrower textual pass below.
 fn checkLegacyOptimizeModes(self: *Linter) void {
     if (!self.config.isRuleEnabled(.Z041)) return;
+    if (std.mem.find(u8, self.source, "Debug") == null and
+        std.mem.find(u8, self.source, "Release") == null) return;
     if (!self.legacyOptimizeStdSupported()) return;
 
     for (0..self.tree.nodes.len) |i| {
@@ -5739,7 +5741,7 @@ fn checkDeprecatedFieldAccess(self: *Linter, node: Ast.Node.Index) void {
 
     const data = self.tree.nodeData(node).node_and_token;
     const name_token = data[1];
-    const field_name = self.tree.tokenSlice(name_token);
+    const field_name = tokenText(&self.tree, name_token);
     const std_path = stdAccessPath(resolver, mod_path, node);
 
     if (resolver.findFieldAccessDecl(mod_path, node)) |decl| {
@@ -5772,7 +5774,7 @@ fn checkDeprecatedIdentifier(self: *Linter, node: Ast.Node.Index) void {
     const mod_path = self.module_path orelse return;
 
     const name_token = self.tree.nodeMainToken(node);
-    const name = self.tree.tokenSlice(name_token);
+    const name = tokenText(&self.tree, name_token);
     var def: TypeResolver.MethodDef = undefined;
     if (resolver.graph.declIndexForTree(&self.tree)) |idx| {
         const root = idx.roots.get(name) orelse return;
@@ -5928,7 +5930,7 @@ fn checkDeprecatedCall(self: *Linter, node: Ast.Node.Index) void {
         const data = self.tree.nodeData(fn_expr).node_and_token;
         const receiver_node = data[0];
         name_token = data[1];
-        fn_name = self.tree.tokenSlice(name_token);
+        fn_name = tokenText(&self.tree, name_token);
 
         const receiver_type = self.receiverType(receiver_node);
         if (receiver_type) |typ| {
