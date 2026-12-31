@@ -13,7 +13,6 @@ const testing = std.testing;
 const FileConfig = @import("Config.zig");
 const rule_docs = @import("rule_docs.zig");
 const rules = @import("rules.zig");
-const Rule = rules.Rule;
 
 const yellow = "\x1b[33m";
 const dim = "\x1b[2m";
@@ -25,9 +24,9 @@ pub fn printIndex(writer: *Io.Writer, use_color: bool) !void {
     const d = if (use_color) dim else "";
     const r = if (use_color) reset else "";
 
-    const info = @typeInfo(Rule).@"enum";
+    const info = @typeInfo(rules.Rule).@"enum";
     inline for (info.field_names, info.field_values) |name, value| {
-        const rule: Rule = @fromBackingInt(value);
+        const rule: rules.Rule = @fromBackingInt(value);
         const meta = rule_docs.parseFrontmatter(rule_docs.get(name));
         try writer.print("{s}{s}{s}  {s}", .{ y, name, r, meta.title });
         if (!rule.defaultEnabled()) {
@@ -40,7 +39,7 @@ pub fn printIndex(writer: *Io.Writer, use_color: bool) !void {
 /// Full documentation for one rule, with the effective configuration first.
 pub fn printRule(
     writer: *Io.Writer,
-    rule: Rule,
+    rule: rules.Rule,
     config: *const FileConfig,
     use_color: bool,
 ) !void {
@@ -60,7 +59,7 @@ pub fn printRule(
 
 fn writeStatus(
     writer: *Io.Writer,
-    rule: Rule,
+    rule: rules.Rule,
     config: *const FileConfig,
     d: []const u8,
     r: []const u8,
@@ -79,12 +78,12 @@ fn writeStatus(
 /// overrides prints nothing, so the header stays out of the way.
 fn writeConfigOverrides(
     writer: *Io.Writer,
-    rule: Rule,
+    rule: rules.Rule,
     config: *const FileConfig,
     d: []const u8,
     r: []const u8,
 ) !void {
-    const rules_info = @typeInfo(Rule).@"enum";
+    const rules_info = @typeInfo(rules.Rule).@"enum";
     inline for (rules_info.field_names, rules_info.field_values) |name, value| {
         if (value == @backingInt(rule)) {
             const rule_config = @field(config.rules, name);

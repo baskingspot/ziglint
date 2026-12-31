@@ -21,26 +21,25 @@ const Linter = @import("Linter.zig");
 const ModuleGraph = @import("ModuleGraph.zig");
 const rule_docs = @import("rule_docs.zig");
 const rules = @import("rules.zig");
-const Rule = rules.Rule;
 const TypeResolver = @import("TypeResolver.zig");
 
 const DocTest = struct {
     code: []const u8,
-    expected_rules: []const Rule,
+    expected_rules: []const rules.Rule,
     compile_probe: ?[]const u8,
     line_in_doc: usize,
     filename: []const u8,
 };
 
 const ParsedDoc = struct {
-    rule: ?Rule,
+    rule: ?rules.Rule,
     tests: []const DocTest,
 };
 
 /// Parses a markdown file and extracts code blocks with their expectations.
 fn parseMarkdown(allocator: Allocator, content: []const u8) !ParsedDoc {
     var tests: std.ArrayList(DocTest) = .empty;
-    var rule: ?Rule = null;
+    var rule: ?rules.Rule = null;
 
     // Parse frontmatter for rule identifier
     if (mem.startsWith(u8, content, "---\n")) {
@@ -50,7 +49,7 @@ fn parseMarkdown(allocator: Allocator, content: []const u8) !ParsedDoc {
             while (lines.next()) |line| {
                 if (mem.startsWith(u8, line, "rule: ")) {
                     const rule_code = line[6..];
-                    rule = stdx.enums.stringToEnum(Rule, rule_code);
+                    rule = stdx.enums.stringToEnum(rules.Rule, rule_code);
                 }
             }
         }
@@ -72,7 +71,7 @@ fn parseMarkdown(allocator: Allocator, content: []const u8) !ParsedDoc {
 
             // Parse expected rules from `// expect: ZXXX` comments and the
             // optional file name from `// file: Name.zig`.
-            var expected: std.ArrayList(Rule) = .empty;
+            var expected: std.ArrayList(rules.Rule) = .empty;
             var filename: []const u8 = "doc_test.zig";
             var code_lines = mem.splitScalar(u8, code, '\n');
             while (code_lines.next()) |code_line| {
@@ -88,7 +87,7 @@ fn parseMarkdown(allocator: Allocator, content: []const u8) !ParsedDoc {
                     var expects = mem.splitSequence(u8, expect_str, ",");
                     while (expects.next()) |e| {
                         const trimmed = mem.trim(u8, e, " ");
-                        if (stdx.enums.stringToEnum(Rule, trimmed)) |r| {
+                        if (stdx.enums.stringToEnum(rules.Rule, trimmed)) |r| {
                             try expected.append(allocator, r);
                         }
                     }
@@ -131,7 +130,7 @@ fn runDocTest(
     allocator: Allocator,
     doc_path: []const u8,
     doc_test: DocTest,
-    enabled_rule: ?Rule,
+    enabled_rule: ?rules.Rule,
 ) !void {
     // Each example gets its own directory. Two examples can name files that
     // differ only in case (config.zig and Config.zig), and a case-insensitive
@@ -244,7 +243,7 @@ fn runDocTest(
 pub fn runAllDocTests(allocator: Allocator) !void {
     // Docs are embedded at compile time, so a rule without a doc file fails the
     // build and no doc can be skipped at test time.
-    const info = @typeInfo(Rule).@"enum";
+    const info = @typeInfo(rules.Rule).@"enum";
     inline for (info.field_names) |name| {
         const doc = try parseMarkdown(allocator, rule_docs.get(name));
         defer {
@@ -252,7 +251,7 @@ pub fn runAllDocTests(allocator: Allocator) !void {
             allocator.free(doc.tests);
         }
 
-        const enabled_rule: ?Rule = blk: {
+        const enabled_rule: ?rules.Rule = blk: {
             const doc_rule = doc.rule orelse break :blk null;
             for (doc.tests) |doc_test| {
                 for (doc_test.expected_rules) |expected| {

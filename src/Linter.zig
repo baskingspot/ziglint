@@ -17,11 +17,8 @@ const doc_comments = @import("doc_comments.zig");
 const import_order = @import("import_order.zig");
 const ModuleGraph = @import("ModuleGraph.zig");
 const rules = @import("rules.zig");
-const Rule = rules.Rule;
 const token_text = @import("token_text.zig");
 const TypeResolver = @import("TypeResolver.zig");
-const MethodDef = TypeResolver.MethodDef;
-const TypeInfo = TypeResolver.TypeInfo;
 
 pub const DeprecationKey = struct {
     module_path_hash: u64,
@@ -50,7 +47,7 @@ module_path: ?[]const u8,
 /// The current tree's declaration index, looked up once per lint.
 module_decl_index: ?*const ModuleGraph.DeclIndex,
 /// Resolved types of function parameter type nodes, keyed by node index.
-param_type_cache: std.AutoHashMapUnmanaged(u32, TypeInfo),
+param_type_cache: std.AutoHashMapUnmanaged(u32, TypeResolver.TypeInfo),
 config: *const Config,
 allocated_contexts: std.ArrayList([]const u8),
 /// Backing storage for `Diagnostic.fixes` slices, freed at deinit.
@@ -76,7 +73,7 @@ verbose: bool,
 use_color: bool,
 io: ?Io,
 /// Track time spent checking each rule type (nanoseconds)
-rule_timings: std.AutoHashMapUnmanaged(Rule, u64),
+rule_timings: std.AutoHashMapUnmanaged(rules.Rule, u64),
 rule_timer: ?Io.Clock.Timestamp,
 
 const default_config: Config = .{};
@@ -107,7 +104,7 @@ const max_rule_mask_bits = 64;
 /// Every rule's bit, for `ziglint-ignore: all`.
 const all_rules_mask: u64 = blk: {
     var mask: u64 = 0;
-    const info = @typeInfo(Rule).@"enum";
+    const info = @typeInfo(rules.Rule).@"enum";
     for (info.field_values) |value| {
         if (value >= max_rule_mask_bits) {
             @compileError("rule code does not fit in an ignore mask");
@@ -117,7 +114,7 @@ const all_rules_mask: u64 = blk: {
     break :blk mask;
 };
 
-fn ruleMask(rule: Rule) u64 {
+fn ruleMask(rule: rules.Rule) u64 {
     return @as(u64, 1) << @intCast(@backingInt(rule));
 }
 
@@ -157,7 +154,7 @@ pub const Diagnostic = struct {
     path: []const u8,
     line: u32,
     column: u32,
-    rule: Rule,
+    rule: rules.Rule,
     context: []const u8 = "",
     /// Edits that resolve this diagnostic, applied as a group. Empty when the
     /// rule has no mechanical fix. Ignored by the reporter; only `--fix` uses it.
@@ -442,7 +439,7 @@ pub fn lint(self: *Linter) void {
         print("{s}│   rules:{s}\n", .{ dim, reset });
 
         // Sort rules by time spent (descending)
-        const Entry = struct { rule: Rule, time_ns: u64 };
+        const Entry = struct { rule: rules.Rule, time_ns: u64 };
         var entries: std.ArrayList(Entry) = .empty;
         defer entries.deinit(self.allocator);
 
@@ -484,7 +481,7 @@ fn timerRead(io: Io, timer: Io.Clock.Timestamp) u64 {
     return @intCast(@max(elapsed_ns, 0));
 }
 
-fn trackRuleTime(self: *Linter, rule: Rule, time_ns: u64) void {
+fn trackRuleTime(self: *Linter, rule: rules.Rule, time_ns: u64) void {
     if (!self.verbose) return;
 
     const entry = self.rule_timings.getOrPut(self.allocator, rule) catch return;
@@ -751,6 +748,12 @@ fn markShadowedRoot(
     shadowed_roots.put(self.allocator, name, {}) catch {};
 }
 
+fn isStdImportBinding(self: *Linter, node: Ast.Node.Index) bool {
+    const var_decl = self.tree.fullVarDecl(node) orelse return false;
+    const init_node = var_decl.ast.init_node.unwrap() orelse return false;
+    return self.isDirectStdImport(init_node);
+}
+
 fn isPlainAliasName(name: []const u8) bool {
     if (name.len == 0) return false;
     if (!(ascii.isAlphabetic(name[0]) or name[0] == '_')) return false;
@@ -817,8 +820,10 @@ fn checkImportAliases(self: *Linter) void {
         const parts = identifierPathParts(&self.tree, init_node) orelse continue;
         if (parts.count != 1) continue;
         const root_name = tokenText(&self.tree, parts.root_token);
+        if (!mem.eql(u8, root_name, "std")) continue;
         const binding = self.import_bindings.get(root_name) orelse continue;
         if (!self.isRootScopedDecl(binding.node)) continue;
+        if (!self.isStdImportBinding(binding.node)) continue;
         const child_name = tokenText(&self.tree, parts.firstField());
         // ziglint-ignore: Z026 -- the alias set is an optimization
         aliased.put(self.allocator, .{ .root = root_name, .child = child_name }, {}) catch {};
@@ -908,8 +913,10 @@ fn checkImportAliases(self: *Linter) void {
                 }
                 const parts = identifierPathParts(&self.tree, node) orelse continue;
                 const root_name = tokenText(&self.tree, parts.root_token);
+                if (!mem.eql(u8, root_name, "std")) continue;
                 const binding = self.import_bindings.get(root_name) orelse continue;
                 if (!self.isRootScopedDecl(binding.node)) continue;
+                if (!self.isStdImportBinding(binding.node)) continue;
                 if (shadowed_roots.contains(root_name)) continue;
 
                 const child_token = parts.firstField();
@@ -2890,7 +2897,7 @@ fn reportPrivateType(
 ) void {
     const name_token = fn_proto.name_token orelse return;
     const loc = self.tokenLocation(name_token);
-    const rule: Rule = if (is_error) .Z015 else .Z012;
+    const rule: rules.Rule = if (is_error) .Z015 else .Z012;
     self.report(loc, rule, type_name);
 }
 
@@ -3590,7 +3597,7 @@ fn checkAnonymousMethodCalls(self: *Linter) void {
 const AnonymousCall = struct {
     receiver_node: Ast.Node.Index,
     fn_expr: Ast.Node.Index,
-    receiver_type: TypeInfo,
+    receiver_type: TypeResolver.TypeInfo,
     type_source: []const u8,
 };
 
@@ -3745,7 +3752,7 @@ fn structInitFieldName(self: *Linter, expr: Ast.Node.Index) ?struct {
     return .{ .name = self.tree.tokenSlice(token), .token = token };
 }
 
-fn expectedValueType(self: *Linter, node: Ast.Node.Index) ?TypeInfo {
+fn expectedValueType(self: *Linter, node: Ast.Node.Index) ?TypeResolver.TypeInfo {
     const resolver = self.type_resolver orelse return null;
     const mod_path = self.module_path orelse return null;
     switch (self.tree.nodeTag(node)) {
@@ -3841,7 +3848,7 @@ fn expectedCallArgType(
     self: *Linter,
     call_node: Ast.Node.Index,
     arg_node: Ast.Node.Index,
-) ?TypeInfo {
+) ?TypeResolver.TypeInfo {
     const resolver = self.type_resolver orelse return null;
     var call_buf: [1]Ast.Node.Index = undefined;
     const call = self.tree.fullCall(&call_buf, call_node) orelse return null;
@@ -3870,7 +3877,7 @@ fn expectedOrelseType(
     self: *Linter,
     parent: Ast.Node.Index,
     node: Ast.Node.Index,
-) ?TypeInfo {
+) ?TypeResolver.TypeInfo {
     const data = self.tree.nodeData(parent).node_and_node;
     if (data[1] != node) return null;
     if (self.runtimeValueType(data[0])) |info| {
@@ -3885,7 +3892,7 @@ fn expectedIfType(
     self: *Linter,
     parent: Ast.Node.Index,
     node: Ast.Node.Index,
-) ?TypeInfo {
+) ?TypeResolver.TypeInfo {
     const full_if = self.tree.fullIf(parent) orelse return null;
     if (full_if.ast.then_expr != node and full_if.ast.else_expr.unwrap() != node) return null;
     return self.expectedValueType(parent);
@@ -3895,7 +3902,7 @@ fn expectedSwitchCaseType(
     self: *Linter,
     parent: Ast.Node.Index,
     node: Ast.Node.Index,
-) ?TypeInfo {
+) ?TypeResolver.TypeInfo {
     const switch_node = self.parent_map[@backingInt(parent)].unwrap() orelse return null;
     const case = self.tree.fullSwitchCase(parent) orelse return null;
     if (case.ast.target_expr == node) return self.expectedValueType(switch_node);
@@ -3907,7 +3914,7 @@ fn expectedSwitchCaseType(
     return null;
 }
 
-fn expectedArrayElementType(self: *Linter, parent: Ast.Node.Index) ?TypeInfo {
+fn expectedArrayElementType(self: *Linter, parent: Ast.Node.Index) ?TypeResolver.TypeInfo {
     const resolver = self.type_resolver orelse return null;
     const mod_path = self.module_path orelse return null;
     var buf: [2]Ast.Node.Index = undefined;
@@ -3931,7 +3938,7 @@ fn expectedContainerFieldType(
     self: *Linter,
     parent: Ast.Node.Index,
     node: Ast.Node.Index,
-) ?TypeInfo {
+) ?TypeResolver.TypeInfo {
     const resolver = self.type_resolver orelse return null;
     const mod_path = self.module_path orelse return null;
     const field = self.tree.fullContainerField(parent) orelse return null;
@@ -3945,7 +3952,7 @@ fn expectedBuiltinArgType(
     self: *Linter,
     parent: Ast.Node.Index,
     node: Ast.Node.Index,
-) ?TypeInfo {
+) ?TypeResolver.TypeInfo {
     const resolver = self.type_resolver orelse return null;
     const mod_path = self.module_path orelse return null;
     if (!mem.eql(u8, self.tree.tokenSlice(self.tree.nodeMainToken(parent)), "@as")) {
@@ -3962,7 +3969,7 @@ fn expectedBreakType(
     self: *Linter,
     parent: Ast.Node.Index,
     node: Ast.Node.Index,
-) ?TypeInfo {
+) ?TypeResolver.TypeInfo {
     const data = self.tree.nodeData(parent).opt_token_and_opt_node;
     if (data[1].unwrap() != node) return null;
     const label_token = data[0].unwrap() orelse return null;
@@ -3993,7 +4000,7 @@ fn blockLabel(self: *Linter, node: Ast.Node.Index) ?[]const u8 {
     return self.tree.tokenSlice(main_token - 2);
 }
 
-fn runtimeValueType(self: *Linter, node: Ast.Node.Index) ?TypeInfo {
+fn runtimeValueType(self: *Linter, node: Ast.Node.Index) ?TypeResolver.TypeInfo {
     const resolver = self.type_resolver orelse return null;
     const mod_path = self.module_path orelse return null;
     if (self.isBuiltinModeValue(node)) {
@@ -4026,7 +4033,7 @@ fn isBuiltinModeValue(self: *Linter, node: Ast.Node.Index) bool {
 
 /// `Build.option` returns `?T`, but the resolver cannot infer the comptime
 /// type argument. Recover that argument when an `orelse` value needs its type.
-fn buildOptionType(self: *Linter, node: Ast.Node.Index) ?TypeInfo {
+fn buildOptionType(self: *Linter, node: Ast.Node.Index) ?TypeResolver.TypeInfo {
     const resolver = self.type_resolver orelse return null;
     var call_buf: [1]Ast.Node.Index = undefined;
     const call = self.tree.fullCall(&call_buf, node) orelse return null;
@@ -4069,7 +4076,7 @@ fn findStructInitParent(self: *Linter, child: Ast.Node.Index) ?Ast.Node.Index {
     return null;
 }
 
-fn lvalueType(self: *Linter, node: Ast.Node.Index) ?TypeInfo {
+fn lvalueType(self: *Linter, node: Ast.Node.Index) ?TypeResolver.TypeInfo {
     const resolver = self.type_resolver orelse return null;
     const mod_path = self.module_path orelse return null;
     switch (self.tree.nodeTag(node)) {
@@ -4112,7 +4119,7 @@ fn lvalueType(self: *Linter, node: Ast.Node.Index) ?TypeInfo {
     }
 }
 
-fn derefOnce(info: TypeInfo) TypeInfo {
+fn derefOnce(info: TypeResolver.TypeInfo) TypeResolver.TypeInfo {
     return switch (info) {
         .pointer => |p| if (p.child) |child| child.* else .unknown,
         else => info,
@@ -4123,7 +4130,7 @@ fn derefOnce(info: TypeInfo) TypeInfo {
 /// resolves against the payload/child type (`var x: ?Foo = .init(...)`,
 /// `fn f() !?Foo { return .init(...); }` compile). Pointers do not, so they
 /// stay wrapped.
-fn unwrapTargetType(info: TypeInfo) TypeInfo {
+fn unwrapTargetType(info: TypeResolver.TypeInfo) TypeResolver.TypeInfo {
     var current = info;
     while (true) {
         current = switch (current) {
@@ -5848,7 +5855,7 @@ fn checkLegacyOptimizeFieldAccess(self: *Linter, node: Ast.Node.Index) void {
     self.report(self.tokenLocation(data[1]), .Z041, name);
 }
 
-fn isLegacyOptimizeType(info: TypeInfo) bool {
+fn isLegacyOptimizeType(info: TypeResolver.TypeInfo) bool {
     const path = switch (unwrapTargetType(info)) {
         .std_type => |s| s.path,
         else => return false,
@@ -6103,7 +6110,7 @@ fn checkDeprecatedIdentifier(self: *Linter, node: Ast.Node.Index) void {
 
     const name_token = self.tree.nodeMainToken(node);
     const name = tokenText(&self.tree, name_token);
-    var def: MethodDef = undefined;
+    var def: TypeResolver.MethodDef = undefined;
     if (self.module_decl_index) |idx| {
         const root = idx.roots.get(name) orelse return;
         def = .{ .module_path = mod_path, .node = root.node, .name_token = root.name_token };
@@ -6120,7 +6127,7 @@ fn checkDeprecatedIdentifier(self: *Linter, node: Ast.Node.Index) void {
 
 /// The declaration an alias's initializer names, for alias chains such as
 /// `const Alias = OldType;` or `const copy = std.mem.copyForwards;`.
-fn aliasTarget(self: *Linter, def: MethodDef) ?MethodDef {
+fn aliasTarget(self: *Linter, def: TypeResolver.MethodDef) ?TypeResolver.MethodDef {
     const resolver = self.type_resolver orelse return null;
     const mod = resolver.graph.getModule(def.module_path) orelse return null;
     const tree = &mod.tree;
@@ -6143,7 +6150,7 @@ fn aliasTarget(self: *Linter, def: MethodDef) ?MethodDef {
 
 /// Full stdlib path of a field access (`debug.runtime_safety`), or null when
 /// the expression does not root at `std`.
-fn isNamespaceDecl(self: *Linter, def: MethodDef) bool {
+fn isNamespaceDecl(self: *Linter, def: TypeResolver.MethodDef) bool {
     const resolver = self.type_resolver orelse return false;
     const mod = resolver.graph.getModule(def.module_path) orelse return false;
     const tree = &mod.tree;
@@ -6168,7 +6175,7 @@ fn isNamespaceDecl(self: *Linter, def: MethodDef) bool {
 fn isAliasDeclarationInit(
     self: *Linter,
     node: Ast.Node.Index,
-    def: MethodDef,
+    def: TypeResolver.MethodDef,
 ) bool {
     const parent = self.parent_map[@backingInt(node)].unwrap() orelse return false;
     switch (self.tree.nodeTag(parent)) {
@@ -6184,7 +6191,7 @@ fn isAliasDeclarationInit(
 
 /// True when the declaration names a function or type rather than a value.
 /// Aliasing such a symbol does not use it; its call or type site does.
-fn isDeferredSymbol(self: *Linter, def: MethodDef) bool {
+fn isDeferredSymbol(self: *Linter, def: TypeResolver.MethodDef) bool {
     const resolver = self.type_resolver orelse return false;
     const mod = resolver.graph.getModule(def.module_path) orelse return false;
     const tree = &mod.tree;
@@ -6237,8 +6244,8 @@ fn checkDeprecatedCall(self: *Linter, node: Ast.Node.Index) void {
     const fn_expr = call.ast.fn_expr;
     const fn_expr_tag = self.tree.nodeTag(fn_expr);
 
-    var method_def: ?MethodDef = null;
-    var stdlib_decl: ?MethodDef = null;
+    var method_def: ?TypeResolver.MethodDef = null;
+    var stdlib_decl: ?TypeResolver.MethodDef = null;
     var stdlib_path: ?[]const u8 = null;
     var name_token: Ast.TokenIndex = undefined;
     var fn_name: []const u8 = undefined;
@@ -6308,7 +6315,7 @@ fn checkDeprecatedCall(self: *Linter, node: Ast.Node.Index) void {
 ///
 /// Parameters only: walking block scopes for typed locals cost 30s on the Zig
 /// tree for a case that is rare next to `self` and build.zig's `b`.
-fn receiverType(self: *Linter, receiver_node: Ast.Node.Index) ?TypeInfo {
+fn receiverType(self: *Linter, receiver_node: Ast.Node.Index) ?TypeResolver.TypeInfo {
     const resolver = self.type_resolver orelse return null;
     const mod_path = self.module_path orelse return null;
 
@@ -6344,7 +6351,7 @@ fn receiverType(self: *Linter, receiver_node: Ast.Node.Index) ?TypeInfo {
 
 /// Method lookup treats pointers and optionals as transparent: `self: *Foo`
 /// dispatches to `Foo`'s methods.
-fn unwrapPointerTypeInfo(type_info: TypeInfo) TypeInfo {
+fn unwrapPointerTypeInfo(type_info: TypeResolver.TypeInfo) TypeResolver.TypeInfo {
     var current = type_info;
     while (true) {
         current = switch (current) {
@@ -6387,7 +6394,7 @@ fn checkStdlibNamespaceDeprecation(
 
 fn checkDefDeprecation(
     self: *Linter,
-    def: MethodDef,
+    def: TypeResolver.MethodDef,
     name_token: Ast.TokenIndex,
     display_name: []const u8,
 ) bool {
@@ -7008,7 +7015,7 @@ fn isCamelCase(name: []const u8) bool {
     return true;
 }
 
-fn isIgnored(self: *Linter, line: usize, rule: Rule) bool {
+fn isIgnored(self: *Linter, line: usize, rule: rules.Rule) bool {
     const bit = ruleMask(rule);
 
     for (self.ignore_ranges.items) |range| {
@@ -7266,7 +7273,7 @@ fn parseRuleMask(text: []const u8, empty_mask: u64) u64 {
     var words = mem.tokenizeAny(u8, text, ", \t\r");
     while (words.next()) |word| {
         if (ascii.eqlIgnoreCase(word, "all")) return all_rules_mask;
-        if (stdx.enums.stringToEnum(Rule, word)) |rule| mask |= ruleMask(rule);
+        if (stdx.enums.stringToEnum(rules.Rule, word)) |rule| mask |= ruleMask(rule);
     }
     return mask;
 }
@@ -7626,7 +7633,7 @@ fn fixStartsBefore(_: void, lhs: Fix, rhs: Fix) bool {
     return lhs.end < rhs.end;
 }
 
-pub fn diagnosticCount(self: *const Linter, rule: Rule) usize {
+pub fn diagnosticCount(self: *const Linter, rule: rules.Rule) usize {
     var count: usize = 0;
     for (self.diagnostics.items) |d| {
         if (d.rule == rule) count += 1;
@@ -7648,14 +7655,14 @@ fn trackContext(self: *Linter, context: []const u8) void {
     self.allocated_contexts.append(self.allocator, context) catch {};
 }
 
-fn report(self: *Linter, loc: Ast.Location, rule: Rule, context: []const u8) void {
+fn report(self: *Linter, loc: Ast.Location, rule: rules.Rule, context: []const u8) void {
     self.reportWithFixes(loc, rule, context, &.{});
 }
 
 fn reportWithFixes(
     self: *Linter,
     loc: Ast.Location,
-    rule: Rule,
+    rule: rules.Rule,
     context: []const u8,
     fixes: []const Fix,
 ) void {
@@ -7737,7 +7744,7 @@ test "Z002: allow plain discard _" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z002);
+        try testing.expect(d.rule != rules.Rule.Z002);
     }
 }
 
@@ -7763,7 +7770,7 @@ test "Z002: allow double underscore __" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z002);
+        try testing.expect(d.rule != rules.Rule.Z002);
     }
 }
 
@@ -7772,7 +7779,7 @@ test "Z003: detect parse error" {
     defer linter.deinit();
     linter.lint();
     try testing.expect(linter.diagnostics.items.len > 0);
-    try testing.expectEqual(Rule.Z003, linter.diagnostics.items[0].rule);
+    try testing.expectEqual(rules.Rule.Z003, linter.diagnostics.items[0].rule);
     try testing.expect(linter.diagnostics.items[0].context.len > 0);
 }
 
@@ -8180,7 +8187,7 @@ test "Z006: allow underscore prefix" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z006);
+        try testing.expect(d.rule != rules.Rule.Z006);
     }
 }
 
@@ -8201,7 +8208,7 @@ test "Z006: allow type alias with @import()" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z006);
+        try testing.expect(d.rule != rules.Rule.Z006);
     }
 }
 
@@ -8254,7 +8261,7 @@ test "Z006: allow type alias with @Pointer, @Enum, @Union, @Fn" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z006);
+        try testing.expect(d.rule != rules.Rule.Z006);
     }
 }
 
@@ -8269,7 +8276,7 @@ test "Z006: allow type alias with @Struct, @Tuple, @FieldType, @EnumLiteral" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z006);
+        try testing.expect(d.rule != rules.Rule.Z006);
     }
 }
 
@@ -8341,7 +8348,7 @@ test "Z006: allow type function call" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z006);
+        try testing.expect(d.rule != rules.Rule.Z006);
     }
 }
 
@@ -8810,7 +8817,7 @@ test "Z007: duplicate import" {
     linter.lint();
     var z007_count: usize = 0;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z007) z007_count += 1;
+        if (d.rule == rules.Rule.Z007) z007_count += 1;
     }
     try testing.expectEqual(1, z007_count);
 }
@@ -8825,7 +8832,7 @@ test "Z007: different imports allowed" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z007);
+        try testing.expect(d.rule != rules.Rule.Z007);
     }
 }
 
@@ -8842,7 +8849,7 @@ test "Z007: multiple duplicates" {
     linter.lint();
     var z007_count: usize = 0;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z007) z007_count += 1;
+        if (d.rule == rules.Rule.Z007) z007_count += 1;
     }
     try testing.expectEqual(2, z007_count);
 }
@@ -8852,7 +8859,7 @@ test "Z009: file with top-level fields needs PascalCase name" {
     defer linter.deinit();
     linter.lint();
     try testing.expectEqual(1, linter.diagnostics.items.len);
-    try testing.expectEqual(Rule.Z009, linter.diagnostics.items[0].rule);
+    try testing.expectEqual(rules.Rule.Z009, linter.diagnostics.items[0].rule);
 }
 
 test "Z009: file with top-level fields and PascalCase name is ok" {
@@ -9334,7 +9341,7 @@ test "Z010: allow field access on non-type (self.field)" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z010);
+        try testing.expect(d.rule != rules.Rule.Z010);
     }
 }
 
@@ -9478,7 +9485,7 @@ test "Z011: detect deprecated method call" {
 
     var found_z011 = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z011) {
+        if (d.rule == rules.Rule.Z011) {
             found_z011 = true;
             break;
         }
@@ -9520,7 +9527,7 @@ test "Z011: no warning for non-deprecated method" {
     linter.lint();
 
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z011);
+        try testing.expect(d.rule != rules.Rule.Z011);
     }
 }
 
@@ -9541,7 +9548,7 @@ test "Z011: without semantic context, no Z011 warnings" {
     linter.lint();
 
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z011);
+        try testing.expect(d.rule != rules.Rule.Z011);
     }
 }
 
@@ -9574,7 +9581,7 @@ test "Z011: detect deprecated direct function call" {
 
     var found_z011 = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z011) {
+        if (d.rule == rules.Rule.Z011) {
             found_z011 = true;
             break;
         }
@@ -9612,7 +9619,7 @@ test "Z011: detect deprecated function alias" {
 
     var found_z011 = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z011) {
+        if (d.rule == rules.Rule.Z011) {
             found_z011 = true;
             break;
         }
@@ -9651,7 +9658,7 @@ test "Z011: detect deprecated type function" {
 
     var found_z011 = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z011) {
+        if (d.rule == rules.Rule.Z011) {
             found_z011 = true;
             break;
         }
@@ -9691,7 +9698,7 @@ test "Z011: detect deprecated type function alias" {
 
     var found_z011 = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z011) {
+        if (d.rule == rules.Rule.Z011) {
             found_z011 = true;
             break;
         }
@@ -9759,7 +9766,7 @@ test "Z011: detect deprecated stdlib function (ArrayListUnmanaged)" {
 
     var found_z011 = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z011) {
+        if (d.rule == rules.Rule.Z011) {
             found_z011 = true;
             break;
         }
@@ -10464,7 +10471,7 @@ test "Z011: deprecated stdlib corpus - real Zig 0.15.2 deprecations" {
 
         var z011_count: usize = 0;
         for (linter.diagnostics.items) |d| {
-            if (d.rule == Rule.Z011) {
+            if (d.rule == rules.Rule.Z011) {
                 z011_count += 1;
             }
         }
@@ -10522,7 +10529,7 @@ test "Z012: pub fn returning private type" {
     defer linter.deinit();
     linter.lint();
     try testing.expectEqual(1, linter.diagnostics.items.len);
-    try testing.expectEqual(Rule.Z012, linter.diagnostics.items[0].rule);
+    try testing.expectEqual(rules.Rule.Z012, linter.diagnostics.items[0].rule);
 }
 
 test "Z012: pub fn accepting private type parameter" {
@@ -10533,7 +10540,7 @@ test "Z012: pub fn accepting private type parameter" {
     defer linter.deinit();
     linter.lint();
     try testing.expectEqual(1, linter.diagnostics.items.len);
-    try testing.expectEqual(Rule.Z012, linter.diagnostics.items[0].rule);
+    try testing.expectEqual(rules.Rule.Z012, linter.diagnostics.items[0].rule);
 }
 
 test "Z012: pub fn returning optional private type" {
@@ -10544,7 +10551,7 @@ test "Z012: pub fn returning optional private type" {
     defer linter.deinit();
     linter.lint();
     try testing.expectEqual(1, linter.diagnostics.items.len);
-    try testing.expectEqual(Rule.Z012, linter.diagnostics.items[0].rule);
+    try testing.expectEqual(rules.Rule.Z012, linter.diagnostics.items[0].rule);
 }
 
 test "Z012: pub fn returning error union with private type" {
@@ -10558,7 +10565,7 @@ test "Z012: pub fn returning error union with private type" {
     defer linter.deinit();
     linter.lint();
     try testing.expectEqual(1, linter.diagnostics.items.len);
-    try testing.expectEqual(Rule.Z012, linter.diagnostics.items[0].rule);
+    try testing.expectEqual(rules.Rule.Z012, linter.diagnostics.items[0].rule);
 }
 
 test "Z015: pub fn returning private error set" {
@@ -10571,7 +10578,7 @@ test "Z015: pub fn returning private error set" {
     defer linter.deinit();
     linter.lint();
     try testing.expectEqual(1, linter.diagnostics.items.len);
-    try testing.expectEqual(Rule.Z015, linter.diagnostics.items[0].rule);
+    try testing.expectEqual(rules.Rule.Z015, linter.diagnostics.items[0].rule);
 }
 
 test "Z015: pub error set merged with || is public" {
@@ -10621,7 +10628,7 @@ test "Z012: pub fn returning public type is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z012);
+        try testing.expect(d.rule != rules.Rule.Z012);
     }
 }
 
@@ -10636,7 +10643,7 @@ test "Z012: pub fn using pub type from enclosing struct is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z012);
+        try testing.expect(d.rule != rules.Rule.Z012);
     }
 }
 
@@ -10650,7 +10657,7 @@ test "Z012: pub fn using non-pub type from enclosing struct is error" {
     defer linter.deinit();
     linter.lint();
     try testing.expectEqual(1, linter.diagnostics.items.len);
-    try testing.expectEqual(Rule.Z012, linter.diagnostics.items[0].rule);
+    try testing.expectEqual(rules.Rule.Z012, linter.diagnostics.items[0].rule);
 }
 
 test "Z012: pub fn in nested container using outer pub types is ok" {
@@ -10816,7 +10823,7 @@ test "Z012: pub fn returning builtin type is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z012);
+        try testing.expect(d.rule != rules.Rule.Z012);
     }
 }
 
@@ -10919,7 +10926,7 @@ test "isArbitraryWidthInt recognises Zig integer spellings" {
 /// Lint `source` as `test.zig` with a module graph behind it, matching what
 /// the CLI does. The semantic path answers differently from the syntactic
 /// fallback for local aliases, so Z012 needs coverage on both.
-fn lintWithSemantics(rule: Rule, source: [:0]const u8) !usize {
+fn lintWithSemantics(rule: rules.Rule, source: [:0]const u8) !usize {
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
@@ -11085,7 +11092,7 @@ test "Z012: non-pub fn returning private type is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z012);
+        try testing.expect(d.rule != rules.Rule.Z012);
     }
 }
 
@@ -11096,7 +11103,7 @@ test "Z012: generic parameter with comptime T: type is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z012);
+        try testing.expect(d.rule != rules.Rule.Z012);
     }
 }
 
@@ -11108,7 +11115,7 @@ test "Z012: pub fn returning public pointer type alias is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z012);
+        try testing.expect(d.rule != rules.Rule.Z012);
     }
 }
 
@@ -11120,7 +11127,7 @@ test "Z012: pub fn returning public comptime block type is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z012);
+        try testing.expect(d.rule != rules.Rule.Z012);
     }
 }
 
@@ -11132,7 +11139,7 @@ test "Z012: pub fn returning public switch type alias is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z012);
+        try testing.expect(d.rule != rules.Rule.Z012);
     }
 }
 
@@ -11145,7 +11152,7 @@ test "Z012: pub fn returning public generic type instantiation is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z012);
+        try testing.expect(d.rule != rules.Rule.Z012);
     }
 }
 
@@ -11158,7 +11165,7 @@ test "Z012: pub fn returning public field access type alias is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z012);
+        try testing.expect(d.rule != rules.Rule.Z012);
     }
 }
 
@@ -11170,7 +11177,7 @@ test "Z012: pub fn returning public error set is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z012);
+        try testing.expect(d.rule != rules.Rule.Z012);
     }
 }
 
@@ -11182,7 +11189,7 @@ test "Z012: pub fn returning public if expression type is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z012);
+        try testing.expect(d.rule != rules.Rule.Z012);
     }
 }
 
@@ -11193,7 +11200,7 @@ test "Z013: detect unused import" {
     defer linter.deinit();
     linter.lint();
     try testing.expectEqual(1, linter.diagnostics.items.len);
-    try testing.expectEqual(Rule.Z013, linter.diagnostics.items[0].rule);
+    try testing.expectEqual(rules.Rule.Z013, linter.diagnostics.items[0].rule);
 }
 
 test "Z013: import used via field access is ok" {
@@ -11204,7 +11211,7 @@ test "Z013: import used via field access is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z013);
+        try testing.expect(d.rule != rules.Rule.Z013);
     }
 }
 
@@ -11215,7 +11222,7 @@ test "Z013: discarded import at root should warn" {
     defer linter.deinit();
     linter.lint();
     try testing.expectEqual(1, linter.diagnostics.items.len);
-    try testing.expectEqual(Rule.Z013, linter.diagnostics.items[0].rule);
+    try testing.expectEqual(rules.Rule.Z013, linter.diagnostics.items[0].rule);
 }
 
 test "Z013: discarded import in test block is ok" {
@@ -11227,7 +11234,7 @@ test "Z013: discarded import in test block is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z013);
+        try testing.expect(d.rule != rules.Rule.Z013);
     }
 }
 
@@ -11238,7 +11245,7 @@ test "Z013: pub re-export is not unused" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z013);
+        try testing.expect(d.rule != rules.Rule.Z013);
     }
 }
 
@@ -11250,7 +11257,7 @@ test "Z013: import used as identifier is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z013);
+        try testing.expect(d.rule != rules.Rule.Z013);
     }
 }
 
@@ -11569,7 +11576,7 @@ test "Z014: allow PascalCase error set" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z014);
+        try testing.expect(d.rule != rules.Rule.Z014);
     }
 }
 
@@ -11584,7 +11591,7 @@ test "Z016: detect compound assert with and" {
     linter.lint();
     var found = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z016) {
+        if (d.rule == rules.Rule.Z016) {
             found = true;
             try testing.expectEqualStrings("and", d.context);
         }
@@ -11602,7 +11609,7 @@ test "Z016: assert with or is ok (different semantics)" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z016);
+        try testing.expect(d.rule != rules.Rule.Z016);
     }
 }
 
@@ -11616,7 +11623,7 @@ test "Z016: simple assert is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z016);
+        try testing.expect(d.rule != rules.Rule.Z016);
     }
 }
 
@@ -11694,7 +11701,7 @@ test "Z019: @This() in named struct should warn" {
     linter.lint();
     var found = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z019) {
+        if (d.rule == rules.Rule.Z019) {
             found = true;
             try testing.expectEqualStrings("Foo", d.context);
         }
@@ -11714,7 +11721,7 @@ test "Z019: @This() in anonymous struct is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z019);
+        try testing.expect(d.rule != rules.Rule.Z019);
     }
 }
 
@@ -11730,7 +11737,7 @@ test "Z019: nested named struct should warn" {
     linter.lint();
     var found = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z019) {
+        if (d.rule == rules.Rule.Z019) {
             found = true;
             try testing.expectEqualStrings("Inner", d.context);
         }
@@ -11750,7 +11757,7 @@ test "Z019: @This() in local struct (inside fn) is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z019);
+        try testing.expect(d.rule != rules.Rule.Z019);
     }
 }
 
@@ -11766,7 +11773,7 @@ test "Z019: @This() in local struct (inside test) is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z019);
+        try testing.expect(d.rule != rules.Rule.Z019);
     }
 }
 
@@ -11788,7 +11795,7 @@ test "Z019: @This() in local struct inside nested if blocks is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z019);
+        try testing.expect(d.rule != rules.Rule.Z019);
     }
 }
 
@@ -11802,7 +11809,7 @@ test "Z020: inline @This() should warn" {
     linter.lint();
     var found = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z020) {
+        if (d.rule == rules.Rule.Z020) {
             found = true;
             try testing.expectEqualStrings("Foo", d.context);
         }
@@ -11836,7 +11843,7 @@ test "Z020: @This() as function argument is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z020);
+        try testing.expect(d.rule != rules.Rule.Z020);
     }
 }
 
@@ -11849,7 +11856,7 @@ test "Z021: file-struct @This() alias should match filename or Self" {
     linter.lint();
     var found = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z021) found = true;
+        if (d.rule == rules.Rule.Z021) found = true;
     }
     try testing.expect(found);
 }
@@ -11862,7 +11869,7 @@ test "Z021: file-struct @This() alias matching filename is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z021);
+        try testing.expect(d.rule != rules.Rule.Z021);
     }
 }
 
@@ -11874,7 +11881,7 @@ test "Z021: file-struct @This() alias Self is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z021);
+        try testing.expect(d.rule != rules.Rule.Z021);
     }
 }
 
@@ -11891,7 +11898,7 @@ test "Z022: anonymous struct @This() alias should be Self" {
     linter.lint();
     var found = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z022) {
+        if (d.rule == rules.Rule.Z022) {
             found = true;
             try testing.expectEqualStrings("This", d.context);
         }
@@ -11911,7 +11918,7 @@ test "Z022: anonymous struct @This() alias Self is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z022);
+        try testing.expect(d.rule != rules.Rule.Z022);
     }
 }
 
@@ -11928,7 +11935,7 @@ test "Z022: local struct @This() alias should be Self" {
     linter.lint();
     var found = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z022) found = true;
+        if (d.rule == rules.Rule.Z022) found = true;
     }
     try testing.expect(found);
 }
@@ -11944,7 +11951,7 @@ test "Z023: argument order - allocator before type param" {
     linter.lint();
     var found = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z023) found = true;
+        if (d.rule == rules.Rule.Z023) found = true;
     }
     try testing.expect(found);
 }
@@ -11960,7 +11967,7 @@ test "Z023: argument order - io before allocator" {
     linter.lint();
     var found = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z023) found = true;
+        if (d.rule == rules.Rule.Z023) found = true;
     }
     try testing.expect(found);
 }
@@ -11976,7 +11983,7 @@ test "Z023: argument order - correct order is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z023);
+        try testing.expect(d.rule != rules.Rule.Z023);
     }
 }
 
@@ -12008,7 +12015,7 @@ test "Z023: argument order - aliased Allocator" {
 
     var found = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z023) found = true;
+        if (d.rule == rules.Rule.Z023) found = true;
     }
     try testing.expect(found);
 }
@@ -12041,7 +12048,7 @@ test "Z023: argument order - aliased Io" {
 
     var found = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z023) found = true;
+        if (d.rule == rules.Rule.Z023) found = true;
     }
     try testing.expect(found);
 }
@@ -12058,7 +12065,7 @@ test "Z023: receiver param with @This() is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z023);
+        try testing.expect(d.rule != rules.Rule.Z023);
     }
 }
 
@@ -12075,7 +12082,7 @@ test "Z023: receiver param with Self is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z023);
+        try testing.expect(d.rule != rules.Rule.Z023);
     }
 }
 
@@ -12107,7 +12114,7 @@ test "Z023: receiver param with struct name is ok (semantic)" {
     linter.lint();
 
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z023);
+        try testing.expect(d.rule != rules.Rule.Z023);
     }
 }
 
@@ -12138,7 +12145,7 @@ test "Z023: file-as-struct receiver is ok (semantic)" {
     linter.lint();
 
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z023);
+        try testing.expect(d.rule != rules.Rule.Z023);
     }
 }
 
@@ -12155,7 +12162,7 @@ test "Z023: non-receiver first param still checked" {
     linter.lint();
     var found = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z023) found = true;
+        if (d.rule == rules.Rule.Z023) found = true;
     }
     try testing.expect(found);
 }
@@ -12171,7 +12178,7 @@ test "Z023: multiple violations reported" {
     linter.lint();
     var count: usize = 0;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z023) count += 1;
+        if (d.rule == rules.Rule.Z023) count += 1;
     }
     try testing.expect(count >= 2);
 }
@@ -12235,7 +12242,7 @@ test "Z023: comptime value before allocator is ok" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        try testing.expect(d.rule != Rule.Z023);
+        try testing.expect(d.rule != rules.Rule.Z023);
     }
 }
 
@@ -12292,7 +12299,7 @@ test "Z024: detect line exceeding 120 bytes" {
     linter.lint();
     var found = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z024) found = true;
+        if (d.rule == rules.Rule.Z024) found = true;
     }
     try testing.expect(found);
 }
@@ -12311,7 +12318,7 @@ test "Z024: allow line with exactly 120 bytes" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z024) {
+        if (d.rule == rules.Rule.Z024) {
             // Should not find Z024 for exactly 120 bytes
             try testing.expect(false);
         }
@@ -12338,7 +12345,7 @@ test "Z024: allow short line" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z024) {
+        if (d.rule == rules.Rule.Z024) {
             try testing.expect(false);
         }
     }
@@ -12354,7 +12361,7 @@ test "Z025: detect catch return" {
     linter.lint();
     var found = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z025) found = true;
+        if (d.rule == rules.Rule.Z025) found = true;
     }
     try testing.expect(found);
 }
@@ -12371,7 +12378,7 @@ test "Z025: allow catch with different body" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z025) {
+        if (d.rule == rules.Rule.Z025) {
             try testing.expect(false);
         }
     }
@@ -12386,7 +12393,7 @@ test "Z025: allow catch without payload" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z025) {
+        if (d.rule == rules.Rule.Z025) {
             try testing.expect(false);
         }
     }
@@ -12401,7 +12408,7 @@ test "Z025: allow catch returning different value" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z025) {
+        if (d.rule == rules.Rule.Z025) {
             try testing.expect(false);
         }
     }
@@ -12574,7 +12581,7 @@ test "Z026: detect empty catch block" {
     linter.lint();
     var found = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z026) found = true;
+        if (d.rule == rules.Rule.Z026) found = true;
     }
     try testing.expect(found);
 }
@@ -12589,7 +12596,7 @@ test "Z026: detect empty catch with payload" {
     linter.lint();
     var found = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z026) found = true;
+        if (d.rule == rules.Rule.Z026) found = true;
     }
     try testing.expect(found);
 }
@@ -12603,7 +12610,7 @@ test "Z026: allow catch in defer" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z026) {
+        if (d.rule == rules.Rule.Z026) {
             try testing.expect(false);
         }
     }
@@ -12648,7 +12655,7 @@ test "Z026: allow catch in errdefer" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z026) {
+        if (d.rule == rules.Rule.Z026) {
             try testing.expect(false);
         }
     }
@@ -12665,7 +12672,7 @@ test "Z026: allow non-empty catch" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z026) {
+        if (d.rule == rules.Rule.Z026) {
             try testing.expect(false);
         }
     }
@@ -12752,7 +12759,7 @@ test "Z027: flag instance accessing const" {
 
     var found = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z027) {
+        if (d.rule == rules.Rule.Z027) {
             found = true;
             break;
         }
@@ -12792,7 +12799,7 @@ test "Z027: flag instance accessing static fn" {
 
     var found = false;
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z027) {
+        if (d.rule == rules.Rule.Z027) {
             found = true;
             break;
         }
@@ -12833,7 +12840,7 @@ test "Z027: allow instance method call" {
     linter.lint();
 
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z027) {
+        if (d.rule == rules.Rule.Z027) {
             try testing.expect(false);
         }
     }
@@ -12869,7 +12876,7 @@ test "Z027: allow field access" {
     linter.lint();
 
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z027) {
+        if (d.rule == rules.Rule.Z027) {
             try testing.expect(false);
         }
     }
@@ -12905,7 +12912,7 @@ test "Z027: allow type-level access" {
     linter.lint();
 
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z027) {
+        if (d.rule == rules.Rule.Z027) {
             try testing.expect(false);
         }
     }
@@ -12924,7 +12931,7 @@ test "Z027: no warning without semantic context" {
     defer linter.deinit();
     linter.lint();
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z027) {
+        if (d.rule == rules.Rule.Z027) {
             try testing.expect(false);
         }
     }
@@ -12964,7 +12971,7 @@ test "Z027: allow method with Self receiver" {
     linter.lint();
 
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z027) {
+        if (d.rule == rules.Rule.Z027) {
             try testing.expect(false);
         }
     }
@@ -13003,7 +13010,7 @@ test "Z027: allow method with named type receiver" {
     linter.lint();
 
     for (linter.diagnostics.items) |d| {
-        if (d.rule == Rule.Z027) {
+        if (d.rule == rules.Rule.Z027) {
             try testing.expect(false);
         }
     }
@@ -15486,4 +15493,21 @@ test "Z044: count bare type uses but not direct type-function calls" {
     defer calls.deinit();
     calls.lint();
     try testing.expectEqual(0, calls.diagnosticCount(.Z044));
+}
+
+test "Z044: ignore paths outside the std namespace" {
+    var linter: Linter = .init(testing.allocator,
+        \\const testingx = @import("testingx");
+        \\pub fn f(b: *testingx.B) void {
+        \\    _ = b;
+        \\    _ = testingx.B;
+        \\    _ = testingx.B;
+        \\    _ = testingx.B;
+        \\    _ = testingx.B;
+        \\    _ = testingx.B;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z044));
 }

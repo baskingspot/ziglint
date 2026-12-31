@@ -17,13 +17,10 @@ const builtin = @import("builtin");
 const version = @import("build_options").version;
 
 const protocol = @import("lsp");
-const offsets = protocol.offsets;
-const types = protocol.types;
 
 const Config = @import("Config.zig");
 const fixer = @import("fixer.zig");
 const Linter = @import("Linter.zig");
-const Fix = Linter.Fix;
 const ModuleGraph = @import("ModuleGraph.zig");
 const TypeResolver = @import("TypeResolver.zig");
 const zig_env = @import("zig_env.zig");
@@ -107,7 +104,7 @@ pub const Handler = struct {
     io: Io,
     transport: *protocol.Transport,
     documents: std.StringHashMapUnmanaged(*Document),
-    offset_encoding: offsets.Encoding,
+    offset_encoding: protocol.offsets.Encoding,
     zig_lib_path: ?[]const u8,
     root_path: ?[]const u8,
     environ_map: ?*const process.Environ.Map,
@@ -143,8 +140,8 @@ pub const Handler = struct {
     pub fn initialize(
         self: *Handler,
         _: Allocator,
-        params: types.InitializeParams,
-    ) types.InitializeResult {
+        params: protocol.types.InitializeParams,
+    ) protocol.types.InitializeResult {
         if (params.capabilities.general) |general| {
             if (general.positionEncodings) |encodings| {
                 for (encodings) |encoding| {
@@ -174,7 +171,7 @@ pub const Handler = struct {
             self.root_path = self.allocator.dupe(u8, root) catch null;
         }
 
-        const capabilities: types.ServerCapabilities = .{
+        const capabilities: protocol.types.ServerCapabilities = .{
             .positionEncoding = switch (self.offset_encoding) {
                 .@"utf-8" => .@"utf-8",
                 .@"utf-16" => .@"utf-16",
@@ -215,7 +212,7 @@ pub const Handler = struct {
     pub fn initialized(
         _: *Handler,
         _: Allocator,
-        _: types.InitializedParams,
+        _: protocol.types.InitializedParams,
     ) void {}
 
     pub fn shutdown(
@@ -241,7 +238,7 @@ pub const Handler = struct {
     pub fn @"textDocument/didOpen"(
         self: *Handler,
         arena: Allocator,
-        params: types.TextDocument.DidOpenParams,
+        params: protocol.types.TextDocument.DidOpenParams,
     ) !void {
         const item = params.textDocument;
         const path = try uriToPath(arena, item.uri) orelse "";
@@ -268,7 +265,7 @@ pub const Handler = struct {
     pub fn @"textDocument/didChange"(
         self: *Handler,
         arena: Allocator,
-        params: types.TextDocument.DidChangeParams,
+        params: protocol.types.TextDocument.DidChangeParams,
     ) !void {
         const document = self.documents.get(params.textDocument.uri) orelse return;
 
@@ -283,7 +280,7 @@ pub const Handler = struct {
                     try text.appendSlice(self.allocator, whole.text);
                 },
                 .text_document_content_change_partial => |partial| {
-                    const loc = offsets.rangeToLoc(
+                    const loc = protocol.offsets.rangeToLoc(
                         text.items,
                         partial.range,
                         self.offset_encoding,
@@ -306,7 +303,7 @@ pub const Handler = struct {
     pub fn @"textDocument/didClose"(
         self: *Handler,
         arena: Allocator,
-        params: types.TextDocument.DidCloseParams,
+        params: protocol.types.TextDocument.DidCloseParams,
     ) !void {
         const entry = self.documents.fetchRemove(params.textDocument.uri) orelse return;
         const document = entry.value;
@@ -315,7 +312,7 @@ pub const Handler = struct {
             self.io,
             self.allocator,
             "textDocument/publishDiagnostics",
-            types.publish_diagnostics.Params,
+            protocol.types.publish_diagnostics.Params,
             .{
                 .uri = document.uri,
                 .version = document.version,
@@ -331,12 +328,12 @@ pub const Handler = struct {
     pub fn @"textDocument/codeAction"(
         self: *Handler,
         arena: Allocator,
-        params: types.CodeAction.Params,
-    ) !?[]const types.CodeAction.Result {
+        params: protocol.types.CodeAction.Params,
+    ) !?[]const protocol.types.CodeAction.Result {
         const document = self.documents.get(params.textDocument.uri) orelse return null;
         if (!document.in_scope) return null;
 
-        var actions: std.ArrayList(types.CodeAction.Result) = .empty;
+        var actions: std.ArrayList(protocol.types.CodeAction.Result) = .empty;
 
         if (requestedKind(
             params.context.only,
@@ -382,7 +379,7 @@ pub const Handler = struct {
                 self.io,
                 self.allocator,
                 "textDocument/publishDiagnostics",
-                types.publish_diagnostics.Params,
+                protocol.types.publish_diagnostics.Params,
                 .{
                     .uri = document.uri,
                     .version = document.version,
@@ -403,7 +400,7 @@ pub const Handler = struct {
         defer linted.deinit();
         linted.linter.lint();
 
-        var diagnostics: std.ArrayList(types.Diagnostic) = .empty;
+        var diagnostics: std.ArrayList(protocol.types.Diagnostic) = .empty;
         for (linted.linter.diagnostics.items) |diagnostic| {
             if (!document.config.isRuleEnabled(diagnostic.rule)) continue;
             const code = diagnostic.rule.code();
@@ -433,7 +430,7 @@ pub const Handler = struct {
             self.io,
             self.allocator,
             "textDocument/publishDiagnostics",
-            types.publish_diagnostics.Params,
+            protocol.types.publish_diagnostics.Params,
             .{
                 .uri = document.uri,
                 .version = document.version,
@@ -447,7 +444,7 @@ pub const Handler = struct {
         self: *Handler,
         arena: Allocator,
         document: *Document,
-    ) !?types.WorkspaceEdit {
+    ) !?protocol.types.WorkspaceEdit {
         if (!document.config.isRuleEnabled(.Z039)) return null;
 
         var config: Config = .onlyRule(.Z039);
@@ -463,7 +460,7 @@ pub const Handler = struct {
         self: *Handler,
         arena: Allocator,
         document: *Document,
-    ) !?types.WorkspaceEdit {
+    ) !?protocol.types.WorkspaceEdit {
         var config = document.config;
         config.setRuleEnabled(.Z039, false);
 
@@ -501,8 +498,8 @@ pub const Handler = struct {
         self: *Handler,
         arena: Allocator,
         document: *Document,
-        requested_range: types.Range,
-        actions: *std.ArrayList(types.CodeAction.Result),
+        requested_range: protocol.types.Range,
+        actions: *std.ArrayList(protocol.types.CodeAction.Result),
     ) !void {
         var linted = lintDocument(
             arena,
@@ -547,12 +544,12 @@ pub const Handler = struct {
         arena: Allocator,
         document: *Document,
         text: []const u8,
-    ) !types.WorkspaceEdit {
-        const edits = try arena.alloc(types.TextEdit, 1);
+    ) !protocol.types.WorkspaceEdit {
+        const edits = try arena.alloc(protocol.types.TextEdit, 1);
         edits[0] = .{
             .range = .{
                 .start = .{ .line = 0, .character = 0 },
-                .end = offsets.indexToPosition(
+                .end = protocol.offsets.indexToPosition(
                     document.text,
                     document.text.len,
                     self.offset_encoding,
@@ -561,7 +558,7 @@ pub const Handler = struct {
             .newText = text,
         };
 
-        var changes: std.json.ArrayHashMap([]const types.TextEdit) = .{};
+        var changes: std.json.ArrayHashMap([]const protocol.types.TextEdit) = .{};
         try changes.map.put(arena, document.uri, edits);
         return .{ .changes = changes };
     }
@@ -694,13 +691,13 @@ fn diagnosticRange(
     text: []const u8,
     line: u32,
     column: u32,
-    encoding: offsets.Encoding,
-) types.Range {
+    encoding: protocol.offsets.Encoding,
+) protocol.types.Range {
     const bounds = lineBounds(text, line -| 1);
     const start_index = bounds.start + @min(@as(usize, column -| 1), bounds.end - bounds.start);
     return .{
-        .start = offsets.indexToPosition(text, start_index, encoding),
-        .end = offsets.indexToPosition(text, bounds.end, encoding),
+        .start = protocol.offsets.indexToPosition(text, start_index, encoding),
+        .end = protocol.offsets.indexToPosition(text, bounds.end, encoding),
     };
 }
 
@@ -721,14 +718,14 @@ fn lineBounds(text: []const u8, line: u32) struct { start: usize, end: usize } {
     return .{ .start = start, .end = end };
 }
 
-fn rangesOverlap(a: types.Range, b: types.Range) bool {
-    return offsets.orderPosition(a.start, b.end) != .gt and
-        offsets.orderPosition(b.start, a.end) != .gt;
+fn rangesOverlap(a: protocol.types.Range, b: protocol.types.Range) bool {
+    return protocol.offsets.orderPosition(a.start, b.end) != .gt and
+        protocol.offsets.orderPosition(b.start, a.end) != .gt;
 }
 
 fn allowsKind(
-    only: ?[]const types.CodeAction.Kind,
-    kind: types.CodeAction.Kind,
+    only: ?[]const protocol.types.CodeAction.Kind,
+    kind: protocol.types.CodeAction.Kind,
 ) bool {
     const requested = only orelse return true;
     for (requested) |candidate| {
@@ -748,10 +745,10 @@ fn allowsKind(
 /// editor request only this server's action when zls offers a generic one
 /// with the same name.
 fn requestedKind(
-    only: ?[]const types.CodeAction.Kind,
-    generic: types.CodeAction.Kind,
-    custom: types.CodeAction.Kind,
-) ?types.CodeAction.Kind {
+    only: ?[]const protocol.types.CodeAction.Kind,
+    generic: protocol.types.CodeAction.Kind,
+    custom: protocol.types.CodeAction.Kind,
+) ?protocol.types.CodeAction.Kind {
     const requested = only orelse return custom;
 
     var wants_generic = false;
@@ -769,12 +766,12 @@ fn requestedKind(
 fn applyDiagnosticFixes(
     allocator: Allocator,
     source: [:0]const u8,
-    fixes: []const Fix,
+    fixes: []const Linter.Fix,
 ) !?[:0]u8 {
     if (fixes.len == 0) return null;
 
-    const sorted = try allocator.dupe(Fix, fixes);
-    mem.sort(Fix, sorted, {}, fixLessThan);
+    const sorted = try allocator.dupe(Linter.Fix, fixes);
+    mem.sort(Linter.Fix, sorted, {}, fixLessThan);
 
     var result: std.ArrayList(u8) = .empty;
     var cursor: usize = 0;
@@ -803,7 +800,7 @@ fn applyDiagnosticFixes(
     return fixed;
 }
 
-fn fixLessThan(_: void, a: Fix, b: Fix) bool {
+fn fixLessThan(_: void, a: Linter.Fix, b: Linter.Fix) bool {
     if (a.start != b.start) return a.start < b.start;
     return a.end < b.end;
 }
@@ -867,10 +864,10 @@ test "diagnosticRange uses UTF-16 positions" {
 }
 
 test "requestedKind prefers the ziglint action" {
-    const custom: types.CodeAction.Kind = .{
+    const custom: protocol.types.CodeAction.Kind = .{
         .custom_value = "source.organizeImports.ziglint",
     };
-    const generic: types.CodeAction.Kind = .@"source.organizeImports";
+    const generic: protocol.types.CodeAction.Kind = .@"source.organizeImports";
     const selected = requestedKind(&.{custom}, generic, custom).?;
     try testing.expect(selected.eql(custom));
 }

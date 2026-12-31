@@ -16,7 +16,6 @@ const Ast = std.zig.Ast;
 
 const Config = @import("Config.zig");
 const Linter = @import("Linter.zig");
-const Fix = Linter.Fix;
 const ModuleGraph = @import("ModuleGraph.zig");
 const rules = @import("rules.zig");
 const TypeResolver = @import("TypeResolver.zig");
@@ -204,7 +203,7 @@ fn formatSource(allocator: Allocator, source: [:0]const u8) !?[:0]u8 {
 
 /// The fixes from one diagnostic, kept together so a rejected edit can be
 /// dropped without dropping the rest of the file's fixes.
-const Group = []const Fix;
+const Group = []const Linter.Fix;
 
 /// Caps the greedy fallback. A file with hundreds of conflicting edits is not
 /// worth one parse per edit; the pass is discarded instead.
@@ -257,7 +256,7 @@ fn collectGroups(
     defer allocator.free(write_at);
     @memset(write_at, 0);
 
-    const built = try allocator.alloc(?[]Fix, diagnostics.len);
+    const built = try allocator.alloc(?[]Linter.Fix, diagnostics.len);
     defer allocator.free(built);
     @memset(built, null);
 
@@ -266,7 +265,7 @@ fn collectGroups(
 
     for (kept.items) |entry| {
         if (built[entry.diag] == null) {
-            const slice = try allocator.alloc(Fix, counts[entry.diag]);
+            const slice = try allocator.alloc(Linter.Fix, counts[entry.diag]);
             built[entry.diag] = slice;
             try groups.append(allocator, slice);
         }
@@ -279,7 +278,7 @@ fn collectGroups(
 
 const TaggedFix = struct {
     diag: u32,
-    fix: Fix,
+    fix: Linter.Fix,
 };
 
 fn taggedLessThan(_: void, lhs: TaggedFix, rhs: TaggedFix) bool {
@@ -297,7 +296,7 @@ fn groupFixCount(groups: []const Group) usize {
 /// the combined result does not parse. Returns null when no combination of
 /// edits parses, which leaves the caller's source untouched.
 fn applyGroups(allocator: Allocator, source: [:0]const u8, groups: []const Group) !?[:0]u8 {
-    var all: std.ArrayList(Fix) = .empty;
+    var all: std.ArrayList(Linter.Fix) = .empty;
     defer all.deinit(allocator);
     for (groups) |group| try all.appendSlice(allocator, group);
 
@@ -356,7 +355,7 @@ fn parses(allocator: Allocator, source: [:0]const u8) !bool {
 /// Splices non-overlapping, sorted fixes into `source`. Offsets past the end
 /// of the source are clamped rather than trusted, so a stale fix cannot read
 /// out of bounds.
-fn applyFixes(allocator: Allocator, source: []const u8, fixes: []const Fix) ![:0]u8 {
+fn applyFixes(allocator: Allocator, source: []const u8, fixes: []const Linter.Fix) ![:0]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.ensureTotalCapacity(allocator, source.len);

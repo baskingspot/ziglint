@@ -12,18 +12,15 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 
 const cli = @import("cli");
-const Args = cli.Args;
 
 const FileConfig = @import("Config.zig");
 const explain = @import("explain.zig");
 const fixer = @import("fixer.zig");
 const Linter = @import("Linter.zig");
-const Diagnostic = Linter.Diagnostic;
 const lsp_server = @import("lsp.zig");
 const ModuleGraph = @import("ModuleGraph.zig");
 const rule_docs = @import("rule_docs.zig");
 const rules = @import("rules.zig");
-const Rule = rules.Rule;
 const Session = @import("Session.zig");
 const zig_env = @import("zig_env.zig");
 
@@ -42,8 +39,8 @@ pub const Config = struct {
     /// a buffer.
     json_writer: ?*Io.Writer = null,
     paths: []const []const u8 = &.{},
-    only_rules: []const Rule = &.{},
-    ignored_rules: []const Rule = &.{},
+    only_rules: []const rules.Rule = &.{},
+    ignored_rules: []const rules.Rule = &.{},
     file_config: FileConfig = .{},
     verbose: bool = false,
     /// Apply rule fixes in place before reporting. Files are only rewritten
@@ -57,7 +54,7 @@ pub const Config = struct {
     stdin: bool = false,
     /// With `fmt`, list files that would change; do not write.
     check: bool = false,
-    explain_rule: ?Rule = null,
+    explain_rule: ?rules.Rule = null,
     list_rules: bool = false,
     /// Environment for package module lookup. Set by `main`; null in tests.
     environ_map: ?*const process.Environ.Map = null,
@@ -77,7 +74,7 @@ pub fn main(init: process.Init) !u8 {
 
     // `initAllocator`, not `init`: this ships a Windows build, and the
     // allocation-free POSIX constructor does not compile there.
-    var args: Args = try .initAllocator(init.minimal.args, allocator);
+    var args: cli.Args = try .initAllocator(init.minimal.args, allocator);
     defer args.deinit();
 
     var config = parseArgs(allocator, &args, stderr) catch |err| switch (err) {
@@ -223,11 +220,11 @@ fn timerRead(io: Io, timer: Io.Clock.Timestamp) u64 {
     return @intCast(@max(elapsed_ns, 0));
 }
 
-fn parseArgs(allocator: Allocator, args: *Args, writer: *Io.Writer) !Config {
+fn parseArgs(allocator: Allocator, args: *cli.Args, writer: *Io.Writer) !Config {
     var config: Config = .{};
     var paths: std.ArrayList([]const u8) = .empty;
-    var only_rules: std.ArrayList(Rule) = .empty;
-    var ignored_rules: std.ArrayList(Rule) = .empty;
+    var only_rules: std.ArrayList(rules.Rule) = .empty;
+    var ignored_rules: std.ArrayList(rules.Rule) = .empty;
     var seen_fmt = false;
 
     while (args.next()) |tok| switch (tok) {
@@ -321,8 +318,8 @@ fn parseArgs(allocator: Allocator, args: *Args, writer: *Io.Writer) !Config {
     return config;
 }
 
-fn parseRuleCode(code: []const u8) ?Rule {
-    const info = @typeInfo(Rule).@"enum";
+fn parseRuleCode(code: []const u8) ?rules.Rule {
+    const info = @typeInfo(rules.Rule).@"enum";
     inline for (info.field_names, info.field_values) |name, value| {
         if (mem.eql(u8, code, name)) {
             return @fromBackingInt(value);
@@ -334,9 +331,9 @@ fn parseRuleCode(code: []const u8) ?Rule {
 fn applyOnlyRules(config: *Config) void {
     if (config.only_rules.len == 0) return;
 
-    const info = @typeInfo(Rule).@"enum";
+    const info = @typeInfo(rules.Rule).@"enum";
     inline for (info.field_values) |value| {
-        const rule: Rule = @fromBackingInt(value);
+        const rule: rules.Rule = @fromBackingInt(value);
         config.file_config.setRuleEnabled(rule, false);
     }
 
@@ -710,16 +707,16 @@ fn fixOne(
 }
 
 fn writeDiagnostics(
-    diagnostics: []Diagnostic,
+    diagnostics: []Linter.Diagnostic,
     config: *const Config,
     use_color: bool,
     project_root: ?[]const u8,
     writer: *Io.Writer,
 ) !usize {
-    mem.sort(Diagnostic, diagnostics, {}, diagnosticBefore);
+    mem.sort(Linter.Diagnostic, diagnostics, {}, diagnosticBefore);
 
     var count: usize = 0;
-    var rule_counts: std.AutoHashMap(Rule, usize) = .init(heap.page_allocator);
+    var rule_counts: std.AutoHashMap(rules.Rule, usize) = .init(heap.page_allocator);
     defer rule_counts.deinit();
 
     for (diagnostics) |diag| {
@@ -782,7 +779,7 @@ fn writeDiagnostics(
     return count;
 }
 
-fn diagnosticBefore(_: void, a: Diagnostic, b: Diagnostic) bool {
+fn diagnosticBefore(_: void, a: Linter.Diagnostic, b: Linter.Diagnostic) bool {
     if (a.line != b.line) return a.line < b.line;
     if (a.column != b.column) return a.column < b.column;
     const a_rule = @backingInt(a.rule);
@@ -795,7 +792,7 @@ fn diagnosticBefore(_: void, a: Diagnostic, b: Diagnostic) bool {
 /// column, and message.
 fn writeJsonFinding(
     writer: *Io.Writer,
-    diag: Diagnostic,
+    diag: Linter.Diagnostic,
     display_path: []const u8,
     message: []const u8,
 ) !void {
@@ -839,7 +836,7 @@ fn formatBuffer(
     io: Io,
     source: [:0]const u8,
     file_config: *const FileConfig,
-    ignored_rules: []const Rule,
+    ignored_rules: []const rules.Rule,
     sort_imports: bool,
 ) ![]u8 {
     var input: []const u8 = source;
@@ -1120,7 +1117,7 @@ fn runZigFmt(allocator: Allocator, io: Io, input: []const u8, zon: bool) ![]u8 {
 test "fmt --stdin parses" {
     var buf: [256]u8 = undefined;
     var writer: Io.Writer = .fixed(&buf);
-    var args: Args = .fromSlice(&.{ "fmt", "--stdin" });
+    var args: cli.Args = .fromSlice(&.{ "fmt", "--stdin" });
     const config = try parseArgs(testing.allocator, &args, &writer);
 
     try testing.expect(config.format);
@@ -1131,7 +1128,7 @@ test "fmt --stdin parses" {
 test "fmt keeps a path after the command" {
     var buf: [256]u8 = undefined;
     var writer: Io.Writer = .fixed(&buf);
-    var args: Args = .fromSlice(&.{ "fmt", "src" });
+    var args: cli.Args = .fromSlice(&.{ "fmt", "src" });
     var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const config = try parseArgs(arena_state.allocator(), &args, &writer);
@@ -1317,7 +1314,7 @@ test "formatBuffer respects an ignored Z039" {
 test "fmt --check parses" {
     var buf: [256]u8 = undefined;
     var writer: Io.Writer = .fixed(&buf);
-    var args: Args = .fromSlice(&.{ "fmt", "--check" });
+    var args: cli.Args = .fromSlice(&.{ "fmt", "--check" });
     const config = try parseArgs(testing.allocator, &args, &writer);
 
     try testing.expect(config.format);
@@ -1659,10 +1656,10 @@ test "parseLibDirFromZigEnv: missing field" {
 test "--explain parses a rule code" {
     var buf: [256]u8 = undefined;
     var writer: Io.Writer = .fixed(&buf);
-    var args: Args = .fromSlice(&.{ "--explain", "Z024" });
+    var args: cli.Args = .fromSlice(&.{ "--explain", "Z024" });
     const config = try parseArgs(testing.allocator, &args, &writer);
 
-    try testing.expectEqual(Rule.Z024, config.explain_rule.?);
+    try testing.expectEqual(rules.Rule.Z024, config.explain_rule.?);
     try testing.expect(!config.list_rules);
 }
 
@@ -1673,7 +1670,7 @@ test "--explain without a code is an argument error" {
     try testing.expectError(
         error.InvalidArgs,
         blk: {
-            var args: Args = .fromSlice(&.{"--explain"});
+            var args: cli.Args = .fromSlice(&.{"--explain"});
             break :blk parseArgs(testing.allocator, &args, &writer);
         },
     );
@@ -1686,7 +1683,7 @@ test "--explain rejects an unknown rule code" {
     try testing.expectError(
         error.InvalidArgs,
         blk: {
-            var args: Args = .fromSlice(&.{ "--explain", "Z999" });
+            var args: cli.Args = .fromSlice(&.{ "--explain", "Z999" });
             break :blk parseArgs(testing.allocator, &args, &writer);
         },
     );
@@ -1695,7 +1692,7 @@ test "--explain rejects an unknown rule code" {
 test "--list-rules sets the flag" {
     var buf: [256]u8 = undefined;
     var writer: Io.Writer = .fixed(&buf);
-    var args: Args = .fromSlice(&.{"--list-rules"});
+    var args: cli.Args = .fromSlice(&.{"--list-rules"});
     const config = try parseArgs(testing.allocator, &args, &writer);
 
     try testing.expect(config.list_rules);
@@ -1732,7 +1729,7 @@ test "--format=json parses an inline value" {
     defer arena_state.deinit();
     var buf: [256]u8 = undefined;
     var writer: Io.Writer = .fixed(&buf);
-    var args: Args = .fromSlice(&.{ "--format=json", "src" });
+    var args: cli.Args = .fromSlice(&.{ "--format=json", "src" });
     const config = try parseArgs(arena_state.allocator(), &args, &writer);
 
     try testing.expectEqual(OutputFormat.json, config.output_format);
@@ -1743,7 +1740,7 @@ test "--format=json parses an inline value" {
 test "--format accepts text and rejects other values" {
     var buf: [256]u8 = undefined;
     var writer: Io.Writer = .fixed(&buf);
-    var args: Args = .fromSlice(&.{ "--format", "text" });
+    var args: cli.Args = .fromSlice(&.{ "--format", "text" });
     const config = try parseArgs(testing.allocator, &args, &writer);
     try testing.expectEqual(OutputFormat.text, config.output_format);
 
@@ -1752,7 +1749,7 @@ test "--format accepts text and rejects other values" {
     try testing.expectError(
         error.InvalidArgs,
         blk: {
-            var bad_args: Args = .fromSlice(&.{"--format=xml"});
+            var bad_args: cli.Args = .fromSlice(&.{"--format=xml"});
             break :blk parseArgs(testing.allocator, &bad_args, &bad_writer);
         },
     );
@@ -1765,14 +1762,14 @@ test "--format without a value is an argument error" {
     try testing.expectError(
         error.InvalidArgs,
         blk: {
-            var args: Args = .fromSlice(&.{"--format"});
+            var args: cli.Args = .fromSlice(&.{"--format"});
             break :blk parseArgs(testing.allocator, &args, &writer);
         },
     );
 }
 
 test "writeDiagnostics JSON writes one object per finding in line order" {
-    var diagnostics = [_]Diagnostic{
+    var diagnostics = [_]Linter.Diagnostic{
         .{ .path = "src/a.zig", .line = 5, .column = 4, .rule = .Z001, .context = "BadName" },
         .{ .path = "src/a.zig", .line = 2, .column = 1, .rule = .Z039, .context = "" },
     };
@@ -1795,7 +1792,7 @@ test "writeDiagnostics JSON writes one object per finding in line order" {
 }
 
 test "writeDiagnostics JSON writes nothing when there are no findings" {
-    var none: [0]Diagnostic = .{};
+    var none: [0]Linter.Diagnostic = .{};
     var out_buf: [256]u8 = undefined;
     var out: Io.Writer = .fixed(&out_buf);
     var err_buf: [256]u8 = undefined;
@@ -1808,7 +1805,7 @@ test "writeDiagnostics JSON writes nothing when there are no findings" {
 }
 
 test "writeDiagnostics JSON honors only, ignore, and config filters" {
-    var diagnostics = [_]Diagnostic{
+    var diagnostics = [_]Linter.Diagnostic{
         .{ .path = "a.zig", .line = 1, .column = 1, .rule = .Z001, .context = "BadName" },
         .{ .path = "a.zig", .line = 2, .column = 1, .rule = .Z039, .context = "" },
     };
@@ -1850,7 +1847,7 @@ test "writeDiagnostics JSON honors only, ignore, and config filters" {
 test "writeJsonFinding escapes strings" {
     var out_buf: [512]u8 = undefined;
     var out: Io.Writer = .fixed(&out_buf);
-    const diag: Diagnostic = .{
+    const diag: Linter.Diagnostic = .{
         .path = "a.zig",
         .line = 1,
         .column = 2,

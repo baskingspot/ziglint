@@ -18,10 +18,11 @@ Changes a user of ziglint notices, newest first, in the
 
 ### Added
 
-- Z044 prefers a one-level namespace alias for an import path when repeated
+- Z044 prefers a one-level namespace alias for a repeated `std` path when
   uses pay for the declaration. It counts token and node savings for paths
   such as `std.mem` and suggests `const mem = std.mem;` at five uses; it never
-  suggests deeper aliases such as `std.mem.eql`. The rule is on by default.
+  suggests deeper aliases such as `std.mem.eql` or paths from other imports.
+  The rule is on by default.
 - Z042 is an opt-in rule that requires `Allocator` parameters and struct
   fields to be named by contract: `gpa` for general-purpose or individual
   frees, or `arena` for arena-backed lifetimes. It flags the generic names

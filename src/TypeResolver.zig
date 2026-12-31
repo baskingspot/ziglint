@@ -17,7 +17,6 @@ const Zir = std.zig.Zir;
 const stdx = @import("stdx");
 
 const ModuleGraph = @import("ModuleGraph.zig");
-const DeclIndex = ModuleGraph.DeclIndex;
 const token_text = @import("token_text.zig");
 const tokenIs = token_text.is;
 const tokenText = token_text.text;
@@ -79,7 +78,7 @@ method_cache: MethodCache,
 optimize_std_supported: ?bool = null,
 /// One-entry cache for the declaration index of the tree in use.
 last_decl_tree: ?*const Ast,
-last_decl_index: ?*const DeclIndex,
+last_decl_index: ?*const ModuleGraph.DeclIndex,
 /// Guards `resolveLocalAlias` against a self-referential decl chain.
 local_alias_depth: u8,
 /// Call stack of nodes being resolved, used to stop declaration cycles.
@@ -303,7 +302,7 @@ pub const FieldAccessInfo = struct {
     decl: ?MethodDef = null,
 };
 
-const RootDecl = DeclIndex.RootDecl;
+const RootDecl = ModuleGraph.DeclIndex.RootDecl;
 
 /// Looks up a root declaration through the module's cached name index.
 /// Falls back to a linear scan when the tree does not belong to the graph.
@@ -335,7 +334,7 @@ fn findRootDecl(self: *TypeResolver, tree: *const Ast, name: []const u8) ?RootDe
     return null;
 }
 
-fn declIndexForTree(self: *TypeResolver, tree: *const Ast) ?*const DeclIndex {
+fn declIndexForTree(self: *TypeResolver, tree: *const Ast) ?*const ModuleGraph.DeclIndex {
     if (self.last_decl_tree == tree) return self.last_decl_index;
     const idx = self.graph.declIndexForTree(tree);
     self.last_decl_tree = tree;
@@ -1211,7 +1210,7 @@ fn resolveLocalAlias(
     const target_token = tree.nodeMainToken(target_node);
     var scope_first: Ast.TokenIndex = 0;
     var scope_last: Ast.TokenIndex = std.math.maxInt(Ast.TokenIndex);
-    const index: ?*const DeclIndex = self.declIndexForTree(tree);
+    const index: ?*const ModuleGraph.DeclIndex = self.declIndexForTree(tree);
     if (index) |idx| {
         if (idx.enclosingRootScope(target_token)) |scope| {
             scope_first = scope.first;
@@ -1230,7 +1229,7 @@ fn resolveLocalAlias(
     }
 
     var found: ?TypeInfo = null;
-    const candidates: []const DeclIndex.Decl = if (index) |idx|
+    const candidates: []const ModuleGraph.DeclIndex.Decl = if (index) |idx|
         idx.varsNamed(name)
     else
         &.{};
