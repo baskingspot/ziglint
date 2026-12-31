@@ -9,12 +9,14 @@
 const std = @import("std");
 const print = std.debug.print;
 const Io = std.Io;
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const testing = std.testing;
 const Ast = std.zig.Ast;
 
 const Config = @import("Config.zig");
 const Linter = @import("Linter.zig");
+const Fix = Linter.Fix;
 const ModuleGraph = @import("ModuleGraph.zig");
 const rules = @import("rules.zig");
 const TypeResolver = @import("TypeResolver.zig");
@@ -110,7 +112,7 @@ pub fn fixSource(
 
     // Every fix inserts `\n`, and the renderer rewrites CRLF as LF, so a fix
     // pass would convert the whole file's line endings. Skip instead.
-    if (std.mem.find(u8, source, "\r\n") != null) return null;
+    if (mem.find(u8, source, "\r\n") != null) return null;
 
     var current: [:0]const u8 = source;
     while (stats.passes < max_passes) {
@@ -158,7 +160,7 @@ pub fn fixSource(
         if (groups.len == 0) break;
 
         const next = try applyGroups(arena, current, groups) orelse break;
-        if (std.mem.eql(u8, next, current)) break;
+        if (mem.eql(u8, next, current)) break;
 
         // Render before the next pass. Inserted newlines have no indentation,
         // so measuring the raw intermediate text would under-count line
@@ -172,7 +174,7 @@ pub fn fixSource(
     // file it did not otherwise touch; that would let its bundled formatter
     // version fight whatever `zig fmt` the project runs.
     if (stats.fixes_applied == 0) return null;
-    if (std.mem.eql(u8, current, source)) return null;
+    if (mem.eql(u8, current, source)) return null;
     const owned = try allocator.dupeSentinel(u8, current, 0);
     return owned;
 }
@@ -195,14 +197,14 @@ fn formatSource(allocator: Allocator, source: [:0]const u8) !?[:0]u8 {
     var aw: Io.Writer.Allocating = .init(allocator);
     defer aw.deinit();
     tree.render(allocator, &aw.writer, .{}) catch return null;
-    if (std.mem.eql(u8, aw.written(), source)) return null;
+    if (mem.eql(u8, aw.written(), source)) return null;
     const owned = try aw.toOwnedSliceSentinel(0);
     return owned;
 }
 
 /// The fixes from one diagnostic, kept together so a rejected edit can be
 /// dropped without dropping the rest of the file's fixes.
-const Group = []const Linter.Fix;
+const Group = []const Fix;
 
 /// Caps the greedy fallback. A file with hundreds of conflicting edits is not
 /// worth one parse per edit; the pass is discarded instead.
@@ -232,7 +234,7 @@ fn collectGroups(
     }
     if (tagged.items.len == 0) return &.{};
 
-    std.mem.sort(TaggedFix, tagged.items, {}, taggedLessThan);
+    mem.sort(TaggedFix, tagged.items, {}, taggedLessThan);
 
     // Kept edits must stay ordered, so the overlap check runs over the sorted
     // list. Insertions are zero-width, so a run of them at one offset is fine.
@@ -255,7 +257,7 @@ fn collectGroups(
     defer allocator.free(write_at);
     @memset(write_at, 0);
 
-    const built = try allocator.alloc(?[]Linter.Fix, diagnostics.len);
+    const built = try allocator.alloc(?[]Fix, diagnostics.len);
     defer allocator.free(built);
     @memset(built, null);
 
@@ -264,7 +266,7 @@ fn collectGroups(
 
     for (kept.items) |entry| {
         if (built[entry.diag] == null) {
-            const slice = try allocator.alloc(Linter.Fix, counts[entry.diag]);
+            const slice = try allocator.alloc(Fix, counts[entry.diag]);
             built[entry.diag] = slice;
             try groups.append(allocator, slice);
         }
@@ -277,7 +279,7 @@ fn collectGroups(
 
 const TaggedFix = struct {
     diag: u32,
-    fix: Linter.Fix,
+    fix: Fix,
 };
 
 fn taggedLessThan(_: void, lhs: TaggedFix, rhs: TaggedFix) bool {
@@ -295,7 +297,7 @@ fn groupFixCount(groups: []const Group) usize {
 /// the combined result does not parse. Returns null when no combination of
 /// edits parses, which leaves the caller's source untouched.
 fn applyGroups(allocator: Allocator, source: [:0]const u8, groups: []const Group) !?[:0]u8 {
-    var all: std.ArrayList(Linter.Fix) = .empty;
+    var all: std.ArrayList(Fix) = .empty;
     defer all.deinit(allocator);
     for (groups) |group| try all.appendSlice(allocator, group);
 
@@ -316,7 +318,7 @@ fn applyGroups(allocator: Allocator, source: [:0]const u8, groups: []const Group
     while (i > 0) {
         i -= 1;
         const candidate = try applyFixes(allocator, current, groups[i]);
-        if (std.mem.eql(u8, candidate, current)) {
+        if (mem.eql(u8, candidate, current)) {
             allocator.free(candidate);
             continue;
         }
@@ -354,7 +356,7 @@ fn parses(allocator: Allocator, source: [:0]const u8) !bool {
 /// Splices non-overlapping, sorted fixes into `source`. Offsets past the end
 /// of the source are clamped rather than trusted, so a stale fix cannot read
 /// out of bounds.
-fn applyFixes(allocator: Allocator, source: []const u8, fixes: []const Linter.Fix) ![:0]u8 {
+fn applyFixes(allocator: Allocator, source: []const u8, fixes: []const Fix) ![:0]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.ensureTotalCapacity(allocator, source.len);
@@ -637,8 +639,8 @@ test "fixSource: a switch prong line is left alone" {
     defer testing.allocator.free(fixed);
 
     // The prong body still wraps; the case list stays on one line.
-    try testing.expect(std.mem.find(u8, fixed, "3, 4 =>") != null);
-    try testing.expect(std.mem.find(u8, fixed, "fetchRemove") != null);
+    try testing.expect(mem.find(u8, fixed, "3, 4 =>") != null);
+    try testing.expect(mem.find(u8, fixed, "fetchRemove") != null);
     var tree = try parseTree(testing.allocator, fixed) orelse return error.TestUnexpectedResult;
     tree.deinit(testing.allocator);
 }
@@ -680,12 +682,12 @@ test "fixSource: fixes outside an ignored block still apply" {
     const fixed = (try fixSource(testing.allocator, source, filter, &stats)).?;
     defer testing.allocator.free(fixed);
 
-    try testing.expect(std.mem.find(
+    try testing.expect(mem.find(
         u8,
         fixed,
         "const kept = some_function(parameter_one, parameter_two);",
     ) != null);
-    try testing.expect(std.mem.find(u8, fixed, "other_function(\n") != null);
+    try testing.expect(mem.find(u8, fixed, "other_function(\n") != null);
 }
 
 test "fixSource: deletes an unused import" {
@@ -777,8 +779,8 @@ test "fixSource: print with a literal rewrites to writeAll" {
     const fixed = (try fixSource(testing.allocator, source, filter, &stats)).?;
     defer testing.allocator.free(fixed);
 
-    try testing.expect(std.mem.find(u8, fixed, "writer.writeAll(\"hello\\n\");") != null);
-    try testing.expect(std.mem.find(u8, fixed, ".{}") == null);
+    try testing.expect(mem.find(u8, fixed, "writer.writeAll(\"hello\\n\");") != null);
+    try testing.expect(mem.find(u8, fixed, ".{}") == null);
 }
 
 test "fixSource: a multi-line print collapses to one writeAll call" {
@@ -799,7 +801,7 @@ test "fixSource: a multi-line print collapses to one writeAll call" {
     const fixed = (try fixSource(testing.allocator, source, filter, &stats)).?;
     defer testing.allocator.free(fixed);
 
-    try testing.expect(std.mem.find(u8, fixed, "try writer.writeAll(\"hello\");") != null);
+    try testing.expect(mem.find(u8, fixed, "try writer.writeAll(\"hello\");") != null);
 }
 
 test "fixSource: print with placeholders is untouched" {
@@ -832,7 +834,7 @@ test "fixSource: catch returning the payload becomes try" {
     const fixed = (try fixSource(testing.allocator, source, filter, &stats)).?;
     defer testing.allocator.free(fixed);
 
-    try testing.expect(std.mem.find(u8, fixed, "const x = try work();") != null);
+    try testing.expect(mem.find(u8, fixed, "const x = try work();") != null);
 }
 
 test "fixSource: catch switch returning each error becomes try" {
@@ -855,7 +857,7 @@ test "fixSource: catch switch returning each error becomes try" {
     const fixed = (try fixSource(testing.allocator, source, filter, &stats)).?;
     defer testing.allocator.free(fixed);
 
-    try testing.expect(std.mem.find(u8, fixed, "const x = try work();") != null);
+    try testing.expect(mem.find(u8, fixed, "const x = try work();") != null);
 }
 
 test "fixSource: catch return switch returning each error becomes try" {
@@ -878,7 +880,7 @@ test "fixSource: catch return switch returning each error becomes try" {
     const fixed = (try fixSource(testing.allocator, source, filter, &stats)).?;
     defer testing.allocator.free(fixed);
 
-    try testing.expect(std.mem.find(u8, fixed, "const x = try work();") != null);
+    try testing.expect(mem.find(u8, fixed, "const x = try work();") != null);
 }
 
 test "fixSource: catch in return position is left for the user" {
@@ -942,7 +944,7 @@ test "fixSource: drops a redundant @as in a return" {
     const filter: Filter = .{ .config = &config };
     const fixed = (try fixSource(testing.allocator, source, filter, &stats)).?;
     defer testing.allocator.free(fixed);
-    try testing.expect(std.mem.find(u8, fixed, "return 42;") != null);
+    try testing.expect(mem.find(u8, fixed, "return 42;") != null);
 }
 
 test "fixSource: drops a redundant @as in a call argument" {
@@ -960,7 +962,7 @@ test "fixSource: drops a redundant @as in a call argument" {
     const filter: Filter = .{ .config = &config };
     const fixed = (try fixSource(testing.allocator, source, filter, &stats)).?;
     defer testing.allocator.free(fixed);
-    try testing.expect(std.mem.find(u8, fixed, "take(7);") != null);
+    try testing.expect(mem.find(u8, fixed, "take(7);") != null);
 }
 
 test "fixSource: leaves a multi-line @as alone" {
@@ -1238,5 +1240,5 @@ test "fixSource: catch block returning the payload becomes try" {
     const fixed = (try fixWith(config, source)).?;
     defer testing.allocator.free(fixed);
 
-    try testing.expect(std.mem.find(u8, fixed, "const x = try work();") != null);
+    try testing.expect(mem.find(u8, fixed, "const x = try work();") != null);
 }

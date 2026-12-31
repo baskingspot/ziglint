@@ -5,11 +5,13 @@
 
 const std = @import("std");
 const Io = std.Io;
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const testing = std.testing;
-const Ast = std.zig.Ast;
-const AstGen = std.zig.AstGen;
-const Zir = std.zig.Zir;
+const zig = std.zig;
+const Ast = zig.Ast;
+const AstGen = zig.AstGen;
+const Zir = zig.Zir;
 
 const token_text = @import("token_text.zig");
 
@@ -95,7 +97,7 @@ pub const DeclIndex = struct {
         }
 
         pub fn eql(_: MemberKeyContext, a: MemberKey, b: MemberKey) bool {
-            return a.container == b.container and std.mem.eql(u8, a.name, b.name);
+            return a.container == b.container and mem.eql(u8, a.name, b.name);
         }
     };
 
@@ -137,7 +139,7 @@ pub const DeclIndex = struct {
             }
         }
 
-        std.mem.sort(NamedVar, named.items, {}, namedVarLessThan);
+        mem.sort(NamedVar, named.items, {}, namedVarLessThan);
         var named_vars: std.ArrayList(Decl) = .empty;
         errdefer named_vars.deinit(allocator);
         try named_vars.ensureTotalCapacity(allocator, named.items.len);
@@ -147,7 +149,7 @@ pub const DeclIndex = struct {
         while (i < named.items.len) {
             const name = named.items[i].name;
             const start = named_vars.items.len;
-            while (i < named.items.len and std.mem.eql(u8, named.items[i].name, name)) : (i += 1) {
+            while (i < named.items.len and mem.eql(u8, named.items[i].name, name)) : (i += 1) {
                 named_vars.appendAssumeCapacity(named.items[i].decl);
             }
             try vars_by_name.put(allocator, name, .{
@@ -165,7 +167,7 @@ pub const DeclIndex = struct {
                 .last = tree.lastToken(decl),
             });
         }
-        std.mem.sort(Decl, root_scopes.items, {}, declFirstLessThan);
+        mem.sort(Decl, root_scopes.items, {}, declFirstLessThan);
 
         var members: std.HashMapUnmanaged(MemberKey, RootDecl, MemberKeyContext, 80) = .empty;
         errdefer members.deinit(allocator);
@@ -294,7 +296,7 @@ pub const DeclIndex = struct {
 };
 
 fn namedVarLessThan(_: void, lhs: DeclIndex.NamedVar, rhs: DeclIndex.NamedVar) bool {
-    const order = std.mem.order(u8, lhs.name, rhs.name);
+    const order = mem.order(u8, lhs.name, rhs.name);
     if (order != .eq) return order == .lt;
     return lhs.decl.first < rhs.decl.first;
 }
@@ -399,7 +401,7 @@ pub fn setModuleSource(
 ) !void {
     const canonical = try self.canonicalPath(module_path);
     const mod = self.modules.get(canonical) orelse return error.UnknownModule;
-    if (std.mem.eql(u8, mod.source, source)) return;
+    if (mem.eql(u8, mod.source, source)) return;
 
     const owned = try self.allocator.dupeSentinel(u8, source, 0);
     errdefer self.allocator.free(owned);
@@ -439,7 +441,7 @@ fn addModule(self: *ModuleGraph, path: []const u8) !void {
     };
 
     const tree = Ast.parse(self.allocator, source, .{
-        .mode = if (std.mem.endsWith(u8, path, ".zon")) .zon else .zig,
+        .mode = if (mem.endsWith(u8, path, ".zon")) .zon else .zig,
     }) catch {
         self.allocator.free(source);
         return;
@@ -618,14 +620,14 @@ pub fn resolveImportPath(
     module_path: []const u8,
 ) !?[]const u8 {
     // Handle "std" import - add it to the graph but don't recurse into its imports
-    if (std.mem.eql(u8, import_str, "std")) {
+    if (mem.eql(u8, import_str, "std")) {
         const lib_path = self.zig_lib_path orelse return null;
         const path = try Io.Dir.path.join(self.allocator, &.{ lib_path, "std", "std.zig" });
         return path;
     }
 
     // Handle builtin (skip it)
-    if (std.mem.eql(u8, import_str, "builtin")) {
+    if (mem.eql(u8, import_str, "builtin")) {
         return null;
     }
 
@@ -634,12 +636,12 @@ pub fn resolveImportPath(
     // would trigger loading 308 modules, taking ~900ms for AST parsing alone).
     // This optimization loads only the root std.zig (2 modules total instead of 308).
     const lib_path = self.zig_lib_path orelse "";
-    if (lib_path.len > 0 and std.mem.startsWith(u8, module_path, lib_path)) {
+    if (lib_path.len > 0 and mem.startsWith(u8, module_path, lib_path)) {
         return null;
     }
 
     // Handle relative .zig imports
-    if (std.mem.endsWith(u8, import_str, ".zig")) {
+    if (mem.endsWith(u8, import_str, ".zig")) {
         const module_dir = Io.Dir.path.dirname(module_path) orelse ".";
         const path = try Io.Dir.path.join(self.allocator, &.{ module_dir, import_str });
         return path;
@@ -650,7 +652,7 @@ pub fn resolveImportPath(
 }
 
 const Tok = struct {
-    tag: std.zig.Token.Tag,
+    tag: zig.Token.Tag,
     text: []const u8,
 };
 
@@ -662,7 +664,7 @@ fn tokenString(tok: Tok) ?[]const u8 {
 fn tokenizeAll(self: *ModuleGraph, source: [:0]const u8) ![]Tok {
     var tokens: std.ArrayList(Tok) = .empty;
     errdefer tokens.deinit(self.allocator);
-    var tokenizer: std.zig.Tokenizer = .init(source);
+    var tokenizer: zig.Tokenizer = .init(source);
     while (true) {
         const token = tokenizer.next();
         if (token.tag == .eof) break;
@@ -696,7 +698,7 @@ fn findProjectRoot(self: *ModuleGraph, module_path: []const u8) !?[]u8 {
         } else |_| {}
 
         const parent = Io.Dir.path.dirname(current) orelse break;
-        if (parent.len == 0 or std.mem.eql(u8, parent, current)) break;
+        if (parent.len == 0 or mem.eql(u8, parent, current)) break;
         current = parent;
     }
     return null;
@@ -751,7 +753,7 @@ fn addBuildModules(self: *ModuleGraph, root: []const u8, map: *ProjectMap) !void
     var i: usize = 0;
     while (i + 3 < tokens.len) : (i += 1) {
         if (tokens[i].tag != .identifier or
-            !std.mem.eql(u8, tokens[i].text, "addModule")) continue;
+            !mem.eql(u8, tokens[i].text, "addModule")) continue;
         if (tokens[i + 1].tag != .l_paren) continue;
         const module_name = tokenString(tokens[i + 2]) orelse continue;
 
@@ -768,7 +770,7 @@ fn addBuildModules(self: *ModuleGraph, root: []const u8, map: *ProjectMap) !void
                 if (depth == 0) break;
             }
             if (token.tag == .identifier and
-                std.mem.eql(u8, token.text, "root_source_file"))
+                mem.eql(u8, token.text, "root_source_file"))
             {
                 wants_root = true;
             } else if (wants_root) {
@@ -821,7 +823,7 @@ fn addDependencyModules(self: *ModuleGraph, root: []const u8, map: *ProjectMap) 
     while (i + 4 < tokens.len) : (i += 1) {
         const starts_deps = tokens[i].tag == .period and
             tokens[i + 1].tag == .identifier and
-            std.mem.eql(u8, tokens[i + 1].text, "dependencies") and
+            mem.eql(u8, tokens[i + 1].text, "dependencies") and
             tokens[i + 2].tag == .equal and
             tokens[i + 3].tag == .period and
             tokens[i + 4].tag == .l_brace;
@@ -856,9 +858,9 @@ fn addDependencyModules(self: *ModuleGraph, root: []const u8, map: *ProjectMap) 
                     tokens[i + 1].tag == .identifier and
                     tokens[i + 2].tag == .equal)
                 {
-                    if (std.mem.eql(u8, tokens[i + 1].text, "hash")) {
+                    if (mem.eql(u8, tokens[i + 1].text, "hash")) {
                         hash = tokenString(tokens[i + 3]);
-                    } else if (std.mem.eql(u8, tokens[i + 1].text, "path")) {
+                    } else if (mem.eql(u8, tokens[i + 1].text, "path")) {
                         local_path = tokenString(tokens[i + 3]);
                     }
                 }

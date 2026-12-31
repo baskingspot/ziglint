@@ -1,6 +1,7 @@
 const std = @import("std");
+const Build = std.Build;
 
-pub fn build(b: *std.Build) void {
+pub fn build(b: *Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
@@ -72,7 +73,7 @@ pub fn build(b: *std.Build) void {
     });
     test_mod.addOptions("build_options", options);
     const testingx_dep = b.dependencyLazy("testingx", .{ .target = target }) catch null;
-    const runner: ?std.Build.Step.Compile.TestRunner = if (testingx_dep) |dep|
+    const runner: ?Build.Step.Compile.TestRunner = if (testingx_dep) |dep|
         .{ .path = dep.path("src/runner.zig"), .mode = .simple }
     else
         null;
@@ -126,14 +127,14 @@ pub fn build(b: *std.Build) void {
 /// b.step("lint", "Run ziglint").dependOn(lint_step);
 /// ```
 pub fn addLint(
-    b: *std.Build,
+    b: *Build,
     ziglint_dep: anytype,
-    paths: []const std.Build.LazyPath,
-) *std.Build.Step {
+    paths: []const Build.LazyPath,
+) *Build.Step {
     const exe = switch (@TypeOf(ziglint_dep)) {
-        *std.Build.Step.Compile => ziglint_dep,
-        *std.Build.Dependency => ziglint_dep.artifact("ziglint"),
-        *const std.Build.Dependency => ziglint_dep.artifact("ziglint"),
+        *Build.Step.Compile => ziglint_dep,
+        *Build.Dependency => ziglint_dep.artifact("ziglint"),
+        *const Build.Dependency => ziglint_dep.artifact("ziglint"),
         else => @compileError("expected *Compile or *Dependency"),
     };
 
@@ -146,7 +147,7 @@ pub fn addLint(
     return &run.step;
 }
 
-fn addPathInputs(b: *std.Build, run: *std.Build.Step.Run, lazy_path: std.Build.LazyPath) void {
+fn addPathInputs(b: *Build, run: *Build.Step.Run, lazy_path: Build.LazyPath) void {
     // Only handle src_path (from b.path()) - other variants may not be resolved yet
     const src = switch (lazy_path) {
         .src_path => |src| src,
@@ -174,7 +175,7 @@ fn addPathInputs(b: *std.Build, run: *std.Build.Step.Run, lazy_path: std.Build.L
     }
 }
 
-fn getVersion(b: *std.Build) []const u8 {
+fn getVersion(b: *Build) []const u8 {
     // A Nix build has no `.git`, so the package passes the version it read
     // from build.zig.zon. Everything else asks git for the described tag.
     if (b.option(

@@ -7,11 +7,13 @@
 const std = @import("std");
 const print = std.debug.print;
 const Io = std.Io;
+const mem = std.mem;
 const testing = std.testing;
 
 const FileConfig = @import("Config.zig");
 const rule_docs = @import("rule_docs.zig");
 const rules = @import("rules.zig");
+const Rule = rules.Rule;
 
 const yellow = "\x1b[33m";
 const dim = "\x1b[2m";
@@ -23,9 +25,9 @@ pub fn printIndex(writer: *Io.Writer, use_color: bool) !void {
     const d = if (use_color) dim else "";
     const r = if (use_color) reset else "";
 
-    const info = @typeInfo(rules.Rule).@"enum";
+    const info = @typeInfo(Rule).@"enum";
     inline for (info.field_names, info.field_values) |name, value| {
-        const rule: rules.Rule = @fromBackingInt(value);
+        const rule: Rule = @fromBackingInt(value);
         const meta = rule_docs.parseFrontmatter(rule_docs.get(name));
         try writer.print("{s}{s}{s}  {s}", .{ y, name, r, meta.title });
         if (!rule.defaultEnabled()) {
@@ -38,7 +40,7 @@ pub fn printIndex(writer: *Io.Writer, use_color: bool) !void {
 /// Full documentation for one rule, with the effective configuration first.
 pub fn printRule(
     writer: *Io.Writer,
-    rule: rules.Rule,
+    rule: Rule,
     config: *const FileConfig,
     use_color: bool,
 ) !void {
@@ -58,7 +60,7 @@ pub fn printRule(
 
 fn writeStatus(
     writer: *Io.Writer,
-    rule: rules.Rule,
+    rule: Rule,
     config: *const FileConfig,
     d: []const u8,
     r: []const u8,
@@ -77,12 +79,12 @@ fn writeStatus(
 /// overrides prints nothing, so the header stays out of the way.
 fn writeConfigOverrides(
     writer: *Io.Writer,
-    rule: rules.Rule,
+    rule: Rule,
     config: *const FileConfig,
     d: []const u8,
     r: []const u8,
 ) !void {
-    const rules_info = @typeInfo(rules.Rule).@"enum";
+    const rules_info = @typeInfo(Rule).@"enum";
     inline for (rules_info.field_names, rules_info.field_values) |name, value| {
         if (value == @backingInt(rule)) {
             const rule_config = @field(config.rules, name);
@@ -112,8 +114,8 @@ test "printRule shows the title and the project override" {
 
     const output = writer.buffered();
     try testing.expectStringStartsWith(output, "Z024: Line exceeds maximum length\n");
-    try testing.expect(std.mem.find(u8, output, "max_length: 255 (default: 120)") != null);
-    try testing.expect(std.mem.find(u8, output, "## Examples") != null);
+    try testing.expect(mem.find(u8, output, "max_length: 255 (default: 120)") != null);
+    try testing.expect(mem.find(u8, output, "## Examples") != null);
 }
 
 test "printRule omits overrides at their default" {
@@ -123,7 +125,7 @@ test "printRule omits overrides at their default" {
     var writer: Io.Writer = .fixed(&buf);
     try printRule(&writer, .Z024, &config, false);
 
-    try testing.expect(std.mem.find(u8, writer.buffered(), "max_length: ") == null);
+    try testing.expect(mem.find(u8, writer.buffered(), "max_length: ") == null);
 }
 
 test "printRule reports a disabled-by-default rule" {
@@ -133,7 +135,7 @@ test "printRule reports a disabled-by-default rule" {
     var writer: Io.Writer = .fixed(&buf);
     try printRule(&writer, .Z033, &config, false);
 
-    try testing.expect(std.mem.find(u8, writer.buffered(), "disabled by default") != null);
+    try testing.expect(mem.find(u8, writer.buffered(), "disabled by default") != null);
 }
 
 test "printIndex lists every rule" {
@@ -142,11 +144,11 @@ test "printIndex lists every rule" {
     try printIndex(&writer, false);
 
     const output = writer.buffered();
-    try testing.expect(std.mem.find(
+    try testing.expect(mem.find(
         u8,
         output,
         "Z001  Function names should be camelCase",
     ) != null);
-    try testing.expect(std.mem.find(u8, output, "Z033") != null);
-    try testing.expect(std.mem.find(u8, output, "(disabled by default)") != null);
+    try testing.expect(mem.find(u8, output, "Z033") != null);
+    try testing.expect(mem.find(u8, output, "(disabled by default)") != null);
 }

@@ -18,7 +18,10 @@
 //! alias is the same normal declaration.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
+const ascii = std.ascii;
+const heap = std.heap;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const testing = std.testing;
 const Ast = std.zig.Ast;
 
@@ -100,7 +103,7 @@ pub fn analyze(arena: Allocator, tree: *const Ast, source: [:0]const u8) !?Plan 
     for (tree.rootDecls(), 0..) |node, order| {
         if (tree.nodeTag(node) != .simple_var_decl) continue;
         const var_decl = tree.fullVarDecl(node) orelse continue;
-        if (!std.mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token), "const")) continue;
+        if (!mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token), "const")) continue;
         const init = var_decl.ast.init_node.unwrap() orelse continue;
         const name_token = var_decl.ast.mut_token + 1;
         try candidates.append(arena, .{
@@ -196,7 +199,7 @@ pub fn analyze(arena: Allocator, tree: *const Ast, source: [:0]const u8) !?Plan 
     for (entries.items) |entry| try entry_set.put(arena, entry.node, {});
 
     var source_order = try arena.dupe(Entry, entries.items);
-    std.mem.sort(Entry, source_order, {}, orderLessThan);
+    mem.sort(Entry, source_order, {}, orderLessThan);
 
     // A plain comment with a blank line before it that heads a run of imports
     // is a group label. Keep that group and the declarations after it opaque:
@@ -226,7 +229,7 @@ pub fn analyze(arena: Allocator, tree: *const Ast, source: [:0]const u8) !?Plan 
         entry_set = .empty;
         for (entries.items) |entry| try entry_set.put(arena, entry.node, {});
         source_order = try arena.dupe(Entry, entries.items);
-        std.mem.sort(Entry, source_order, {}, orderLessThan);
+        mem.sort(Entry, source_order, {}, orderLessThan);
     }
 
     const in_place_count = if (first_non_entry) |boundary| blk: {
@@ -400,11 +403,11 @@ pub fn analyze(arena: Allocator, tree: *const Ast, source: [:0]const u8) !?Plan 
 fn isThisAlias(tree: *const Ast, node: Ast.Node.Index) bool {
     if (tree.nodeTag(node) != .simple_var_decl) return false;
     const var_decl = tree.fullVarDecl(node) orelse return false;
-    if (!std.mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token), "const")) return false;
+    if (!mem.eql(u8, tree.tokenSlice(var_decl.ast.mut_token), "const")) return false;
     const init = var_decl.ast.init_node.unwrap() orelse return false;
     const tag = tree.nodeTag(init);
     if (tag != .builtin_call_two and tag != .builtin_call_two_comma) return false;
-    return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(init)), "@This");
+    return mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(init)), "@This");
 }
 
 fn resolveExpr(
@@ -431,7 +434,7 @@ fn resolveExpr(
                 self_node,
                 null,
             )) orelse return null;
-            const full = try std.mem.concat(arena, u8, &.{ base.full_path, ".", field });
+            const full = try mem.concat(arena, u8, &.{ base.full_path, ".", field });
             return .{
                 .path = base.path,
                 .full_path = full,
@@ -443,7 +446,7 @@ fn resolveExpr(
             const name = tree.tokenSlice(tree.nodeMainToken(node));
             const root = roots.get(name) orelse return null;
             if (fallback_member) |member| {
-                const full = try std.mem.concat(arena, u8, &.{ root.full_path, ".", member });
+                const full = try mem.concat(arena, u8, &.{ root.full_path, ".", member });
                 return .{
                     .path = root.path,
                     .full_path = full,
@@ -468,7 +471,7 @@ fn importPath(tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
     const tag = tree.nodeTag(node);
     if (tag != .builtin_call_two and tag != .builtin_call_two_comma) return null;
     const main_token = tree.nodeMainToken(node);
-    if (!std.mem.eql(u8, tree.tokenSlice(main_token), "@import")) return null;
+    if (!mem.eql(u8, tree.tokenSlice(main_token), "@import")) return null;
 
     var buf: [2]Ast.Node.Index = undefined;
     const params = tree.builtinCallParams(&buf, node) orelse return null;
@@ -523,7 +526,7 @@ fn makeEntry(
     // semicolon means the declaration shares a line with other code.
     var after = decl_end;
     while (after < source.len and isBlankOrCr(source[after])) after += 1;
-    if (std.mem.startsWith(u8, source[after..], "//")) {
+    if (mem.startsWith(u8, source[after..], "//")) {
         while (after < source.len and source[after] != '\n') after += 1;
         source_end = after;
     } else if (after < source.len and source[after] != '\n') {
@@ -555,19 +558,19 @@ fn makeEntry(
 }
 
 fn sectionFor(path: []const u8) Section {
-    if (std.mem.eql(u8, path, "std") or
-        std.mem.eql(u8, path, "builtin") or
-        std.mem.eql(u8, path, "build_options") or
-        std.mem.eql(u8, path, "root")) return .compiler;
-    if (std.mem.endsWith(u8, path, ".zig")) return .file;
+    if (mem.eql(u8, path, "std") or
+        mem.eql(u8, path, "builtin") or
+        mem.eql(u8, path, "build_options") or
+        mem.eql(u8, path, "root")) return .compiler;
+    if (mem.endsWith(u8, path, ".zig")) return .file;
     return .module;
 }
 
 fn compilerRank(path: []const u8) u8 {
-    if (std.mem.eql(u8, path, "std")) return 0;
-    if (std.mem.eql(u8, path, "builtin")) return 1;
-    if (std.mem.eql(u8, path, "build_options")) return 2;
-    if (std.mem.eql(u8, path, "root")) return 3;
+    if (mem.eql(u8, path, "std")) return 0;
+    if (mem.eql(u8, path, "builtin")) return 1;
+    if (mem.eql(u8, path, "build_options")) return 2;
+    if (mem.eql(u8, path, "root")) return 3;
     return 4;
 }
 
@@ -593,7 +596,7 @@ fn buildOrdered(arena: Allocator, entries: []const Entry, public: bool) ![]Entry
             if (entry.root != group.head.node) continue;
             try aliases.append(arena, entry);
         }
-        std.mem.sort(Entry, aliases.items, {}, aliasLessThan);
+        mem.sort(Entry, aliases.items, {}, aliasLessThan);
         group.aliases = aliases.items;
     }
 
@@ -605,7 +608,7 @@ fn buildOrdered(arena: Allocator, entries: []const Entry, public: bool) ![]Entry
         try groups.append(arena, .{ .head = entry, .aliases = &.{} });
     }
 
-    std.mem.sort(Group, groups.items, {}, groupLessThan);
+    mem.sort(Group, groups.items, {}, groupLessThan);
 
     var ordered: std.ArrayList(Entry) = .empty;
     for (groups.items) |group| {
@@ -626,12 +629,12 @@ fn headLessThan(lhs: Entry, rhs: Entry) bool {
         const r = compilerRank(rhs.path);
         if (l != r) return l < r;
     }
-    if (!std.mem.eql(u8, lhs.path, rhs.path)) return keyLess(lhs.path, rhs.path);
-    if (!std.mem.eql(u8, lhs.full_path, rhs.full_path)) return keyLess(
+    if (!mem.eql(u8, lhs.path, rhs.path)) return keyLess(lhs.path, rhs.path);
+    if (!mem.eql(u8, lhs.full_path, rhs.full_path)) return keyLess(
         lhs.full_path,
         rhs.full_path,
     );
-    if (!std.mem.eql(u8, lhs.binding, rhs.binding)) return keyLess(lhs.binding, rhs.binding);
+    if (!mem.eql(u8, lhs.binding, rhs.binding)) return keyLess(lhs.binding, rhs.binding);
     return lhs.order < rhs.order;
 }
 
@@ -641,11 +644,11 @@ fn blankBetween(previous: Entry, next: Entry) bool {
 }
 
 fn aliasLessThan(_: void, lhs: Entry, rhs: Entry) bool {
-    if (!std.mem.eql(u8, lhs.full_path, rhs.full_path)) return keyLess(
+    if (!mem.eql(u8, lhs.full_path, rhs.full_path)) return keyLess(
         lhs.full_path,
         rhs.full_path,
     );
-    if (!std.mem.eql(u8, lhs.binding, rhs.binding)) return keyLess(lhs.binding, rhs.binding);
+    if (!mem.eql(u8, lhs.binding, rhs.binding)) return keyLess(lhs.binding, rhs.binding);
     return lhs.order < rhs.order;
 }
 
@@ -655,15 +658,15 @@ fn orderLessThan(_: void, lhs: Entry, rhs: Entry) bool {
 
 /// Case-insensitive natural order, case-sensitive bytes as the tiebreak.
 fn keyLess(a: []const u8, b: []const u8) bool {
-    if (std.mem.eql(u8, a, b)) return false;
+    if (mem.eql(u8, a, b)) return false;
     var i: usize = 0;
     var j: usize = 0;
     while (i < a.len and j < b.len) {
-        if (std.ascii.isDigit(a[i]) and std.ascii.isDigit(b[j])) {
+        if (ascii.isDigit(a[i]) and ascii.isDigit(b[j])) {
             var ai = i;
-            while (ai < a.len and std.ascii.isDigit(a[ai])) ai += 1;
+            while (ai < a.len and ascii.isDigit(a[ai])) ai += 1;
             var bj = j;
-            while (bj < b.len and std.ascii.isDigit(b[bj])) bj += 1;
+            while (bj < b.len and ascii.isDigit(b[bj])) bj += 1;
 
             var as = i;
             while (as < ai and a[as] == '0') as += 1;
@@ -673,20 +676,20 @@ fn keyLess(a: []const u8, b: []const u8) bool {
             const alen = ai - as;
             const blen = bj - bs;
             if (alen != blen) return alen < blen;
-            const digits = std.mem.order(u8, a[as..ai], b[bs..bj]);
+            const digits = mem.order(u8, a[as..ai], b[bs..bj]);
             if (digits != .eq) return digits == .lt;
             i = ai;
             j = bj;
             continue;
         }
-        const la = std.ascii.toLower(a[i]);
-        const lb = std.ascii.toLower(b[j]);
+        const la = ascii.toLower(a[i]);
+        const lb = ascii.toLower(b[j]);
         if (la != lb) return la < lb;
         i += 1;
         j += 1;
     }
     if (i != a.len or j != b.len) return i == a.len;
-    return std.mem.order(u8, a, b) == .lt;
+    return mem.order(u8, a, b) == .lt;
 }
 
 /// Start of the declaration including attached `///`, `//!`-less `//`, and
@@ -738,7 +741,7 @@ fn headerEnd(tree: *const Ast, source: []const u8) ?u32 {
     var pos: usize = 0;
     var last_comment_end: ?usize = null;
     while (pos < source.len) {
-        const line_end = std.mem.findScalarPos(u8, source, pos, '\n') orelse source.len;
+        const line_end = mem.findScalarPos(u8, source, pos, '\n') orelse source.len;
         var text = pos;
         while (text < line_end and (source[text] == ' ' or source[text] == '\t')) text += 1;
         if (text + 1 < line_end and source[text] == '/' and source[text + 1] == '/') {
@@ -804,13 +807,13 @@ fn overlapsFmtOff(arena: Allocator, source: []const u8, entries: []const Entry) 
     var off: ?usize = null;
     var pos: usize = 0;
     while (pos < source.len) {
-        const line_end = std.mem.findScalarPos(u8, source, pos, '\n') orelse source.len;
+        const line_end = mem.findScalarPos(u8, source, pos, '\n') orelse source.len;
         var text = pos;
         while (text < line_end and (source[text] == ' ' or source[text] == '\t')) text += 1;
         const rest = source[text..line_end];
-        if (std.mem.startsWith(u8, rest, "// zig fmt: off")) {
+        if (mem.startsWith(u8, rest, "// zig fmt: off")) {
             if (off == null) off = pos;
-        } else if (std.mem.startsWith(u8, rest, "// zig fmt: on")) {
+        } else if (mem.startsWith(u8, rest, "// zig fmt: on")) {
             if (off) |begin| {
                 try ranges.append(arena, .{ .start = @intCast(begin), .end = @intCast(line_end) });
                 off = null;
@@ -846,7 +849,7 @@ test "keyLess: case-insensitive natural" {
 }
 
 test "sorted block has no plan" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -861,7 +864,7 @@ test "sorted block has no plan" {
 }
 
 test "unsorted block builds a replacement" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -888,7 +891,7 @@ fn analyzeSource(arena: Allocator, source: [:0]const u8) !?Plan {
 }
 
 test "compiler section has a fixed order" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -912,7 +915,7 @@ test "compiler section has a fixed order" {
 }
 
 test "aliases sort by member after direct imports" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -931,7 +934,7 @@ test "aliases sort by member after direct imports" {
 }
 
 test "parents sort by path" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -950,7 +953,7 @@ test "parents sort by path" {
 }
 
 test "an alias stays with its parent import" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -971,7 +974,7 @@ test "an alias stays with its parent import" {
 }
 
 test "aliases stay with their parent" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -990,7 +993,7 @@ test "aliases stay with their parent" {
 }
 
 test "aliases sort by fully resolved path" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1013,7 +1016,7 @@ test "aliases sort by fully resolved path" {
 }
 
 test "a top-level @This alias does not split import aliases" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1035,7 +1038,7 @@ test "a top-level @This alias does not split import aliases" {
 }
 
 test "a top-level @This alias after imports is transparent" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1055,7 +1058,7 @@ test "a top-level @This alias after imports is transparent" {
 }
 
 test "a declaration before the import block stays below it" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1075,7 +1078,7 @@ test "a declaration before the import block stays below it" {
 }
 
 test "aliases below code stay put" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1091,7 +1094,7 @@ test "aliases below code stay put" {
 }
 
 test "public re-exports form a second block" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1110,7 +1113,7 @@ test "public re-exports form a second block" {
 }
 
 test "public aliases of private imports form a public group" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1129,7 +1132,7 @@ test "public aliases of private imports form a public group" {
 }
 
 test "public sections stay inside the public block" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1150,7 +1153,7 @@ test "public sections stay inside the public block" {
 }
 
 test "computed public consts stay below the public block" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1168,7 +1171,7 @@ test "computed public consts stay below the public block" {
 }
 
 test "a group comment preserves the group" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1193,7 +1196,7 @@ test "a group comment preserves the group" {
 }
 
 test "bottom import is hoisted with a deletion" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1211,7 +1214,7 @@ test "bottom import is hoisted with a deletion" {
 }
 
 test "attached comments move with the declaration" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1230,7 +1233,7 @@ test "attached comments move with the declaration" {
 }
 
 test "trailing comments stay on the line" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1247,7 +1250,7 @@ test "trailing comments stay on the line" {
 }
 
 test "a freestanding comment skips the file" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1262,7 +1265,7 @@ test "a freestanding comment skips the file" {
 }
 
 test "zig fmt off skips the file" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1276,7 +1279,7 @@ test "zig fmt off skips the file" {
 }
 
 test "a shared line reports without a fix" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1288,7 +1291,7 @@ test "a shared line reports without a fix" {
 }
 
 test "a doc header keeps its blank line" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1304,7 +1307,7 @@ test "a doc header keeps its blank line" {
 }
 
 test "a license header stays put" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1321,7 +1324,7 @@ test "a license header stays put" {
 }
 
 test "relative files sort in the file section" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 

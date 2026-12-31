@@ -10,9 +10,11 @@
 //! into the site and anchors its headings, so the history is written once.
 
 const std = @import("std");
+const ascii = std.ascii;
 const print = std.debug.print;
 const Io = std.Io;
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 
 const Rule = struct {
     code: []const u8,
@@ -67,7 +69,7 @@ fn listMarkdown(allocator: Allocator, io: Io, dir_path: []const u8) ![]const []c
 
     while (walker.next(io) catch null) |entry| {
         if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.basename, ".md")) continue;
+        if (!mem.endsWith(u8, entry.basename, ".md")) continue;
         if (entry.path.len != entry.basename.len) continue; // flat only
         try names.append(allocator, try allocator.dupe(u8, entry.basename));
     }
@@ -76,11 +78,11 @@ fn listMarkdown(allocator: Allocator, io: Io, dir_path: []const u8) ![]const []c
 }
 
 fn byName(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.lessThan(u8, a, b);
+    return mem.lessThan(u8, a, b);
 }
 
 fn byCode(_: void, a: Rule, b: Rule) bool {
-    return std.mem.lessThan(u8, a.code, b.code);
+    return mem.lessThan(u8, a.code, b.code);
 }
 
 /// Reads the YAML frontmatter a rule note carries and returns the two fields
@@ -92,22 +94,22 @@ fn splitFrontmatter(text: []const u8) struct {
 } {
     var frontmatter: []const u8 = "";
     var body = text;
-    if (std.mem.startsWith(u8, text, "---\n")) {
-        const end = std.mem.find(u8, text[4..], "\n---") orelse {
+    if (mem.startsWith(u8, text, "---\n")) {
+        const end = mem.find(u8, text[4..], "\n---") orelse {
             return .{ .rule = "", .title = "", .body = text };
         };
         frontmatter = text[4..][0..end];
-        body = std.mem.trimStart(u8, text[4 + end + 4 ..], "\n");
+        body = mem.trimStart(u8, text[4 + end + 4 ..], "\n");
     }
 
     var rule: []const u8 = "";
     var title: []const u8 = "";
-    var lines = std.mem.splitScalar(u8, frontmatter, '\n');
+    var lines = mem.splitScalar(u8, frontmatter, '\n');
     while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, "rule:")) {
-            rule = unquote(std.mem.trim(u8, line[5..], " "));
-        } else if (std.mem.startsWith(u8, line, "title:")) {
-            title = unquote(std.mem.trim(u8, line[6..], " "));
+        if (mem.startsWith(u8, line, "rule:")) {
+            rule = unquote(mem.trim(u8, line[5..], " "));
+        } else if (mem.startsWith(u8, line, "title:")) {
+            title = unquote(mem.trim(u8, line[6..], " "));
         }
     }
     return .{ .rule = rule, .title = title, .body = body };
@@ -128,7 +130,7 @@ fn readRules(allocator: Allocator, io: Io, dir: []const u8) ![]const Rule {
         const path = try Io.Dir.path.join(allocator, &.{ dir, name });
         const text = try readFile(allocator, io, path);
         const parts = splitFrontmatter(text);
-        const code = if (parts.rule.len > 0) parts.rule else std.mem.trimEnd(u8, name, ".md");
+        const code = if (parts.rule.len > 0) parts.rule else mem.trimEnd(u8, name, ".md");
         try rules.append(allocator, .{ .code = code, .title = parts.title, .body = parts.body });
     }
     std.sort.block(Rule, rules.items, {}, byCode);
@@ -147,7 +149,7 @@ fn writePage(
     const escaped = try escapeToml(allocator, title);
     const page = try allocator.print(
         "+++\ntitle = \"{s}\"\ntemplate = \"{s}\"\n+++\n\n{s}\n",
-        .{ escaped, template, std.mem.trim(u8, body, "\n") },
+        .{ escaped, template, mem.trim(u8, body, "\n") },
     );
     const path = try Io.Dir.path.join(allocator, &.{ dir, name });
     Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = page }) catch |err| {
@@ -214,14 +216,14 @@ fn writeRules(allocator: Allocator, io: Io, content_dir: []const u8, rules: []co
 fn ruleLinks(allocator: Allocator, body: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var rest = body;
-    while (std.mem.find(u8, rest, "](Z")) |start| {
+    while (mem.find(u8, rest, "](Z")) |start| {
         const after = start + 3;
         if (rest.len < after + 6) break;
         const code = rest[after .. after + 3];
         const tail = rest[after + 3 ..];
-        if (!std.mem.startsWith(u8, tail, ".md)") or
-            !std.ascii.isDigit(code[0]) or !std.ascii.isDigit(code[1]) or
-            !std.ascii.isDigit(code[2]))
+        if (!mem.startsWith(u8, tail, ".md)") or
+            !ascii.isDigit(code[0]) or !ascii.isDigit(code[1]) or
+            !ascii.isDigit(code[2]))
         {
             try out.appendSlice(allocator, rest[0..after]);
             rest = rest[after..];
@@ -229,7 +231,7 @@ fn ruleLinks(allocator: Allocator, body: []const u8) ![]const u8 {
         }
         try out.appendSlice(allocator, rest[0 .. start + 2]);
         try out.appendSlice(allocator, "../z");
-        for (code) |byte| try out.append(allocator, std.ascii.toLower(byte));
+        for (code) |byte| try out.append(allocator, ascii.toLower(byte));
         try out.appendSlice(allocator, "/)");
         rest = rest[after + 7 ..];
     }
@@ -242,12 +244,12 @@ fn ruleLinks(allocator: Allocator, body: []const u8) ![]const u8 {
 /// Wrap such a body in Tera's raw block. The markdown twin keeps the two tags;
 /// the alternative is a corrupt example.
 fn protectTera(allocator: Allocator, body: []const u8) ![]const u8 {
-    if (std.mem.find(u8, body, "{{") == null and std.mem.find(u8, body, "{%") == null) return body;
+    if (mem.find(u8, body, "{{") == null and mem.find(u8, body, "{%") == null) return body;
     return allocator.print("{{% raw %}}\n{s}\n{{% endraw %}}", .{body});
 }
 
 fn lowercase(allocator: Allocator, text: []const u8) ![]const u8 {
     const out = try allocator.dupe(u8, text);
-    for (out) |*byte| byte.* = std.ascii.toLower(byte.*);
+    for (out) |*byte| byte.* = ascii.toLower(byte.*);
     return out;
 }

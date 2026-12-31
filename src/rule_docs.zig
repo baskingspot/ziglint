@@ -10,6 +10,7 @@
 const std = @import("std");
 const print = std.debug.print;
 const Io = std.Io;
+const mem = std.mem;
 const testing = std.testing;
 
 pub const Frontmatter = struct {
@@ -29,8 +30,8 @@ pub fn path(comptime code: []const u8) []const u8 {
 }
 
 fn frontmatterBlock(raw: []const u8) ?[]const u8 {
-    if (!std.mem.startsWith(u8, raw, "---\n")) return null;
-    const end = std.mem.find(u8, raw[4..], "\n---") orelse return null;
+    if (!mem.startsWith(u8, raw, "---\n")) return null;
+    const end = mem.find(u8, raw[4..], "\n---") orelse return null;
     return raw[4..][0..end];
 }
 
@@ -38,15 +39,15 @@ pub fn parseFrontmatter(raw: []const u8) Frontmatter {
     var meta: Frontmatter = .{ .rule = null, .title = "", .enabled = null };
     const block = frontmatterBlock(raw) orelse return meta;
 
-    var lines = std.mem.splitScalar(u8, block, '\n');
+    var lines = mem.splitScalar(u8, block, '\n');
     while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, "rule: ")) {
-            meta.rule = std.mem.trim(u8, line[6..], " ");
-        } else if (std.mem.startsWith(u8, line, "title: ")) {
-            meta.title = std.mem.trim(u8, line[7..], " ");
-        } else if (std.mem.eql(u8, line, "enabled: true")) {
+        if (mem.startsWith(u8, line, "rule: ")) {
+            meta.rule = mem.trim(u8, line[6..], " ");
+        } else if (mem.startsWith(u8, line, "title: ")) {
+            meta.title = mem.trim(u8, line[7..], " ");
+        } else if (mem.eql(u8, line, "enabled: true")) {
             meta.enabled = true;
-        } else if (std.mem.eql(u8, line, "enabled: false")) {
+        } else if (mem.eql(u8, line, "enabled: false")) {
             meta.enabled = false;
         }
     }
@@ -65,22 +66,22 @@ pub fn writeBody(writer: *Io.Writer, raw: []const u8) !void {
         // Skip "---\n", the frontmatter, and the closing "\n---".
         body = raw[4 + block.len + 4 ..];
     }
-    body = std.mem.trim(u8, body, "\r\n");
+    body = mem.trim(u8, body, "\r\n");
 
-    var lines = std.mem.splitScalar(u8, body, '\n');
+    var lines = mem.splitScalar(u8, body, '\n');
     var started = false;
     while (lines.next()) |line| {
         if (!started) {
             // Skip blank lines and the title heading: the caller prints its own
             // header, so repeating the heading here would duplicate it.
             if (line.len == 0) continue;
-            if (std.mem.startsWith(u8, line, "# ")) continue;
+            if (mem.startsWith(u8, line, "# ")) continue;
             started = true;
         }
         // Test metadata, not documentation.
-        const trimmed = std.mem.trimStart(u8, line, " ");
-        if (std.mem.startsWith(u8, trimmed, "// expect:")) continue;
-        if (std.mem.startsWith(u8, trimmed, "// file:")) continue;
+        const trimmed = mem.trimStart(u8, line, " ");
+        if (mem.startsWith(u8, trimmed, "// expect:")) continue;
+        if (mem.startsWith(u8, trimmed, "// file:")) continue;
         try writer.print("{s}\n", .{line});
     }
 }

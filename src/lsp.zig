@@ -8,17 +8,22 @@
 
 const std = @import("std");
 const Io = std.Io;
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const process = std.process;
 const testing = std.testing;
 const Ast = std.zig.Ast;
 const builtin = @import("builtin");
 const version = @import("build_options").version;
 
 const protocol = @import("lsp");
+const offsets = protocol.offsets;
+const types = protocol.types;
 
 const Config = @import("Config.zig");
 const fixer = @import("fixer.zig");
 const Linter = @import("Linter.zig");
+const Fix = Linter.Fix;
 const ModuleGraph = @import("ModuleGraph.zig");
 const TypeResolver = @import("TypeResolver.zig");
 const zig_env = @import("zig_env.zig");
@@ -102,17 +107,17 @@ pub const Handler = struct {
     io: Io,
     transport: *protocol.Transport,
     documents: std.StringHashMapUnmanaged(*Document),
-    offset_encoding: protocol.offsets.Encoding,
+    offset_encoding: offsets.Encoding,
     zig_lib_path: ?[]const u8,
     root_path: ?[]const u8,
-    environ_map: ?*const std.process.Environ.Map,
+    environ_map: ?*const process.Environ.Map,
 
     pub fn init(
         allocator: Allocator,
         io: Io,
         transport: *protocol.Transport,
         zig_lib_path: ?[]const u8,
-        environ_map: ?*const std.process.Environ.Map,
+        environ_map: ?*const process.Environ.Map,
     ) Handler {
         return .{
             .allocator = allocator,
@@ -138,8 +143,8 @@ pub const Handler = struct {
     pub fn initialize(
         self: *Handler,
         _: Allocator,
-        params: protocol.types.InitializeParams,
-    ) protocol.types.InitializeResult {
+        params: types.InitializeParams,
+    ) types.InitializeResult {
         if (params.capabilities.general) |general| {
             if (general.positionEncodings) |encodings| {
                 for (encodings) |encoding| {
@@ -169,7 +174,7 @@ pub const Handler = struct {
             self.root_path = self.allocator.dupe(u8, root) catch null;
         }
 
-        const capabilities: protocol.types.ServerCapabilities = .{
+        const capabilities: types.ServerCapabilities = .{
             .positionEncoding = switch (self.offset_encoding) {
                 .@"utf-8" => .@"utf-8",
                 .@"utf-16" => .@"utf-16",
@@ -210,7 +215,7 @@ pub const Handler = struct {
     pub fn initialized(
         _: *Handler,
         _: Allocator,
-        _: protocol.types.InitializedParams,
+        _: types.InitializedParams,
     ) void {}
 
     pub fn shutdown(
@@ -236,7 +241,7 @@ pub const Handler = struct {
     pub fn @"textDocument/didOpen"(
         self: *Handler,
         arena: Allocator,
-        params: protocol.types.TextDocument.DidOpenParams,
+        params: types.TextDocument.DidOpenParams,
     ) !void {
         const item = params.textDocument;
         const path = try uriToPath(arena, item.uri) orelse "";
@@ -263,7 +268,7 @@ pub const Handler = struct {
     pub fn @"textDocument/didChange"(
         self: *Handler,
         arena: Allocator,
-        params: protocol.types.TextDocument.DidChangeParams,
+        params: types.TextDocument.DidChangeParams,
     ) !void {
         const document = self.documents.get(params.textDocument.uri) orelse return;
 
@@ -278,7 +283,7 @@ pub const Handler = struct {
                     try text.appendSlice(self.allocator, whole.text);
                 },
                 .text_document_content_change_partial => |partial| {
-                    const loc = protocol.offsets.rangeToLoc(
+                    const loc = offsets.rangeToLoc(
                         text.items,
                         partial.range,
                         self.offset_encoding,
@@ -301,7 +306,7 @@ pub const Handler = struct {
     pub fn @"textDocument/didClose"(
         self: *Handler,
         arena: Allocator,
-        params: protocol.types.TextDocument.DidCloseParams,
+        params: types.TextDocument.DidCloseParams,
     ) !void {
         const entry = self.documents.fetchRemove(params.textDocument.uri) orelse return;
         const document = entry.value;
@@ -310,7 +315,7 @@ pub const Handler = struct {
             self.io,
             self.allocator,
             "textDocument/publishDiagnostics",
-            protocol.types.publish_diagnostics.Params,
+            types.publish_diagnostics.Params,
             .{
                 .uri = document.uri,
                 .version = document.version,
@@ -326,12 +331,12 @@ pub const Handler = struct {
     pub fn @"textDocument/codeAction"(
         self: *Handler,
         arena: Allocator,
-        params: protocol.types.CodeAction.Params,
-    ) !?[]const protocol.types.CodeAction.Result {
+        params: types.CodeAction.Params,
+    ) !?[]const types.CodeAction.Result {
         const document = self.documents.get(params.textDocument.uri) orelse return null;
         if (!document.in_scope) return null;
 
-        var actions: std.ArrayList(protocol.types.CodeAction.Result) = .empty;
+        var actions: std.ArrayList(types.CodeAction.Result) = .empty;
 
         if (requestedKind(
             params.context.only,
@@ -377,7 +382,7 @@ pub const Handler = struct {
                 self.io,
                 self.allocator,
                 "textDocument/publishDiagnostics",
-                protocol.types.publish_diagnostics.Params,
+                types.publish_diagnostics.Params,
                 .{
                     .uri = document.uri,
                     .version = document.version,
@@ -398,7 +403,7 @@ pub const Handler = struct {
         defer linted.deinit();
         linted.linter.lint();
 
-        var diagnostics: std.ArrayList(protocol.types.Diagnostic) = .empty;
+        var diagnostics: std.ArrayList(types.Diagnostic) = .empty;
         for (linted.linter.diagnostics.items) |diagnostic| {
             if (!document.config.isRuleEnabled(diagnostic.rule)) continue;
             const code = diagnostic.rule.code();
@@ -428,7 +433,7 @@ pub const Handler = struct {
             self.io,
             self.allocator,
             "textDocument/publishDiagnostics",
-            protocol.types.publish_diagnostics.Params,
+            types.publish_diagnostics.Params,
             .{
                 .uri = document.uri,
                 .version = document.version,
@@ -442,14 +447,14 @@ pub const Handler = struct {
         self: *Handler,
         arena: Allocator,
         document: *Document,
-    ) !?protocol.types.WorkspaceEdit {
+    ) !?types.WorkspaceEdit {
         if (!document.config.isRuleEnabled(.Z039)) return null;
 
         var config: Config = .onlyRule(.Z039);
         var stats: fixer.Stats = .{};
         const fixed = try fixer.fixSource(arena, document.text, .{ .config = &config }, &stats);
         const text = fixed orelse return null;
-        if (std.mem.eql(u8, text, document.text)) return null;
+        if (mem.eql(u8, text, document.text)) return null;
         const edit = try self.fullEdit(arena, document, text);
         return edit;
     }
@@ -458,7 +463,7 @@ pub const Handler = struct {
         self: *Handler,
         arena: Allocator,
         document: *Document,
-    ) !?protocol.types.WorkspaceEdit {
+    ) !?types.WorkspaceEdit {
         var config = document.config;
         config.setRuleEnabled(.Z039, false);
 
@@ -487,7 +492,7 @@ pub const Handler = struct {
         var stats: fixer.Stats = .{};
         const fixed = try fixer.fixSource(arena, document.text, filter, &stats);
         const text = fixed orelse return null;
-        if (std.mem.eql(u8, text, document.text)) return null;
+        if (mem.eql(u8, text, document.text)) return null;
         const edit = try self.fullEdit(arena, document, text);
         return edit;
     }
@@ -496,8 +501,8 @@ pub const Handler = struct {
         self: *Handler,
         arena: Allocator,
         document: *Document,
-        requested_range: protocol.types.Range,
-        actions: *std.ArrayList(protocol.types.CodeAction.Result),
+        requested_range: types.Range,
+        actions: *std.ArrayList(types.CodeAction.Result),
     ) !void {
         var linted = lintDocument(
             arena,
@@ -542,12 +547,12 @@ pub const Handler = struct {
         arena: Allocator,
         document: *Document,
         text: []const u8,
-    ) !protocol.types.WorkspaceEdit {
-        const edits = try arena.alloc(protocol.types.TextEdit, 1);
+    ) !types.WorkspaceEdit {
+        const edits = try arena.alloc(types.TextEdit, 1);
         edits[0] = .{
             .range = .{
                 .start = .{ .line = 0, .character = 0 },
-                .end = protocol.offsets.indexToPosition(
+                .end = offsets.indexToPosition(
                     document.text,
                     document.text.len,
                     self.offset_encoding,
@@ -556,7 +561,7 @@ pub const Handler = struct {
             .newText = text,
         };
 
-        var changes: std.json.ArrayHashMap([]const protocol.types.TextEdit) = .{};
+        var changes: std.json.ArrayHashMap([]const types.TextEdit) = .{};
         try changes.map.put(arena, document.uri, edits);
         return .{ .changes = changes };
     }
@@ -565,7 +570,7 @@ pub const Handler = struct {
 pub fn run(
     allocator: Allocator,
     io: Io,
-    environ_map: ?*const std.process.Environ.Map,
+    environ_map: ?*const process.Environ.Map,
 ) !void {
     var read_buffer: [4096]u8 = undefined;
     var stdio: protocol.Transport.Stdio = .init(&read_buffer, Io.File.stdin(), Io.File.stdout());
@@ -597,7 +602,7 @@ fn lintDocument(
     io: Io,
     document: *Document,
     zig_lib_path: ?[]const u8,
-    environ_map: ?*const std.process.Environ.Map,
+    environ_map: ?*const process.Environ.Map,
 ) Linted {
     var graph: ?*ModuleGraph = null;
     var resolver: ?*TypeResolver = null;
@@ -633,7 +638,7 @@ fn createGraph(
     io: Io,
     path: []const u8,
     zig_lib_path: ?[]const u8,
-    environ_map: ?*const std.process.Environ.Map,
+    environ_map: ?*const process.Environ.Map,
 ) ?*ModuleGraph {
     const graph = arena.create(ModuleGraph) catch return null;
     graph.* = ModuleGraph.initEnv(arena, io, path, zig_lib_path, environ_map) catch return null;
@@ -641,7 +646,7 @@ fn createGraph(
 }
 
 fn isZigFile(path: []const u8) bool {
-    return std.mem.endsWith(u8, path, ".zig");
+    return mem.endsWith(u8, path, ".zig");
 }
 
 /// Mirrors the CLI's scope check. Config paths are relative to the workspace
@@ -669,9 +674,9 @@ fn inLintScope(
             Io.Dir.path.join(arena, &.{ root, scope }) catch scope;
         const absolute_scope = Io.Dir.cwd().realPathFileAlloc(io, resolved, arena) catch resolved;
 
-        if (std.mem.eql(u8, absolute, absolute_scope)) return true;
+        if (mem.eql(u8, absolute, absolute_scope)) return true;
         if (absolute.len > absolute_scope.len and
-            std.mem.startsWith(u8, absolute, absolute_scope) and
+            mem.startsWith(u8, absolute, absolute_scope) and
             absolute[absolute_scope.len] == Io.Dir.path.sep) return true;
     }
     return false;
@@ -689,13 +694,13 @@ fn diagnosticRange(
     text: []const u8,
     line: u32,
     column: u32,
-    encoding: protocol.offsets.Encoding,
-) protocol.types.Range {
+    encoding: offsets.Encoding,
+) types.Range {
     const bounds = lineBounds(text, line -| 1);
     const start_index = bounds.start + @min(@as(usize, column -| 1), bounds.end - bounds.start);
     return .{
-        .start = protocol.offsets.indexToPosition(text, start_index, encoding),
-        .end = protocol.offsets.indexToPosition(text, bounds.end, encoding),
+        .start = offsets.indexToPosition(text, start_index, encoding),
+        .end = offsets.indexToPosition(text, bounds.end, encoding),
     };
 }
 
@@ -704,26 +709,26 @@ fn lineBounds(text: []const u8, line: u32) struct { start: usize, end: usize } {
     var start: usize = 0;
 
     while (current < line) {
-        const newline = std.mem.findScalar(u8, text[start..], '\n') orelse
+        const newline = mem.findScalar(u8, text[start..], '\n') orelse
             return .{ .start = text.len, .end = text.len };
         start += newline + 1;
         current += 1;
     }
 
-    const relative_end = std.mem.findScalar(u8, text[start..], '\n') orelse text.len - start;
+    const relative_end = mem.findScalar(u8, text[start..], '\n') orelse text.len - start;
     var end = start + relative_end;
     if (end > start and text[end - 1] == '\r') end -= 1;
     return .{ .start = start, .end = end };
 }
 
-fn rangesOverlap(a: protocol.types.Range, b: protocol.types.Range) bool {
-    return protocol.offsets.orderPosition(a.start, b.end) != .gt and
-        protocol.offsets.orderPosition(b.start, a.end) != .gt;
+fn rangesOverlap(a: types.Range, b: types.Range) bool {
+    return offsets.orderPosition(a.start, b.end) != .gt and
+        offsets.orderPosition(b.start, a.end) != .gt;
 }
 
 fn allowsKind(
-    only: ?[]const protocol.types.CodeAction.Kind,
-    kind: protocol.types.CodeAction.Kind,
+    only: ?[]const types.CodeAction.Kind,
+    kind: types.CodeAction.Kind,
 ) bool {
     const requested = only orelse return true;
     for (requested) |candidate| {
@@ -743,10 +748,10 @@ fn allowsKind(
 /// editor request only this server's action when zls offers a generic one
 /// with the same name.
 fn requestedKind(
-    only: ?[]const protocol.types.CodeAction.Kind,
-    generic: protocol.types.CodeAction.Kind,
-    custom: protocol.types.CodeAction.Kind,
-) ?protocol.types.CodeAction.Kind {
+    only: ?[]const types.CodeAction.Kind,
+    generic: types.CodeAction.Kind,
+    custom: types.CodeAction.Kind,
+) ?types.CodeAction.Kind {
     const requested = only orelse return custom;
 
     var wants_generic = false;
@@ -764,12 +769,12 @@ fn requestedKind(
 fn applyDiagnosticFixes(
     allocator: Allocator,
     source: [:0]const u8,
-    fixes: []const Linter.Fix,
+    fixes: []const Fix,
 ) !?[:0]u8 {
     if (fixes.len == 0) return null;
 
-    const sorted = try allocator.dupe(Linter.Fix, fixes);
-    std.mem.sort(Linter.Fix, sorted, {}, fixLessThan);
+    const sorted = try allocator.dupe(Fix, fixes);
+    mem.sort(Fix, sorted, {}, fixLessThan);
 
     var result: std.ArrayList(u8) = .empty;
     var cursor: usize = 0;
@@ -783,7 +788,7 @@ fn applyDiagnosticFixes(
     }
     try result.appendSlice(allocator, source[cursor..]);
 
-    if (std.mem.eql(u8, result.items, source)) return null;
+    if (mem.eql(u8, result.items, source)) return null;
 
     const fixed = try result.toOwnedSliceSentinel(allocator, 0);
     var tree = Ast.parse(allocator, fixed, .{}) catch {
@@ -798,14 +803,14 @@ fn applyDiagnosticFixes(
     return fixed;
 }
 
-fn fixLessThan(_: void, a: Linter.Fix, b: Linter.Fix) bool {
+fn fixLessThan(_: void, a: Fix, b: Fix) bool {
     if (a.start != b.start) return a.start < b.start;
     return a.end < b.end;
 }
 
 fn uriToPath(allocator: Allocator, uri: []const u8) !?[]u8 {
     const prefix = "file://";
-    if (!std.mem.startsWith(u8, uri, prefix)) return null;
+    if (!mem.startsWith(u8, uri, prefix)) return null;
 
     var path: std.ArrayList(u8) = .empty;
     var index: usize = prefix.len;
@@ -862,10 +867,10 @@ test "diagnosticRange uses UTF-16 positions" {
 }
 
 test "requestedKind prefers the ziglint action" {
-    const custom: protocol.types.CodeAction.Kind = .{
+    const custom: types.CodeAction.Kind = .{
         .custom_value = "source.organizeImports.ziglint",
     };
-    const generic: protocol.types.CodeAction.Kind = .@"source.organizeImports";
+    const generic: types.CodeAction.Kind = .@"source.organizeImports";
     const selected = requestedKind(&.{custom}, generic, custom).?;
     try testing.expect(selected.eql(custom));
 }

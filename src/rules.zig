@@ -4,7 +4,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 const print = std.debug.print;
 const Io = std.Io;
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const testing = std.testing;
 
 const rule_docs = @import("rule_docs.zig");
@@ -52,6 +53,7 @@ pub const Rule = enum(u16) {
     Z041 = 41,
     Z042 = 42,
     Z043 = 43,
+    Z044 = 44,
 
     /// Returns the config struct type for this rule.
     /// All config types have `enabled: bool` (default varies per rule).
@@ -144,7 +146,7 @@ pub const Rule = enum(u16) {
                 if (context.len > 0) try writer.print(": {s}", .{context});
             },
             .Z004 => {
-                const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
+                const sep = mem.findScalar(u8, context, 0) orelse context.len;
                 const name = context[0..sep];
                 const type_name = if (sep < context.len)
                     context[sep + 1 ..]
@@ -172,7 +174,7 @@ pub const Rule = enum(u16) {
             // syntax highlight: .{...} over Type{...}
             // context is "preferred\x00original" format
             .Z010 => {
-                const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
+                const sep = mem.findScalar(u8, context, 0) orelse context.len;
                 const preferred = context[0..sep];
                 const original = if (sep < context.len) context[sep + 1 ..] else context;
                 try writer.print("prefer {s}`{s}", .{ d, r });
@@ -250,7 +252,7 @@ pub const Rule = enum(u16) {
             // file-struct @This() alias should match filename
             // context is "alias\x00expected" format
             .Z021 => {
-                const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
+                const sep = mem.findScalar(u8, context, 0) orelse context.len;
                 const alias = context[0..sep];
                 const expected = if (sep < context.len) context[sep + 1 ..] else context;
                 try writer.print(
@@ -269,7 +271,7 @@ pub const Rule = enum(u16) {
             // argument order: type params, Allocator, Io, then other args
             // context is "current_kind\x00expected_before" format
             .Z023 => {
-                const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
+                const sep = mem.findScalar(u8, context, 0) orelse context.len;
                 const current = context[0..sep];
                 const before = if (sep < context.len) context[sep + 1 ..] else "";
                 try writer.print(
@@ -280,7 +282,7 @@ pub const Rule = enum(u16) {
             // line length exceeds limit
             // context is "actual_len\x00max_len" format
             .Z024 => {
-                const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
+                const sep = mem.findScalar(u8, context, 0) orelse context.len;
                 const actual = context[0..sep];
                 const max = if (sep < context.len) context[sep + 1 ..] else "120";
                 try writer.print(
@@ -292,7 +294,7 @@ pub const Rule = enum(u16) {
             // context is "payload\x00switch" for switch bodies, otherwise the payload.
             // catch=purple, try=purple, expr=yellow, punctuation=dim
             .Z025 => {
-                const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
+                const sep = mem.findScalar(u8, context, 0) orelse context.len;
                 const payload = context[0..sep];
                 if (sep < context.len) {
                     try writer.print(
@@ -321,7 +323,7 @@ pub const Rule = enum(u16) {
             // instance.decl -> Type.decl
             // context is "field_name\x00type_name"
             .Z027 => {
-                const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
+                const sep = mem.findScalar(u8, context, 0) orelse context.len;
                 const field = context[0..sep];
                 const type_name = if (sep < context.len) context[sep + 1 ..] else "";
                 try writer.print(
@@ -343,7 +345,7 @@ pub const Rule = enum(u16) {
                 );
             },
             .Z030 => {
-                const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
+                const sep = mem.findScalar(u8, context, 0) orelse context.len;
                 const param_name = context[0..sep];
                 const reason = if (sep < context.len) context[sep + 1 ..] else "";
                 try writer.print(
@@ -362,7 +364,7 @@ pub const Rule = enum(u16) {
             },
             .Z032 => {
                 // context is "name\x00suggestion"
-                const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
+                const sep = mem.findScalar(u8, context, 0) orelse context.len;
                 const name = context[0..sep];
                 const suggestion = if (sep < context.len) context[sep + 1 ..] else "";
                 if (suggestion.len > 0) {
@@ -379,7 +381,7 @@ pub const Rule = enum(u16) {
             },
             .Z033 => {
                 // context is "name\x00word"
-                const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
+                const sep = mem.findScalar(u8, context, 0) orelse context.len;
                 const name = context[0..sep];
                 const word = if (sep < context.len) context[sep + 1 ..] else "";
                 try writer.print(
@@ -397,7 +399,7 @@ pub const Rule = enum(u16) {
             },
             // context is "alias\x00qualified_path" format
             .Z035 => {
-                const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
+                const sep = mem.findScalar(u8, context, 0) orelse context.len;
                 const alias = context[0..sep];
                 const path = if (sep < context.len) context[sep + 1 ..] else "";
                 try writer.print(
@@ -413,7 +415,7 @@ pub const Rule = enum(u16) {
             // context is "name\x00type" for declarations, or just "type"
             // when the call is an assignment, return, or struct field value.
             .Z038 => {
-                if (std.mem.findScalar(u8, context, 0)) |sep| {
+                if (mem.findScalar(u8, context, 0)) |sep| {
                     const name = context[0..sep];
                     const type_name = context[sep + 1 ..];
                     try writer.print(
@@ -442,7 +444,7 @@ pub const Rule = enum(u16) {
             },
             // context is "parameter\x00name" or "field\x00name"
             .Z042 => {
-                const sep = std.mem.findScalar(u8, context, 0) orelse context.len;
+                const sep = mem.findScalar(u8, context, 0) orelse context.len;
                 const kind = context[0..sep];
                 const name = if (sep < context.len) context[sep + 1 ..] else "";
                 try writer.print(
@@ -455,6 +457,23 @@ pub const Rule = enum(u16) {
                     "over returning in every branch",
                 .{ d, r, p, r, y, context, r, d, r },
             ),
+            // context is "path\x00alias\x00uses" format.
+            .Z044 => {
+                const sep1 = mem.findScalar(u8, context, 0) orelse context.len;
+                const path = context[0..sep1];
+                const rest = if (sep1 < context.len) context[sep1 + 1 ..] else "";
+                const sep2 = mem.findScalar(u8, rest, 0) orelse rest.len;
+                const alias = rest[0..sep2];
+                const uses_text = if (sep2 < rest.len) rest[sep2 + 1 ..] else "0";
+                const uses = std.fmt.parseInt(u32, uses_text, 10) catch 0;
+                const tokens = uses * 2 -| 7;
+                const nodes = uses -| 3;
+                try writer.print(
+                    "prefer alias {s}'{s}'{s} for {s}'{s}'{s}: " ++
+                        "{d} uses save {d} tokens and {d} nodes",
+                    .{ y, alias, r, m, path, r, uses, tokens, nodes },
+                );
+            },
         }
     }
 };
@@ -567,7 +586,7 @@ pub const testing_expect_patterns = [_]TestingExpectPattern{
 
 fn findTestingExpectPattern(id: []const u8) TestingExpectPattern {
     for (testing_expect_patterns) |pattern| {
-        if (std.mem.eql(u8, pattern.id, id)) return pattern;
+        if (mem.eql(u8, pattern.id, id)) return pattern;
     }
     unreachable;
 }
@@ -616,7 +635,7 @@ fn writeHighlightedStructInit(
 ) !void {
     const yellow = "\x1b[33m";
     // Handle truncated case: "Type{" -> "Type{...}"
-    const is_truncated = std.mem.endsWith(u8, code, "{");
+    const is_truncated = mem.endsWith(u8, code, "{");
 
     var i: usize = 0;
     var after_dot = false;
@@ -942,4 +961,15 @@ test "Z036 formats each specific testing assertion" {
         try Rule.Z036.writeMessage(&output.writer, tc.context, false);
         try testing.expectEqualStrings(tc.expected, output.written());
     }
+}
+
+test "Z044 names the alias, path, use count, and savings" {
+    var output: Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+
+    try Rule.Z044.writeMessage(&output.writer, "std.mem\x00mem\x005", false);
+    try testing.expectEqualStrings(
+        "prefer alias 'mem' for 'std.mem': 5 uses save 3 tokens and 2 nodes",
+        output.written(),
+    );
 }

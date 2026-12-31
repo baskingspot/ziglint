@@ -2,22 +2,28 @@
 
 const std = @import("std");
 const print = std.debug.print;
+const heap = std.heap;
 const Io = std.Io;
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const process = std.process;
 const testing = std.testing;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 
 const cli = @import("cli");
+const Args = cli.Args;
 
 const FileConfig = @import("Config.zig");
 const explain = @import("explain.zig");
 const fixer = @import("fixer.zig");
 const Linter = @import("Linter.zig");
+const Diagnostic = Linter.Diagnostic;
 const lsp_server = @import("lsp.zig");
 const ModuleGraph = @import("ModuleGraph.zig");
 const rule_docs = @import("rule_docs.zig");
 const rules = @import("rules.zig");
+const Rule = rules.Rule;
 const Session = @import("Session.zig");
 const zig_env = @import("zig_env.zig");
 
@@ -36,8 +42,8 @@ pub const Config = struct {
     /// a buffer.
     json_writer: ?*Io.Writer = null,
     paths: []const []const u8 = &.{},
-    only_rules: []const rules.Rule = &.{},
-    ignored_rules: []const rules.Rule = &.{},
+    only_rules: []const Rule = &.{},
+    ignored_rules: []const Rule = &.{},
     file_config: FileConfig = .{},
     verbose: bool = false,
     /// Apply rule fixes in place before reporting. Files are only rewritten
@@ -51,13 +57,13 @@ pub const Config = struct {
     stdin: bool = false,
     /// With `fmt`, list files that would change; do not write.
     check: bool = false,
-    explain_rule: ?rules.Rule = null,
+    explain_rule: ?Rule = null,
     list_rules: bool = false,
     /// Environment for package module lookup. Set by `main`; null in tests.
-    environ_map: ?*const std.process.Environ.Map = null,
+    environ_map: ?*const process.Environ.Map = null,
 };
 
-pub fn main(init: std.process.Init) !u8 {
+pub fn main(init: process.Init) !u8 {
     const allocator = init.arena.allocator();
     const io = init.io;
 
@@ -71,7 +77,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     // `initAllocator`, not `init`: this ships a Windows build, and the
     // allocation-free POSIX constructor does not compile there.
-    var args: cli.Args = try .initAllocator(init.minimal.args, allocator);
+    var args: Args = try .initAllocator(init.minimal.args, allocator);
     defer args.deinit();
 
     var config = parseArgs(allocator, &args, stderr) catch |err| switch (err) {
@@ -165,7 +171,7 @@ fn resolvePaths(config: *Config) void {
     }
 }
 
-fn detectColorSupport(io: Io, file: Io.File, environ_map: *const std.process.Environ.Map) bool {
+fn detectColorSupport(io: Io, file: Io.File, environ_map: *const process.Environ.Map) bool {
     // NO_COLOR takes precedence (https://no-color.org/)
     if (environ_map.get("NO_COLOR") != null) return false;
     if (environ_map.get("FORCE_COLOR") != null) return true;
@@ -178,25 +184,25 @@ fn findProjectRoot(io: Io, start_path: []const u8) ?[]const u8 {
     while (true) {
         // Check if build.zig exists in this directory
         const build_zig = Io.Dir.path.join(
-            std.heap.page_allocator,
+            heap.page_allocator,
             &.{ path, "build.zig" },
         ) catch return null;
-        defer std.heap.page_allocator.free(build_zig);
+        defer heap.page_allocator.free(build_zig);
 
         if (Io.Dir.cwd().access(io, build_zig, .{})) |_| {
-            return std.heap.page_allocator.dupe(u8, path) catch null;
+            return heap.page_allocator.dupe(u8, path) catch null;
         } else |_| {}
 
         // Move up one directory
         const parent = Io.Dir.path.dirname(path) orelse return null;
-        if (std.mem.eql(u8, parent, path)) return null; // at root
+        if (mem.eql(u8, parent, path)) return null; // at root
         path = parent;
     }
 }
 
 fn makeRelativePath(path: []const u8, project_root: ?[]const u8) []const u8 {
     const root = project_root orelse return path;
-    if (std.mem.startsWith(u8, path, root)) {
+    if (mem.startsWith(u8, path, root)) {
         var rel = path[root.len..];
         // Skip leading path separator
         if (rel.len > 0 and rel[0] == Io.Dir.path.sep) {
@@ -217,19 +223,19 @@ fn timerRead(io: Io, timer: Io.Clock.Timestamp) u64 {
     return @intCast(@max(elapsed_ns, 0));
 }
 
-fn parseArgs(allocator: Allocator, args: *cli.Args, writer: *Io.Writer) !Config {
+fn parseArgs(allocator: Allocator, args: *Args, writer: *Io.Writer) !Config {
     var config: Config = .{};
     var paths: std.ArrayList([]const u8) = .empty;
-    var only_rules: std.ArrayList(rules.Rule) = .empty;
-    var ignored_rules: std.ArrayList(rules.Rule) = .empty;
+    var only_rules: std.ArrayList(Rule) = .empty;
+    var ignored_rules: std.ArrayList(Rule) = .empty;
     var seen_fmt = false;
 
     while (args.next()) |tok| switch (tok) {
         .positional => |path| {
-            if (!seen_fmt and !config.format and std.mem.eql(u8, path, "fmt")) {
+            if (!seen_fmt and !config.format and mem.eql(u8, path, "fmt")) {
                 config.format = true;
                 seen_fmt = true;
-            } else if (!config.lsp and std.mem.eql(u8, path, "lsp")) {
+            } else if (!config.lsp and mem.eql(u8, path, "lsp")) {
                 config.lsp = true;
             } else {
                 try paths.append(allocator, path);
@@ -266,9 +272,9 @@ fn parseArgs(allocator: Allocator, args: *cli.Args, writer: *Io.Writer) !Config 
                     try writer.writeAll("error: --format requires a value (json or text)\n");
                     return error.InvalidArgs;
                 };
-                if (std.mem.eql(u8, raw, "json")) {
+                if (mem.eql(u8, raw, "json")) {
                     config.output_format = .json;
-                } else if (std.mem.eql(u8, raw, "text")) {
+                } else if (mem.eql(u8, raw, "text")) {
                     config.output_format = .text;
                 } else {
                     try writer.print(
@@ -315,10 +321,10 @@ fn parseArgs(allocator: Allocator, args: *cli.Args, writer: *Io.Writer) !Config 
     return config;
 }
 
-fn parseRuleCode(code: []const u8) ?rules.Rule {
-    const info = @typeInfo(rules.Rule).@"enum";
+fn parseRuleCode(code: []const u8) ?Rule {
+    const info = @typeInfo(Rule).@"enum";
     inline for (info.field_names, info.field_values) |name, value| {
-        if (std.mem.eql(u8, code, name)) {
+        if (mem.eql(u8, code, name)) {
             return @fromBackingInt(value);
         }
     }
@@ -328,9 +334,9 @@ fn parseRuleCode(code: []const u8) ?rules.Rule {
 fn applyOnlyRules(config: *Config) void {
     if (config.only_rules.len == 0) return;
 
-    const info = @typeInfo(rules.Rule).@"enum";
+    const info = @typeInfo(Rule).@"enum";
     inline for (info.field_values) |value| {
-        const rule: rules.Rule = @fromBackingInt(value);
+        const rule: Rule = @fromBackingInt(value);
         config.file_config.setRuleEnabled(rule, false);
     }
 
@@ -493,18 +499,18 @@ fn lintDirectory(
 }
 
 fn shouldSkip(path: []const u8, gitignore: ?[]const u8) bool {
-    var iter = std.mem.splitScalar(u8, path, Io.Dir.path.sep);
+    var iter = mem.splitScalar(u8, path, Io.Dir.path.sep);
     while (iter.next()) |component| {
-        if (std.mem.startsWith(u8, component, ".")) return true;
-        if (std.mem.eql(u8, component, "zig-cache")) return true;
-        if (std.mem.eql(u8, component, "zig-out")) return true;
-        if (std.mem.eql(u8, component, "zig-pkg")) return true;
+        if (mem.startsWith(u8, component, ".")) return true;
+        if (mem.eql(u8, component, "zig-cache")) return true;
+        if (mem.eql(u8, component, "zig-out")) return true;
+        if (mem.eql(u8, component, "zig-pkg")) return true;
     }
 
     if (gitignore) |patterns| {
-        var lines = std.mem.splitScalar(u8, patterns, '\n');
+        var lines = mem.splitScalar(u8, patterns, '\n');
         while (lines.next()) |line| {
-            const pattern = std.mem.trim(u8, line, &std.ascii.whitespace);
+            const pattern = mem.trim(u8, line, &std.ascii.whitespace);
             if (pattern.len == 0 or pattern[0] == '#') continue;
             if (matchesGitignore(path, pattern)) return true;
         }
@@ -514,21 +520,21 @@ fn shouldSkip(path: []const u8, gitignore: ?[]const u8) bool {
 }
 
 fn matchesGitignore(path: []const u8, pattern: []const u8) bool {
-    const clean_pattern = if (std.mem.endsWith(u8, pattern, "/"))
+    const clean_pattern = if (mem.endsWith(u8, pattern, "/"))
         pattern[0 .. pattern.len - 1]
     else
         pattern;
 
-    if (std.mem.startsWith(u8, clean_pattern, "/")) {
-        return std.mem.startsWith(u8, path, clean_pattern[1..]);
+    if (mem.startsWith(u8, clean_pattern, "/")) {
+        return mem.startsWith(u8, path, clean_pattern[1..]);
     }
 
-    var iter = std.mem.splitScalar(u8, path, Io.Dir.path.sep);
+    var iter = mem.splitScalar(u8, path, Io.Dir.path.sep);
     while (iter.next()) |component| {
-        if (std.mem.eql(u8, component, clean_pattern)) return true;
+        if (mem.eql(u8, component, clean_pattern)) return true;
     }
 
-    return std.mem.find(u8, path, clean_pattern) != null;
+    return mem.find(u8, path, clean_pattern) != null;
 }
 
 fn loadGitignore(allocator: Allocator, io: Io, dir: Io.Dir) ?[]const u8 {
@@ -704,16 +710,16 @@ fn fixOne(
 }
 
 fn writeDiagnostics(
-    diagnostics: []Linter.Diagnostic,
+    diagnostics: []Diagnostic,
     config: *const Config,
     use_color: bool,
     project_root: ?[]const u8,
     writer: *Io.Writer,
 ) !usize {
-    std.mem.sort(Linter.Diagnostic, diagnostics, {}, diagnosticBefore);
+    mem.sort(Diagnostic, diagnostics, {}, diagnosticBefore);
 
     var count: usize = 0;
-    var rule_counts: std.AutoHashMap(rules.Rule, usize) = .init(std.heap.page_allocator);
+    var rule_counts: std.AutoHashMap(Rule, usize) = .init(heap.page_allocator);
     defer rule_counts.deinit();
 
     for (diagnostics) |diag| {
@@ -741,7 +747,7 @@ fn writeDiagnostics(
         if (!ignored) {
             const display_path = makeRelativePath(diag.path, project_root);
             if (config.output_format == .json) {
-                var message: Io.Writer.Allocating = .init(std.heap.page_allocator);
+                var message: Io.Writer.Allocating = .init(heap.page_allocator);
                 defer message.deinit();
                 try diag.rule.writeMessage(&message.writer, diag.context, false);
                 try writeJsonFinding(
@@ -776,20 +782,20 @@ fn writeDiagnostics(
     return count;
 }
 
-fn diagnosticBefore(_: void, a: Linter.Diagnostic, b: Linter.Diagnostic) bool {
+fn diagnosticBefore(_: void, a: Diagnostic, b: Diagnostic) bool {
     if (a.line != b.line) return a.line < b.line;
     if (a.column != b.column) return a.column < b.column;
     const a_rule = @backingInt(a.rule);
     const b_rule = @backingInt(b.rule);
     if (a_rule != b_rule) return a_rule < b_rule;
-    return std.mem.lessThan(u8, a.context, b.context);
+    return mem.lessThan(u8, a.context, b.context);
 }
 
 /// One JSON object per line with the five promised keys: code, path, line,
 /// column, and message.
 fn writeJsonFinding(
     writer: *Io.Writer,
-    diag: Linter.Diagnostic,
+    diag: Diagnostic,
     display_path: []const u8,
     message: []const u8,
 ) !void {
@@ -810,7 +816,7 @@ fn writeJsonFinding(
 }
 
 /// Prints `--explain` / `--list-rules` output to stdout and returns the exit code.
-fn printRuleHelp(io: Io, config: *const Config, environ_map: *const std.process.Environ.Map) !u8 {
+fn printRuleHelp(io: Io, config: *const Config, environ_map: *const process.Environ.Map) !u8 {
     const stdout_file: Io.File = .stdout();
     const use_color = detectColorSupport(io, stdout_file, environ_map);
 
@@ -833,7 +839,7 @@ fn formatBuffer(
     io: Io,
     source: [:0]const u8,
     file_config: *const FileConfig,
-    ignored_rules: []const rules.Rule,
+    ignored_rules: []const Rule,
     sort_imports: bool,
 ) ![]u8 {
     var input: []const u8 = source;
@@ -926,7 +932,7 @@ fn formatDirectory(allocator: Allocator, io: Io, path: []const u8, config: *cons
         };
     }
 
-    std.mem.sort([]const u8, files.items, {}, lessThanPath);
+    mem.sort([]const u8, files.items, {}, lessThanPath);
     var failures: usize = 0;
     for (files.items) |file_path| {
         failures += try formatFile(allocator, io, file_path, config);
@@ -935,8 +941,8 @@ fn formatDirectory(allocator: Allocator, io: Io, path: []const u8, config: *cons
 }
 
 fn formatFile(allocator: Allocator, io: Io, path: []const u8, config: *const Config) !usize {
-    const is_zon = std.mem.endsWith(u8, path, ".zon");
-    if (!std.mem.endsWith(u8, path, ".zig") and !is_zon) {
+    const is_zon = mem.endsWith(u8, path, ".zon");
+    if (!mem.endsWith(u8, path, ".zig") and !is_zon) {
         print("error: not a Zig or ZON file: '{s}'\n", .{path});
         return 1;
     }
@@ -975,7 +981,7 @@ fn formatFile(allocator: Allocator, io: Io, path: []const u8, config: *const Con
         };
     defer allocator.free(formatted);
 
-    if (std.mem.eql(u8, formatted, source)) return 0;
+    if (mem.eql(u8, formatted, source)) return 0;
 
     if (config.check) {
         print("would format: {s}\n", .{path});
@@ -993,7 +999,7 @@ fn formatFile(allocator: Allocator, io: Io, path: []const u8, config: *const Con
 fn inLintScope(allocator: Allocator, io: Io, path: []const u8, scopes: []const []const u8) bool {
     if (scopes.len == 0) return true;
 
-    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    var arena_state: heap.ArenaAllocator = .init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1001,20 +1007,20 @@ fn inLintScope(allocator: Allocator, io: Io, path: []const u8, scopes: []const [
     for (scopes) |scope| {
         const absolute_scope = Io.Dir.cwd().realPathFileAlloc(io, scope, arena) catch scope;
 
-        if (std.mem.eql(u8, absolute, absolute_scope)) return true;
+        if (mem.eql(u8, absolute, absolute_scope)) return true;
         if (absolute.len > absolute_scope.len and
-            std.mem.startsWith(u8, absolute, absolute_scope) and
+            mem.startsWith(u8, absolute, absolute_scope) and
             absolute[absolute_scope.len] == Io.Dir.path.sep) return true;
     }
     return false;
 }
 
 fn isZigOrZon(basename: []const u8) bool {
-    return std.mem.endsWith(u8, basename, ".zig") or std.mem.endsWith(u8, basename, ".zon");
+    return mem.endsWith(u8, basename, ".zig") or mem.endsWith(u8, basename, ".zon");
 }
 
 fn lessThanPath(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.lessThan(u8, a, b);
+    return mem.lessThan(u8, a, b);
 }
 
 /// `ziglint fmt --stdin`: apply only Z039, then let the project's `zig fmt`
@@ -1061,7 +1067,7 @@ fn runZigFmt(allocator: Allocator, io: Io, input: []const u8, zon: bool) ![]u8 {
         &.{ zig_exe, "fmt", "--zon", "--stdin" }
     else
         &.{ zig_exe, "fmt", "--stdin" };
-    var child = try std.process.spawn(io, .{
+    var child = try process.spawn(io, .{
         .argv = argv,
         .stdin = .pipe,
         .stdout = .pipe,
@@ -1114,7 +1120,7 @@ fn runZigFmt(allocator: Allocator, io: Io, input: []const u8, zon: bool) ![]u8 {
 test "fmt --stdin parses" {
     var buf: [256]u8 = undefined;
     var writer: Io.Writer = .fixed(&buf);
-    var args: cli.Args = .fromSlice(&.{ "fmt", "--stdin" });
+    var args: Args = .fromSlice(&.{ "fmt", "--stdin" });
     const config = try parseArgs(testing.allocator, &args, &writer);
 
     try testing.expect(config.format);
@@ -1125,8 +1131,8 @@ test "fmt --stdin parses" {
 test "fmt keeps a path after the command" {
     var buf: [256]u8 = undefined;
     var writer: Io.Writer = .fixed(&buf);
-    var args: cli.Args = .fromSlice(&.{ "fmt", "src" });
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var args: Args = .fromSlice(&.{ "fmt", "src" });
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const config = try parseArgs(arena_state.allocator(), &args, &writer);
 
@@ -1311,7 +1317,7 @@ test "formatBuffer respects an ignored Z039" {
 test "fmt --check parses" {
     var buf: [256]u8 = undefined;
     var writer: Io.Writer = .fixed(&buf);
-    var args: cli.Args = .fromSlice(&.{ "fmt", "--check" });
+    var args: Args = .fromSlice(&.{ "fmt", "--check" });
     const config = try parseArgs(testing.allocator, &args, &writer);
 
     try testing.expect(config.format);
@@ -1629,7 +1635,7 @@ test "lintDirectory includes zon files" {
             &writer,
         ),
     );
-    try testing.expect(std.mem.find(u8, writer.buffered(), "Z041") != null);
+    try testing.expect(mem.find(u8, writer.buffered(), "Z041") != null);
 }
 
 test "parseLibDirFromZigEnv" {
@@ -1653,10 +1659,10 @@ test "parseLibDirFromZigEnv: missing field" {
 test "--explain parses a rule code" {
     var buf: [256]u8 = undefined;
     var writer: Io.Writer = .fixed(&buf);
-    var args: cli.Args = .fromSlice(&.{ "--explain", "Z024" });
+    var args: Args = .fromSlice(&.{ "--explain", "Z024" });
     const config = try parseArgs(testing.allocator, &args, &writer);
 
-    try testing.expectEqual(rules.Rule.Z024, config.explain_rule.?);
+    try testing.expectEqual(Rule.Z024, config.explain_rule.?);
     try testing.expect(!config.list_rules);
 }
 
@@ -1667,7 +1673,7 @@ test "--explain without a code is an argument error" {
     try testing.expectError(
         error.InvalidArgs,
         blk: {
-            var args: cli.Args = .fromSlice(&.{"--explain"});
+            var args: Args = .fromSlice(&.{"--explain"});
             break :blk parseArgs(testing.allocator, &args, &writer);
         },
     );
@@ -1680,7 +1686,7 @@ test "--explain rejects an unknown rule code" {
     try testing.expectError(
         error.InvalidArgs,
         blk: {
-            var args: cli.Args = .fromSlice(&.{ "--explain", "Z999" });
+            var args: Args = .fromSlice(&.{ "--explain", "Z999" });
             break :blk parseArgs(testing.allocator, &args, &writer);
         },
     );
@@ -1689,7 +1695,7 @@ test "--explain rejects an unknown rule code" {
 test "--list-rules sets the flag" {
     var buf: [256]u8 = undefined;
     var writer: Io.Writer = .fixed(&buf);
-    var args: cli.Args = .fromSlice(&.{"--list-rules"});
+    var args: Args = .fromSlice(&.{"--list-rules"});
     const config = try parseArgs(testing.allocator, &args, &writer);
 
     try testing.expect(config.list_rules);
@@ -1722,11 +1728,11 @@ test "applyOnlyRules keeps ignore precedence" {
 }
 
 test "--format=json parses an inline value" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var buf: [256]u8 = undefined;
     var writer: Io.Writer = .fixed(&buf);
-    var args: cli.Args = .fromSlice(&.{ "--format=json", "src" });
+    var args: Args = .fromSlice(&.{ "--format=json", "src" });
     const config = try parseArgs(arena_state.allocator(), &args, &writer);
 
     try testing.expectEqual(OutputFormat.json, config.output_format);
@@ -1737,7 +1743,7 @@ test "--format=json parses an inline value" {
 test "--format accepts text and rejects other values" {
     var buf: [256]u8 = undefined;
     var writer: Io.Writer = .fixed(&buf);
-    var args: cli.Args = .fromSlice(&.{ "--format", "text" });
+    var args: Args = .fromSlice(&.{ "--format", "text" });
     const config = try parseArgs(testing.allocator, &args, &writer);
     try testing.expectEqual(OutputFormat.text, config.output_format);
 
@@ -1746,11 +1752,11 @@ test "--format accepts text and rejects other values" {
     try testing.expectError(
         error.InvalidArgs,
         blk: {
-            var bad_args: cli.Args = .fromSlice(&.{"--format=xml"});
+            var bad_args: Args = .fromSlice(&.{"--format=xml"});
             break :blk parseArgs(testing.allocator, &bad_args, &bad_writer);
         },
     );
-    try testing.expect(std.mem.find(u8, bad_writer.buffered(), "unknown format") != null);
+    try testing.expect(mem.find(u8, bad_writer.buffered(), "unknown format") != null);
 }
 
 test "--format without a value is an argument error" {
@@ -1759,14 +1765,14 @@ test "--format without a value is an argument error" {
     try testing.expectError(
         error.InvalidArgs,
         blk: {
-            var args: cli.Args = .fromSlice(&.{"--format"});
+            var args: Args = .fromSlice(&.{"--format"});
             break :blk parseArgs(testing.allocator, &args, &writer);
         },
     );
 }
 
 test "writeDiagnostics JSON writes one object per finding in line order" {
-    var diagnostics = [_]Linter.Diagnostic{
+    var diagnostics = [_]Diagnostic{
         .{ .path = "src/a.zig", .line = 5, .column = 4, .rule = .Z001, .context = "BadName" },
         .{ .path = "src/a.zig", .line = 2, .column = 1, .rule = .Z039, .context = "" },
     };
@@ -1789,7 +1795,7 @@ test "writeDiagnostics JSON writes one object per finding in line order" {
 }
 
 test "writeDiagnostics JSON writes nothing when there are no findings" {
-    var none: [0]Linter.Diagnostic = .{};
+    var none: [0]Diagnostic = .{};
     var out_buf: [256]u8 = undefined;
     var out: Io.Writer = .fixed(&out_buf);
     var err_buf: [256]u8 = undefined;
@@ -1802,7 +1808,7 @@ test "writeDiagnostics JSON writes nothing when there are no findings" {
 }
 
 test "writeDiagnostics JSON honors only, ignore, and config filters" {
-    var diagnostics = [_]Linter.Diagnostic{
+    var diagnostics = [_]Diagnostic{
         .{ .path = "a.zig", .line = 1, .column = 1, .rule = .Z001, .context = "BadName" },
         .{ .path = "a.zig", .line = 2, .column = 1, .rule = .Z039, .context = "" },
     };
@@ -1819,8 +1825,8 @@ test "writeDiagnostics JSON honors only, ignore, and config filters" {
     applyOnlyRules(&only_config);
     const only_count = try writeDiagnostics(diagnostics[0..], &only_config, false, null, &err);
     try testing.expectEqual(@as(usize, 1), only_count);
-    try testing.expect(std.mem.find(u8, out.buffered(), "\"code\":\"Z039\"") != null);
-    try testing.expect(std.mem.find(u8, out.buffered(), "\"code\":\"Z001\"") == null);
+    try testing.expect(mem.find(u8, out.buffered(), "\"code\":\"Z039\"") != null);
+    try testing.expect(mem.find(u8, out.buffered(), "\"code\":\"Z001\"") == null);
 
     var filtered_buf: [1024]u8 = undefined;
     var filtered_out: Io.Writer = .fixed(&filtered_buf);
@@ -1844,7 +1850,7 @@ test "writeDiagnostics JSON honors only, ignore, and config filters" {
 test "writeJsonFinding escapes strings" {
     var out_buf: [512]u8 = undefined;
     var out: Io.Writer = .fixed(&out_buf);
-    const diag: Linter.Diagnostic = .{
+    const diag: Diagnostic = .{
         .path = "a.zig",
         .line = 1,
         .column = 2,
@@ -1853,7 +1859,7 @@ test "writeJsonFinding escapes strings" {
     };
     try writeJsonFinding(&out, diag, "a\"b.zig", "say \"hi\"\n");
 
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const Parsed = struct {
         code: []const u8,
@@ -1904,7 +1910,7 @@ test "lintPath JSON emits findings and returns their count" {
     try testing.expectEqual(@as(usize, 2), issues);
     try testing.expectEqual(@as(u8, 1), exitCode(issues));
 
-    var lines = std.mem.splitScalar(u8, out.buffered(), '\n');
+    var lines = mem.splitScalar(u8, out.buffered(), '\n');
     const first = lines.next().?;
     const second = lines.next().?;
     try testing.expectStringStartsWith(
