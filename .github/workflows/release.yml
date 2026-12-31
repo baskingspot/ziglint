@@ -20,3 +20,63 @@ jobs:
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+
+  nix:
+    name: Update ziglint in baskingspot/nix
+    needs: release
+    if: github.repository == 'baskingspot/ziglint' && !contains(github.ref_name, '-')
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: nix
+        with:
+          repository: baskingspot/nix
+          ref: main
+          persist-credentials: false
+      - name: Read the published checksums
+        id: pin
+        env:
+          TAG: ${{ github.ref_name }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash scripts/update-toolchain-data.sh ziglint "$TAG"
+          if ! git diff --quiet -- pkgs/zig-toolchain/data/programs.json; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        if: steps.pin.outputs.changed == 'true'
+        with:
+          install_url: https://releases.nixos.org/nix/nix-2.35.3/install
+      - name: Test the updated toolchain
+        if: steps.pin.outputs.changed == 'true'
+        run: nix develop --command just ci
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app
+        if: steps.pin.outputs.changed == 'true'
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: baskingspot
+          repositories: nix
+          permission-contents: write
+      - name: Commit only the tested program pins
+        if: steps.pin.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BASE: ${{ steps.nix.outputs.commit }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          file=pkgs/zig-toolchain/data/programs.json
+          jq -n --arg base "$BASE" --arg tag "$TAG" --arg path "$file" --arg data "$(base64 -w0 "$file")" '{
+            query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { url } } }",
+            variables: { input: {
+              branch: { repositoryNameWithOwner: "baskingspot/nix", branchName: "main" },
+              expectedHeadOid: $base,
+              message: { headline: ("zig-toolchain: update ziglint to " + $tag) },
+              fileChanges: { additions: [{ path: $path, contents: $data }] }
+            } }
+          }' | gh api graphql --input - --jq '.data.createCommitOnBranch.commit.url'
