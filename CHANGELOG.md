@@ -5,6 +5,8 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+## [0.15.0] - 2027-01-01
+
 ### Added
 
 - Z045 reports `comptime` on an expression that is already evaluated at

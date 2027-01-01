@@ -331,7 +331,7 @@ answer too.
 # Use it from Zig
 
 A tool that adds its own checks can run ziglint's rules itself. Add the
-package with `zig fetch --save https://baskingspot.dev/ziglint/v0.14.0.tar.gz`,
+package with `zig fetch --save https://baskingspot.dev/ziglint/v0.15.0.tar.gz`,
 and import its module in `build.zig`:
 
 ```zig
