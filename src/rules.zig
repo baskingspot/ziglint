@@ -54,6 +54,7 @@ pub const Rule = enum(u16) {
     Z042 = 42,
     Z043 = 43,
     Z044 = 44,
+    Z045 = 45,
 
     /// Returns the config struct type for this rule.
     /// All config types have `enabled: bool` (default varies per rule).
@@ -495,6 +496,10 @@ pub const Rule = enum(u16) {
                     .{ y, alias, r, m, path, r, uses, tokens, nodes },
                 );
             },
+            .Z045 => try writer.print(
+                "redundant {s}comptime{s}: expression is already evaluated at comptime",
+                .{ p, r },
+            ),
         }
     }
 };
@@ -1009,6 +1014,17 @@ test "Z018 message names enum intCast casts" {
     try Rule.Z018.writeMessage(&output.writer, "u32\x00intcast", false);
     try testing.expectEqualStrings(
         "redundant @intCast: type u32 already known from context",
+        output.written(),
+    );
+}
+
+test "Z045 message names the redundant keyword" {
+    var output: Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+
+    try Rule.Z045.writeMessage(&output.writer, "", false);
+    try testing.expectEqualStrings(
+        "redundant comptime: expression is already evaluated at comptime",
         output.written(),
     );
 }

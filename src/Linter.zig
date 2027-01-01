@@ -416,6 +416,7 @@ pub fn lint(self: *Linter) void {
     self.checkUnusedDecls();
     self.checkAliasUsage();
     self.checkImportAliases();
+    self.checkRedundantComptimeAll();
     self.checkThisBuiltin();
     self.checkInlineImports();
     self.checkCatchReturnAll();
@@ -1279,6 +1280,15 @@ fn buildParentMap(self: *Linter) void {
                 if (self.tree.nodeData(node).opt_node.unwrap()) |expr| {
                     self.parent_map[@backingInt(expr)] = node.toOptional();
                 }
+                continue;
+            },
+            .@"comptime", .bool_not, .negation, .bit_not, .negation_wrap, .address_of, .deref => {
+                self.parent_map[@backingInt(self.tree.nodeData(node).node)] = node.toOptional();
+                continue;
+            },
+            .grouped_expression, .unwrap_optional => {
+                const data = self.tree.nodeData(node).node_and_token;
+                self.parent_map[@backingInt(data[0])] = node.toOptional();
                 continue;
             },
             // A call carries one child per argument, and the count is the
@@ -4363,6 +4373,376 @@ fn redundantCastFixes(self: *Linter, node: Ast.Node.Index, expr: Ast.Node.Index)
         .replacement = replacement,
     }};
     return self.ownFixes(&edits);
+}
+
+const LocalBinding = union(enum) {
+    param: Ast.full.FnProto.Param,
+    var_decl: Ast.full.VarDecl,
+};
+
+fn checkRedundantComptimeAll(self: *Linter) void {
+    if (!self.config.isRuleEnabled(.Z045)) return;
+    if (mem.find(u8, self.source, "comptime") == null) return;
+    for (0..self.tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        if (self.tree.nodeTag(node) != .@"comptime") continue;
+        self.checkRedundantComptime(node);
+    }
+}
+
+/// Z045: a `comptime` annotation is redundant when the expression is always
+/// evaluated at comptime: its value is already known, it is an argument to a
+/// comptime parameter, the call returns a comptime-only type, or the enclosing
+/// function body already runs at comptime because it returns `type`.
+fn checkRedundantComptime(self: *Linter, node: Ast.Node.Index) void {
+    if (!self.config.isRuleEnabled(.Z045)) return;
+    const inner = self.tree.nodeData(node).node;
+    // `comptime { ... }` introduces a comptime scope rather than annotating a
+    // value. Its body is checked from the outside.
+    switch (self.tree.nodeTag(inner)) {
+        .block, .block_two, .block_semicolon, .block_two_semicolon => return,
+        else => {},
+    }
+    if (!self.isComptimeExpr(inner, 0) and !self.inComptimeContext(node)) return;
+    self.reportWithFixes(
+        self.tokenLocation(self.tree.nodeMainToken(node)),
+        .Z045,
+        "",
+        self.redundantComptimeFixes(node, inner),
+    );
+}
+
+fn redundantComptimeFixes(self: *Linter, node: Ast.Node.Index, inner: Ast.Node.Index) []const Fix {
+    const kw_token = self.tree.nodeMainToken(node);
+    const keep_token = self.tree.firstToken(inner);
+    const start = self.tree.tokenStart(kw_token);
+    const end = self.tree.tokenStart(keep_token);
+    const kw_end = start + self.tree.tokenSlice(kw_token).len;
+    if (kw_end > end or end > self.source.len) return &.{};
+    if (self.tokenLocation(kw_token).line != self.tokenLocation(keep_token).line) return &.{};
+    for (self.source[kw_end..end]) |c| {
+        if (c != ' ' and c != '\t') return &.{};
+    }
+    const edits = [1]Fix{.{
+        .start = @intCast(start),
+        .end = @intCast(end),
+        .replacement = "",
+    }};
+    return self.ownFixes(&edits);
+}
+
+/// True when the expression is already evaluated at comptime from its syntax
+/// and the visible bindings alone. Calls and blocks are not included unless
+/// their result type forces comptime evaluation.
+fn isComptimeExpr(self: *Linter, node: Ast.Node.Index, depth: u8) bool {
+    if (depth > 16) return false;
+    const tag = self.tree.nodeTag(node);
+    switch (tag) {
+        .number_literal,
+        .string_literal,
+        .multiline_string_literal,
+        .char_literal,
+        .enum_literal,
+        .error_value,
+        .unreachable_literal,
+        .anyframe_literal,
+        .@"comptime",
+        .container_decl,
+        .container_decl_trailing,
+        .container_decl_two,
+        .container_decl_two_trailing,
+        .container_decl_arg,
+        .container_decl_arg_trailing,
+        .tagged_union,
+        .tagged_union_trailing,
+        .tagged_union_two,
+        .tagged_union_two_trailing,
+        .tagged_union_enum_tag,
+        .tagged_union_enum_tag_trailing,
+        .error_set_decl,
+        .optional_type,
+        .array_type,
+        .array_type_sentinel,
+        .ptr_type_aligned,
+        .ptr_type_sentinel,
+        .ptr_type,
+        .ptr_type_bit_range,
+        .error_union,
+        .fn_proto_simple,
+        .fn_proto_multi,
+        .fn_proto_one,
+        .fn_proto,
+        .anyframe_type,
+        => return true,
+        .identifier => return self.isComptimeIdentifier(node, depth + 1),
+        .grouped_expression, .unwrap_optional => {
+            const data = self.tree.nodeData(node).node_and_token;
+            return self.isComptimeExpr(data[0], depth + 1);
+        },
+        .bool_not, .negation, .bit_not, .negation_wrap => {
+            return self.isComptimeExpr(self.tree.nodeData(node).node, depth + 1);
+        },
+        .field_access => {
+            const data = self.tree.nodeData(node).node_and_token;
+            return self.isComptimeExpr(data[0], depth + 1);
+        },
+        .array_access,
+        .slice_open,
+        .@"orelse",
+        .equal_equal,
+        .bang_equal,
+        .less_than,
+        .greater_than,
+        .less_or_equal,
+        .greater_or_equal,
+        .bool_and,
+        .bool_or,
+        .bit_and,
+        .bit_xor,
+        .bit_or,
+        .div,
+        .mod,
+        .mul,
+        .mul_wrap,
+        .mul_sat,
+        .add,
+        .sub,
+        .add_wrap,
+        .sub_wrap,
+        .add_sat,
+        .sub_sat,
+        .shl,
+        .shl_sat,
+        .shr,
+        .array_cat,
+        => {
+            const data = self.tree.nodeData(node).node_and_node;
+            return self.isComptimeExpr(data[0], depth + 1) and
+                self.isComptimeExpr(data[1], depth + 1);
+        },
+        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+            const main = self.tree.nodeMainToken(node);
+            if (tokenIs(&self.tree, main, "@TypeOf")) return true;
+            var buf: [2]Ast.Node.Index = undefined;
+            const params = self.tree.builtinCallParams(&buf, node) orelse return false;
+            for (params) |param| {
+                if (!self.isComptimeExpr(param, depth + 1)) return false;
+            }
+            return true;
+        },
+        .call_one, .call_one_comma, .call, .call_comma => {
+            return self.callReturnsComptimeOnly(node);
+        },
+        else => return false,
+    }
+}
+
+fn isComptimeIdentifier(self: *Linter, node: Ast.Node.Index, depth: u8) bool {
+    const name = tokenText(&self.tree, self.tree.nodeMainToken(node));
+    if (mem.eql(u8, name, "true") or mem.eql(u8, name, "false") or
+        mem.eql(u8, name, "null") or mem.eql(u8, name, "undefined"))
+    {
+        return true;
+    }
+    if (isBuiltinType(name)) return true;
+
+    if (self.findLocalBinding(node, name)) |binding| {
+        switch (binding) {
+            .param => |param| return self.paramIsComptime(&self.tree, param),
+            .var_decl => |var_decl| {
+                if (var_decl.comptime_token != null) return true;
+                if (self.tree.tokenTag(var_decl.ast.mut_token) == .keyword_var) return false;
+                const init_node = var_decl.ast.init_node.unwrap() orelse return false;
+                return self.isComptimeExpr(init_node, depth + 1);
+            },
+        }
+    }
+    return self.rootDeclComptime(name) orelse false;
+}
+
+fn findLocalBinding(self: *Linter, use_site: Ast.Node.Index, name: []const u8) ?LocalBinding {
+    var current = use_site;
+    while (true) {
+        const parent = self.parent_map[@backingInt(current)].unwrap() orelse break;
+        switch (self.tree.nodeTag(parent)) {
+            .block, .block_semicolon => {
+                var buf: [2]Ast.Node.Index = undefined;
+                if (self.tree.blockStatements(&buf, parent)) |stmts| {
+                    if (self.findLocalDeclIn(stmts, use_site, name)) |var_decl| {
+                        return .{ .var_decl = var_decl };
+                    }
+                }
+            },
+            .block_two, .block_two_semicolon => {
+                const data = self.tree.nodeData(parent).opt_node_and_opt_node;
+                var stmts: [2]Ast.Node.Index = undefined;
+                var len: usize = 0;
+                if (data[0].unwrap()) |stmt| {
+                    stmts[len] = stmt;
+                    len += 1;
+                }
+                if (data[1].unwrap()) |stmt| {
+                    stmts[len] = stmt;
+                    len += 1;
+                }
+                if (self.findLocalDeclIn(stmts[0..len], use_site, name)) |var_decl| {
+                    return .{ .var_decl = var_decl };
+                }
+            },
+            .fn_decl => {
+                if (self.findParamByName(parent, name)) |param| return .{ .param = param };
+                break;
+            },
+            else => {},
+        }
+        current = parent;
+    }
+    return null;
+}
+
+fn findLocalDeclIn(
+    self: *Linter,
+    stmts: []const Ast.Node.Index,
+    use_site: Ast.Node.Index,
+    name: []const u8,
+) ?Ast.full.VarDecl {
+    const use_token = self.tree.nodeMainToken(use_site);
+    for (stmts) |stmt| {
+        const var_decl = self.tree.fullVarDecl(stmt) orelse continue;
+        if (!tokenIs(&self.tree, var_decl.ast.mut_token + 1, name)) continue;
+        if (self.tree.nodeMainToken(stmt) > use_token) continue;
+        return var_decl;
+    }
+    return null;
+}
+
+fn findParamByName(
+    self: *Linter,
+    fn_decl: Ast.Node.Index,
+    name: []const u8,
+) ?Ast.full.FnProto.Param {
+    var proto_buf: [1]Ast.Node.Index = undefined;
+    const fn_proto = self.tree.fullFnProto(&proto_buf, fn_decl) orelse return null;
+    var it = fn_proto.iterate(&self.tree);
+    while (it.next()) |param| {
+        const name_token = param.name_token orelse continue;
+        if (!tokenIs(&self.tree, name_token, name)) continue;
+        return param;
+    }
+    return null;
+}
+
+fn rootDeclComptime(self: *Linter, name: []const u8) ?bool {
+    const root_node: Ast.Node.Index = blk: {
+        if (self.module_decl_index) |idx| {
+            const root = idx.roots.get(name) orelse return null;
+            break :blk root.node;
+        }
+        for (self.tree.rootDecls()) |decl| {
+            switch (self.tree.nodeTag(decl)) {
+                .fn_decl => {
+                    var buf: [1]Ast.Node.Index = undefined;
+                    const proto = self.tree.fullFnProto(&buf, decl) orelse continue;
+                    const name_token = proto.name_token orelse continue;
+                    if (!tokenIs(&self.tree, name_token, name)) continue;
+                    break :blk decl;
+                },
+                .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
+                    const var_decl = self.tree.fullVarDecl(decl) orelse continue;
+                    if (!tokenIs(&self.tree, var_decl.ast.mut_token + 1, name)) continue;
+                    break :blk decl;
+                },
+                else => continue,
+            }
+        }
+        return null;
+    };
+    if (self.tree.nodeTag(root_node) == .fn_decl) return true;
+    const var_decl = self.tree.fullVarDecl(root_node) orelse return null;
+    return self.tree.tokenTag(var_decl.ast.mut_token) == .keyword_const;
+}
+
+fn paramIsComptime(_: *Linter, tree: *const Ast, param: Ast.full.FnProto.Param) bool {
+    if (param.comptime_noalias) |token| {
+        if (tree.tokenTag(token) == .keyword_comptime) return true;
+    }
+    const type_node = param.type_expr orelse return false;
+    if (tree.nodeTag(type_node) != .identifier) return false;
+    return tokenIs(tree, tree.nodeMainToken(type_node), "type");
+}
+
+fn callReturnsComptimeOnly(self: *Linter, call_node: Ast.Node.Index) bool {
+    var call_buf: [1]Ast.Node.Index = undefined;
+    const call = self.tree.fullCall(&call_buf, call_node) orelse return false;
+    const resolved = self.resolveCalledFnProto(call.ast.fn_expr) orelse return false;
+    var proto_buf: [1]Ast.Node.Index = undefined;
+    const proto = resolved.tree.fullFnProto(&proto_buf, resolved.fn_node) orelse return false;
+    const ret = proto.ast.return_type.unwrap() orelse return false;
+    return isComptimeOnlyTypeNode(resolved.tree, ret);
+}
+
+fn isComptimeOnlyTypeNode(tree: *const Ast, node: Ast.Node.Index) bool {
+    if (tree.nodeTag(node) != .identifier) return false;
+    const token = tree.nodeMainToken(node);
+    return tokenIs(tree, token, "type") or
+        tokenIs(tree, token, "comptime_int") or
+        tokenIs(tree, token, "comptime_float");
+}
+
+/// True when the annotation is nested in a context that already evaluates at
+/// comptime: another `comptime`, a call argument for a comptime parameter or a
+/// comptime-only return type, or the body of a function that returns `type`.
+fn inComptimeContext(self: *Linter, node: Ast.Node.Index) bool {
+    var current = node;
+    var in_body = false;
+    while (true) {
+        const parent = self.parent_map[@backingInt(current)].unwrap() orelse break;
+        switch (self.tree.nodeTag(parent)) {
+            .@"comptime" => return true,
+            .block, .block_semicolon, .block_two, .block_two_semicolon => in_body = true,
+            .fn_decl => {
+                if (in_body) {
+                    var proto_buf: [1]Ast.Node.Index = undefined;
+                    const proto = self.tree.fullFnProto(&proto_buf, parent) orelse return false;
+                    const ret = proto.ast.return_type.unwrap() orelse return false;
+                    return isComptimeOnlyTypeNode(&self.tree, ret);
+                }
+            },
+            .call, .call_comma, .call_one, .call_one_comma => {
+                if (self.callArgIsComptime(parent, current) or
+                    self.callReturnsComptimeOnly(parent)) return true;
+            },
+            else => {},
+        }
+        current = parent;
+    }
+    return false;
+}
+
+fn callArgIsComptime(self: *Linter, call_node: Ast.Node.Index, child: Ast.Node.Index) bool {
+    var call_buf: [1]Ast.Node.Index = undefined;
+    const call = self.tree.fullCall(&call_buf, call_node) orelse return false;
+    var arg_index: usize = 0;
+    var found = false;
+    for (call.ast.params, 0..) |param, i| {
+        if (param == child) {
+            arg_index = i;
+            found = true;
+            break;
+        }
+    }
+    if (!found) return false;
+
+    const resolved = self.resolveCalledFnProto(call.ast.fn_expr) orelse return false;
+    var proto_buf: [1]Ast.Node.Index = undefined;
+    const proto = resolved.tree.fullFnProto(&proto_buf, resolved.fn_node) orelse return false;
+    var it = proto.iterate(resolved.tree);
+    if (self.callSkipsReceiver(call.ast.fn_expr)) _ = it.next();
+    var param_index: usize = 0;
+    while (it.next()) |param| : (param_index += 1) {
+        if (param_index == arg_index) return self.paramIsComptime(resolved.tree, param);
+    }
+    return false;
 }
 
 fn trackImportBinding(
@@ -15771,4 +16151,166 @@ test "Z018: ignore casts in struct fields" {
     defer linter.deinit();
     linter.lint();
     try testing.expectEqual(0, linter.diagnosticCount(.Z018));
+}
+
+test "Z045: flag a comptime operator on a comptime parameter" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn cstr(comptime s: []const u8) [*:0]const u8 {
+        \\    const buf = comptime s ++ "\x00";
+        \\    return buf[0..s.len :0].ptr;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z045));
+}
+
+test "Z045: flag a comptime condition on a comptime parameter" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn enabled(comptime flag: bool) bool {
+        \\    if (comptime flag) return true;
+        \\    return false;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z045));
+}
+
+test "Z045: flag a comptime builtin result" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn size() usize {
+        \\    return comptime @sizeOf(u64);
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z045));
+}
+
+test "Z045: flag a comptime constant membership test" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn optional(comptime T: type) bool {
+        \\    return comptime @typeInfo(T) == .optional;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z045));
+}
+
+test "Z045: flag comptime in a type-returning function body" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn double(x: u32) u32 {
+        \\    return x * 2;
+        \\}
+        \\fn make(comptime x: u32) type {
+        \\    const y = comptime double(x);
+        \\    return struct {
+        \\        pub const value = y;
+        \\    };
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z045));
+}
+
+test "Z045: allow comptime in a runtime method of a returned type" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn length(s: []const u8) usize {
+        \\    return s.len;
+        \\}
+        \\fn make() type {
+        \\    return struct {
+        \\        pub fn count(comptime s: []const u8) usize {
+        \\            return comptime length(s);
+        \\        }
+        \\    };
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z045));
+}
+
+test "Z045: flag comptime argument for a comptime parameter" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn length(comptime s: []const u8) usize {
+        \\    return s.len;
+        \\}
+        \\fn count() usize {
+        \\    return length(comptime "ab");
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z045));
+}
+
+test "Z045: allow comptime on a runtime function call" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn length(s: []const u8) usize {
+        \\    return s.len;
+        \\}
+        \\fn count(comptime s: []const u8) usize {
+        \\    return comptime length(s);
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z045));
+}
+
+test "Z045: allow a comptime block" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn helper(x: u32) u32 {
+        \\    return x;
+        \\}
+        \\fn value() u32 {
+        \\    return comptime blk: {
+        \\        const x = helper(1);
+        \\        break :blk x;
+        \\    };
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z045));
+}
+
+test "Z045: allow a container-level comptime block form" {
+    var linter: Linter = .init(testing.allocator,
+        \\comptime {
+        \\    const x = 1;
+        \\    _ = x;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z045));
+}
+
+test "Z045: flag comptime on a comptime local constant" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn f() u32 {
+        \\    const x = 1;
+        \\    return comptime x;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z045));
+}
+
+test "Z045: allow comptime on a runtime local variable" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn f() u32 {
+        \\    var x: u32 = 1;
+        \\    return comptime x;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z045));
 }

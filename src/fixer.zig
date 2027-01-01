@@ -1279,3 +1279,18 @@ test "fixSource: enum tag bare @intCast becomes the inner expression" {
     defer testing.allocator.free(fixed);
     try testing.expect(mem.find(u8, fixed, "foo = c.T_Foo,") != null);
 }
+
+test "fixSource: redundant comptime keyword is removed" {
+    const config: Config = .{};
+    const source =
+        \\fn count(comptime s: []const u8) usize {
+        \\    return comptime s.len;
+        \\}
+        \\
+    ;
+    var stats: Stats = .{};
+    const filter: Filter = .{ .config = &config };
+    const fixed = (try fixSource(testing.allocator, source, filter, &stats)).?;
+    defer testing.allocator.free(fixed);
+    try testing.expect(mem.find(u8, fixed, "return s.len;") != null);
+}

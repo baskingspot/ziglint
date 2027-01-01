@@ -92,7 +92,7 @@ ziglint --fix
 ziglint --fix --only Z024 src
 ```
 
-The rules with a fix are Z007, Z013, Z018, Z024, Z025, Z029, Z034, Z039, and Z043. A
+The rules with a fix are Z007, Z013, Z018, Z024, Z025, Z029, Z034, Z039, Z043, and Z045. A
 rule without one keeps reporting.
 
 ## Configure it
