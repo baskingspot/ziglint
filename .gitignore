@@ -18,4 +18,4 @@ dist/
 
 # Built by `just zed-build`.
 editors/zed/target/
-editors/zed/extension.wasm
+editors/zed/*.wasm

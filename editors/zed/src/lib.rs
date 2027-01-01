@@ -10,10 +10,13 @@ impl zed::Extension for ZiglintExtension {
     fn language_server_command(
         &mut self,
         _language_server_id: &zed::LanguageServerId,
-        _worktree: &zed::Worktree,
+        worktree: &zed::Worktree,
     ) -> Result<zed::Command, String> {
+        let command = worktree.which("ziglint").ok_or_else(|| {
+            "ziglint was not found in PATH. Install ziglint on this host, or set `lsp.ziglint.binary.path` in your Zed settings.".to_string()
+        })?;
         Ok(zed::Command {
-            command: "ziglint".to_string(),
+            command,
             args: vec!["lsp".to_string()],
             env: Vec::new(),
         })

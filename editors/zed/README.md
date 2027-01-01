@@ -17,8 +17,9 @@ This uses a temporary Rust toolchain and the `wasm32-wasip2` target. It writes
 
 Run `zed: install dev extension` and select `editors/zed`.
 
-The extension launches `ziglint lsp` from `PATH`. For a local build, set the
-binary in Zed settings:
+The extension does not bundle ziglint. It finds `ziglint` on `PATH` and
+launches `ziglint lsp`; for a remote project, ziglint must be installed on the
+remote host. If it is somewhere else, set the binary in Zed settings:
 
 ```json
 {

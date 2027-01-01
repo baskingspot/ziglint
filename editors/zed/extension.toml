@@ -1,5 +1,5 @@
-id = "ziglint"
-name = "ziglint"
+id = "ziglint-lsp"
+name = "ziglint LSP"
 description = "Experimental ziglint diagnostics and fixes for Zig."
 version = "0.0.0"
 schema_version = 1
@@ -8,4 +8,4 @@ repository = "https://github.com/baskingspot/ziglint"
 
 [language_servers.ziglint]
 name = "ziglint"
-language = "Zig"
+languages = ["Zig"]
