@@ -92,15 +92,41 @@ fn writeConfigOverrides(
                 if (cfg_type == bool) continue; // handled by writeStatus
                 const effective = @field(rule_config, cfg_name);
                 const default = @field(@TypeOf(rule_config){}, cfg_name);
-                if (effective != default) {
-                    try writer.print(
-                        "{s}{s}: {} (default: {}){s}\n",
-                        .{ d, cfg_name, effective, default, r },
-                    );
+                const changed = if (cfg_type == []const []const u8)
+                    !stringSliceEql(effective, default)
+                else
+                    effective != default;
+                if (changed) {
+                    try writer.print("{s}{s}: ", .{ d, cfg_name });
+                    try writeConfigValue(writer, cfg_type, effective);
+                    try writer.writeAll(" (default: ");
+                    try writeConfigValue(writer, cfg_type, default);
+                    try writer.print("){s}\n", .{r});
                 }
             }
         }
     }
+}
+
+fn writeConfigValue(writer: *Io.Writer, comptime T: type, value: T) !void {
+    if (T == []const []const u8) {
+        try writer.writeByte('{');
+        for (value, 0..) |item, i| {
+            if (i > 0) try writer.writeAll(", ");
+            try writer.print("\"{s}\"", .{item});
+        }
+        try writer.writeByte('}');
+    } else {
+        try writer.print("{}", .{value});
+    }
+}
+
+fn stringSliceEql(left: []const []const u8, right: []const []const u8) bool {
+    if (left.len != right.len) return false;
+    for (left, right) |a, b| {
+        if (!mem.eql(u8, a, b)) return false;
+    }
+    return true;
 }
 
 test "printRule shows the title and the project override" {
@@ -115,6 +141,21 @@ test "printRule shows the title and the project override" {
     try testing.expectStringStartsWith(output, "Z024: Line exceeds maximum length\n");
     try testing.expect(mem.find(u8, output, "max_length: 255 (default: 120)") != null);
     try testing.expect(mem.find(u8, output, "## Examples") != null);
+}
+
+test "printRule shows Z044 module overrides" {
+    var config: FileConfig = .{};
+    config.rules.Z044.modules = &.{"stdx"};
+
+    var buf: [4096]u8 = undefined;
+    var writer: Io.Writer = .fixed(&buf);
+    try printRule(&writer, .Z044, &config, false);
+
+    try testing.expect(mem.find(
+        u8,
+        writer.buffered(),
+        "modules: {\"stdx\"} (default: {\"std\"})",
+    ) != null);
 }
 
 test "printRule omits overrides at their default" {

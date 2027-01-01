@@ -160,6 +160,24 @@ fn parseConfigSource(allocator: Allocator, source: [:0]const u8) !Config {
 
     if (zon_config.rules) |zon_rules| {
         config.rules = zon_rules;
+        const modules = config.rules.Z044.modules;
+        if (!(modules.len == 1 and std.mem.eql(u8, modules[0], "std"))) {
+            if (modules.len == 0) {
+                config.rules.Z044.modules = &.{};
+            } else {
+                const copied = try allocator.alloc([]const u8, modules.len);
+                var filled: usize = 0;
+                errdefer {
+                    for (copied[0..filled]) |item| allocator.free(item);
+                    allocator.free(copied);
+                }
+                for (modules, 0..) |module, i| {
+                    copied[i] = try allocator.dupe(u8, module);
+                    filled = i + 1;
+                }
+                config.rules.Z044.modules = copied;
+            }
+        }
     }
 
     return config;
@@ -249,4 +267,22 @@ test "parse paths config" {
     try testing.expectEqual(2, config.paths.len);
     try testing.expectEqualStrings("src", config.paths[0]);
     try testing.expectEqualStrings("lib", config.paths[1]);
+}
+
+test "parse Z044 modules config" {
+    const source =
+        \\.{
+        \\    .rules = .{
+        \\        .Z044 = .{ .modules = .{ "std", "stdx" } },
+        \\    },
+        \\}
+    ;
+    const config = try parseConfigSource(testing.allocator, source);
+    defer {
+        for (config.rules.Z044.modules) |item| testing.allocator.free(item);
+        testing.allocator.free(config.rules.Z044.modules);
+    }
+    try testing.expectEqual(2, config.rules.Z044.modules.len);
+    try testing.expectEqualStrings("std", config.rules.Z044.modules[0]);
+    try testing.expectEqualStrings("stdx", config.rules.Z044.modules[1]);
 }

@@ -65,6 +65,9 @@ pub const Rule = enum(u16) {
             .Z024 => RuleConfig(struct { max_length: u32 = 120 }, true),
             .Z033 => DisabledConfig, // Redundant type name words - disabled by default
             .Z042 => DisabledConfig, // Named allocator contract - disabled by default
+            .Z044 => RuleConfig(struct {
+                modules: []const []const u8 = &.{"std"},
+            }, true),
             else => DefaultConfig,
         };
     }

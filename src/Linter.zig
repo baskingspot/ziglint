@@ -748,10 +748,32 @@ fn markShadowedRoot(
     shadowed_roots.put(self.allocator, name, {}) catch {};
 }
 
-fn isStdImportBinding(self: *Linter, node: Ast.Node.Index) bool {
-    const var_decl = self.tree.fullVarDecl(node) orelse return false;
-    const init_node = var_decl.ast.init_node.unwrap() orelse return false;
-    return self.isDirectStdImport(init_node);
+fn importPathForBinding(self: *Linter, node: Ast.Node.Index) ?[]const u8 {
+    const var_decl = self.tree.fullVarDecl(node) orelse return null;
+    const init_node = var_decl.ast.init_node.unwrap() orelse return null;
+    if (self.tree.nodeTag(init_node) != .builtin_call_two and
+        self.tree.nodeTag(init_node) != .builtin_call_two_comma) return null;
+    if (!tokenIs(&self.tree, self.tree.nodeMainToken(init_node), "@import")) return null;
+    var buf: [2]Ast.Node.Index = undefined;
+    const params = self.tree.builtinCallParams(&buf, init_node) orelse return null;
+    if (params.len != 1) return null;
+    const arg_token = self.tree.nodeMainToken(params[0]);
+    const raw = self.tree.tokenSlice(arg_token);
+    if (raw.len < 2 or raw[0] != '"') return null;
+    return raw[1 .. raw.len - 1];
+}
+
+fn isConfiguredModuleRoot(self: *Linter, root_name: []const u8, binding_node: Ast.Node.Index) bool {
+    const modules = self.config.rules.Z044.modules;
+    if (modules.len == 0) return false;
+    const import_path = self.importPathForBinding(binding_node);
+    for (modules) |module| {
+        if (mem.eql(u8, module, root_name)) return true;
+        if (import_path) |path| {
+            if (mem.eql(u8, module, path)) return true;
+        }
+    }
+    return false;
 }
 
 fn isPlainAliasName(name: []const u8) bool {
@@ -820,10 +842,9 @@ fn checkImportAliases(self: *Linter) void {
         const parts = identifierPathParts(&self.tree, init_node) orelse continue;
         if (parts.count != 1) continue;
         const root_name = tokenText(&self.tree, parts.root_token);
-        if (!mem.eql(u8, root_name, "std")) continue;
         const binding = self.import_bindings.get(root_name) orelse continue;
         if (!self.isRootScopedDecl(binding.node)) continue;
-        if (!self.isStdImportBinding(binding.node)) continue;
+        if (!self.isConfiguredModuleRoot(root_name, binding.node)) continue;
         const child_name = tokenText(&self.tree, parts.firstField());
         // ziglint-ignore: Z026 -- the alias set is an optimization
         aliased.put(self.allocator, .{ .root = root_name, .child = child_name }, {}) catch {};
@@ -913,10 +934,9 @@ fn checkImportAliases(self: *Linter) void {
                 }
                 const parts = identifierPathParts(&self.tree, node) orelse continue;
                 const root_name = tokenText(&self.tree, parts.root_token);
-                if (!mem.eql(u8, root_name, "std")) continue;
                 const binding = self.import_bindings.get(root_name) orelse continue;
                 if (!self.isRootScopedDecl(binding.node)) continue;
-                if (!self.isStdImportBinding(binding.node)) continue;
+                if (!self.isConfiguredModuleRoot(root_name, binding.node)) continue;
                 if (shadowed_roots.contains(root_name)) continue;
 
                 const child_token = parts.firstField();
@@ -15510,4 +15530,75 @@ test "Z044: ignore paths outside the std namespace" {
     defer linter.deinit();
     linter.lint();
     try testing.expectEqual(0, linter.diagnosticCount(.Z044));
+}
+
+test "Z044: configured module paths are matched" {
+    const config: Config = .{
+        .rules = .{ .Z044 = .{ .modules = &.{ "std", "stdx" } } },
+    };
+    var linter: Linter = .init(testing.allocator,
+        \\const std = @import("std");
+        \\const stdx = @import("stdx");
+        \\pub fn f() bool {
+        \\    return std.mem.eql(u8, "a", "b") and
+        \\        std.mem.eql(u8, "a", "b") and
+        \\        std.mem.eql(u8, "a", "b") and
+        \\        std.mem.eql(u8, "a", "b") and
+        \\        std.mem.eql(u8, "a", "b") and
+        \\        stdx.fmt.allocPrint("") and
+        \\        stdx.fmt.allocPrint("") and
+        \\        stdx.fmt.allocPrint("") and
+        \\        stdx.fmt.allocPrint("") and
+        \\        stdx.fmt.allocPrint("");
+        \\}
+    , "test.zig", &config);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(2, linter.diagnosticCount(.Z044));
+}
+
+test "Z044: modules config replaces the std default" {
+    const config: Config = .{
+        .rules = .{ .Z044 = .{ .modules = &.{"stdx"} } },
+    };
+    var linter: Linter = .init(testing.allocator,
+        \\const std = @import("std");
+        \\const stdx = @import("stdx");
+        \\pub fn f() bool {
+        \\    return std.mem.eql(u8, "a", "b") and
+        \\        std.mem.eql(u8, "a", "b") and
+        \\        std.mem.eql(u8, "a", "b") and
+        \\        std.mem.eql(u8, "a", "b") and
+        \\        std.mem.eql(u8, "a", "b") and
+        \\        stdx.mem.eql(u8, "a", "b") and
+        \\        stdx.mem.eql(u8, "a", "b") and
+        \\        stdx.mem.eql(u8, "a", "b") and
+        \\        stdx.mem.eql(u8, "a", "b") and
+        \\        stdx.mem.eql(u8, "a", "b");
+        \\}
+    , "test.zig", &config);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z044));
+    try testing.expectEqualStrings("stdx.mem\x00mem\x005", z044Context(&linter).?);
+}
+
+test "Z044: configured module entry matches the import path or binding" {
+    const config: Config = .{
+        .rules = .{ .Z044 = .{ .modules = &.{ "stdx", "other/path" } } },
+    };
+    var linter: Linter = .init(testing.allocator,
+        \\const sx = @import("other/path");
+        \\pub fn f() void {
+        \\    _ = sx.mem.a;
+        \\    _ = sx.mem.a;
+        \\    _ = sx.mem.a;
+        \\    _ = sx.mem.a;
+        \\    _ = sx.mem.a;
+        \\}
+    , "test.zig", &config);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z044));
+    try testing.expectEqualStrings("sx.mem\x00mem\x005", z044Context(&linter).?);
 }
