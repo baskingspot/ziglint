@@ -2931,6 +2931,7 @@ fn visitNode(self: *Linter, node: Ast.Node.Index) void {
         },
         .container_field_init, .container_field_align, .container_field => {
             self.checkNamedAllocatorField(node);
+            self.checkEnumFieldRedundantCast(node);
         },
         .@"return" => self.checkReturn(node),
         .@"switch", .switch_comma, .@"if" => self.checkBranchReturns(node),
@@ -4270,6 +4271,98 @@ fn checkRedundantAsInVarDecl(self: *Linter, var_decl: Ast.full.VarDecl) void {
         const loc = self.tokenLocation(self.tree.nodeMainToken(init_node));
         self.reportWithFixes(loc, .Z018, as_type_name, self.redundantAsFixes(init_node));
     }
+}
+
+fn checkEnumFieldRedundantCast(self: *Linter, node: Ast.Node.Index) void {
+    if (!self.config.isRuleEnabled(.Z018)) return;
+
+    const parent = self.parent_map[@backingInt(node)].unwrap() orelse return;
+    var cbuf: [2]Ast.Node.Index = undefined;
+    const container = self.tree.fullContainerDecl(&cbuf, parent) orelse return;
+    if (!mem.eql(u8, self.tree.tokenSlice(container.ast.main_token), "enum")) return;
+    const arg = container.ast.arg.unwrap() orelse return;
+    const backing_name = self.getTypeNodeName(arg) orelse return;
+
+    const field = self.tree.fullContainerField(node) orelse return;
+    const value = field.ast.value_expr.unwrap() orelse return;
+
+    if (self.getAsTypeName(value)) |as_type| {
+        if (!mem.eql(u8, as_type, backing_name)) return;
+        const inner = self.getAsInnerExpr(value) orelse return;
+        if (self.getIntCastExpr(inner)) |leaf| {
+            const context = self.allocator.print("{s}\x00intcast_as", .{backing_name}) catch return;
+            self.trackContext(context);
+            self.reportWithFixes(
+                self.tokenLocation(self.tree.nodeMainToken(value)),
+                .Z018,
+                context,
+                self.redundantCastFixes(value, leaf),
+            );
+        } else {
+            self.reportWithFixes(
+                self.tokenLocation(self.tree.nodeMainToken(value)),
+                .Z018,
+                as_type,
+                self.redundantAsFixes(value),
+            );
+        }
+        return;
+    }
+
+    if (self.getIntCastExpr(value)) |leaf| {
+        const context = self.allocator.print("{s}\x00intcast", .{backing_name}) catch return;
+        self.trackContext(context);
+        self.reportWithFixes(
+            self.tokenLocation(self.tree.nodeMainToken(value)),
+            .Z018,
+            context,
+            self.redundantCastFixes(value, leaf),
+        );
+    }
+}
+
+fn getAsInnerExpr(self: *Linter, node: Ast.Node.Index) ?Ast.Node.Index {
+    const tag = self.tree.nodeTag(node);
+    if (tag != .builtin_call_two and tag != .builtin_call_two_comma and
+        tag != .builtin_call and tag != .builtin_call_comma) return null;
+    if (!tokenIs(&self.tree, self.tree.nodeMainToken(node), "@as")) return null;
+    var buf: [2]Ast.Node.Index = undefined;
+    const params = self.tree.builtinCallParams(&buf, node) orelse return null;
+    if (params.len != 2) return null;
+    return params[1];
+}
+
+fn getIntCastExpr(self: *Linter, node: Ast.Node.Index) ?Ast.Node.Index {
+    const tag = self.tree.nodeTag(node);
+    if (tag != .builtin_call_two and tag != .builtin_call_two_comma and
+        tag != .builtin_call and tag != .builtin_call_comma) return null;
+    if (!tokenIs(&self.tree, self.tree.nodeMainToken(node), "@intCast")) return null;
+    var buf: [2]Ast.Node.Index = undefined;
+    const params = self.tree.builtinCallParams(&buf, node) orelse return null;
+    if (params.len != 1) return null;
+    return params[0];
+}
+
+/// Replaces a wrapper cast node with the expression inside it. Refuses
+/// multi-line spans and comments in the removed wrapper.
+fn redundantCastFixes(self: *Linter, node: Ast.Node.Index, expr: Ast.Node.Index) []const Fix {
+    const open_token = self.tree.nodeMainToken(node);
+    const close_token = self.tree.lastToken(node);
+    if (self.tokenLocation(open_token).line != self.tokenLocation(close_token).line) return &.{};
+    const node_start = self.tree.tokenStart(open_token);
+    const node_end = self.nodeEndToken(node);
+    const expr_start = self.tree.tokenStart(self.tree.firstToken(expr));
+    const expr_end = self.nodeEndToken(expr);
+    if (expr_start <= node_start or expr_end >= node_end) return &.{};
+    if (self.containsComment(node_start, expr_start) or
+        self.containsComment(expr_end, node_end)) return &.{};
+    const replacement = self.source[expr_start..expr_end];
+    const edits = [1]Fix{.{
+        .start = @intCast(node_start),
+        .end = @intCast(node_end),
+        .replacement = replacement,
+    }};
+    return self.ownFixes(&edits);
 }
 
 fn trackImportBinding(
@@ -15601,4 +15694,81 @@ test "Z044: configured module entry matches the import path or binding" {
     linter.lint();
     try testing.expectEqual(1, linter.diagnosticCount(.Z044));
     try testing.expectEqualStrings("sx.mem\x00mem\x005", z044Context(&linter).?);
+}
+
+test "Z018: detect nested @as and @intCast in an enum tag" {
+    var linter: Linter = .init(testing.allocator,
+        \\const c = struct {
+        \\    const T_Foo: c_int = 1;
+        \\};
+        \\pub const Tag = enum(u32) {
+        \\    foo = @as(u32, @intCast(c.T_Foo)),
+        \\    _,
+        \\};
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z018));
+    for (linter.diagnostics.items) |d| {
+        if (d.rule == .Z018) try testing.expectEqualStrings("u32\x00intcast_as", d.context);
+    }
+}
+
+test "Z018: detect a bare @intCast in an enum tag" {
+    var linter: Linter = .init(testing.allocator,
+        \\const c = struct {
+        \\    const T_Foo: c_int = 1;
+        \\};
+        \\pub const Tag = enum(u32) {
+        \\    foo = @intCast(c.T_Foo),
+        \\    _,
+        \\};
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z018));
+    for (linter.diagnostics.items) |d| {
+        if (d.rule == .Z018) try testing.expectEqualStrings("u32\x00intcast", d.context);
+    }
+}
+
+test "Z018: detect a redundant @as in an enum tag" {
+    var linter: Linter = .init(testing.allocator,
+        \\const c = struct {
+        \\    const T_Foo: u32 = 1;
+        \\};
+        \\pub const Tag = enum(u32) {
+        \\    foo = @as(u32, c.T_Foo),
+        \\    _,
+        \\};
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z018));
+}
+
+test "Z018: allow a cast to another type in an enum tag" {
+    var linter: Linter = .init(testing.allocator,
+        \\const c = struct {
+        \\    const T_Foo: u32 = 1;
+        \\};
+        \\pub const Tag = enum(u32) {
+        \\    foo = @as(u8, @intCast(c.T_Foo)),
+        \\    _,
+        \\};
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z018));
+}
+
+test "Z018: ignore casts in struct fields" {
+    var linter: Linter = .init(testing.allocator,
+        \\pub const S = struct {
+        \\    foo: u32 = @as(u32, @intCast(1)),
+        \\};
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z018));
 }

@@ -47,6 +47,9 @@ Changes a user of ziglint notices, newest first, in the
 
 ### Changed
 
+- Z018 also reports casts in enum tag values where the backing type already
+  supplies the type, including `@as(u32, @intCast(c.T_Foo))` and a bare
+  `@intCast(c.T_Foo)`. The fix removes the redundant wrappers.
 - Z025 also reports a `catch` that returns each matched error unchanged, including a block with only that return and a handler that branches on the error and returns it in every arm. The fix rewrites it to `try` where the operand allows the rewrite.
 - Z029 and Z038 find more cases: calls through a local value, and values inside `if`, `switch`, `orelse`, struct fields, and array elements. A static `Type.function()` call no longer skips its first parameter.
 - Z020 names the innermost struct that contains `@This()`.

@@ -1241,3 +1241,41 @@ test "fixSource: catch block returning the payload becomes try" {
 
     try testing.expect(mem.find(u8, fixed, "const x = try work();") != null);
 }
+
+test "fixSource: enum tag nested casts become the inner expression" {
+    const config: Config = .{};
+    const source =
+        \\const c = struct {
+        \\    const T_Foo: c_int = 1;
+        \\};
+        \\pub const Tag = enum(u32) {
+        \\    foo = @as(u32, @intCast(c.T_Foo)),
+        \\    _,
+        \\};
+        \\
+    ;
+    var stats: Stats = .{};
+    const filter: Filter = .{ .config = &config };
+    const fixed = (try fixSource(testing.allocator, source, filter, &stats)).?;
+    defer testing.allocator.free(fixed);
+    try testing.expect(mem.find(u8, fixed, "foo = c.T_Foo,") != null);
+}
+
+test "fixSource: enum tag bare @intCast becomes the inner expression" {
+    const config: Config = .{};
+    const source =
+        \\const c = struct {
+        \\    const T_Foo: c_int = 1;
+        \\};
+        \\pub const Tag = enum(u32) {
+        \\    foo = @intCast(c.T_Foo),
+        \\    _,
+        \\};
+        \\
+    ;
+    var stats: Stats = .{};
+    const filter: Filter = .{ .config = &config };
+    const fixed = (try fixSource(testing.allocator, source, filter, &stats)).?;
+    defer testing.allocator.free(fixed);
+    try testing.expect(mem.find(u8, fixed, "foo = c.T_Foo,") != null);
+}

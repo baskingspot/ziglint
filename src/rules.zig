@@ -226,10 +226,28 @@ pub const Rule = enum(u16) {
             // redundant @as when type is already known from context
             // context is type name
             .Z018 => {
+                const sep = mem.findScalar(u8, context, 0) orelse context.len;
+                const type_name = context[0..sep];
+                if (sep < context.len) {
+                    const kind = context[sep + 1 ..];
+                    if (mem.eql(u8, kind, "intcast_as")) {
+                        try writer.print(
+                            "redundant {s}@as{s} and {s}@intCast{s}: " ++
+                                "type {s}{s}{s} already known from context",
+                            .{ b, r, b, r, m, type_name, r },
+                        );
+                    } else if (mem.eql(u8, kind, "intcast")) {
+                        try writer.print(
+                            "redundant {s}@intCast{s}: type {s}{s}{s} already known from context",
+                            .{ b, r, m, type_name, r },
+                        );
+                    }
+                    return;
+                }
                 try writer.print(
                     "redundant {s}@as{s}{s}({s}{s}{s}{s}, ...){s}: " ++
                         "type {s}{s}{s} already known from context",
-                    .{ b, r, d, r, m, context, d, r, m, context, r },
+                    .{ b, r, d, r, m, type_name, d, r, m, type_name, r },
                 );
             },
             // @This() in named struct - use the type name
@@ -973,6 +991,24 @@ test "Z044 names the alias, path, use count, and savings" {
     try Rule.Z044.writeMessage(&output.writer, "std.mem\x00mem\x005", false);
     try testing.expectEqualStrings(
         "prefer alias 'mem' for 'std.mem': 5 uses save 3 tokens and 2 nodes",
+        output.written(),
+    );
+}
+
+test "Z018 message names enum intCast casts" {
+    var output: Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+
+    try Rule.Z018.writeMessage(&output.writer, "u32\x00intcast_as", false);
+    try testing.expectEqualStrings(
+        "redundant @as and @intCast: type u32 already known from context",
+        output.written(),
+    );
+
+    output.clearRetainingCapacity();
+    try Rule.Z018.writeMessage(&output.writer, "u32\x00intcast", false);
+    try testing.expectEqualStrings(
+        "redundant @intCast: type u32 already known from context",
         output.written(),
     );
 }
