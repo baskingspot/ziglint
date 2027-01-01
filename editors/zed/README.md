@@ -10,7 +10,7 @@ provide formatting.
 just zed-build
 ```
 
-This uses a temporary Rust toolchain and the `wasm32-wasip1` target. It writes
+This uses a temporary Rust toolchain and the `wasm32-wasip2` target. It writes
 `editors/zed/extension.wasm`.
 
 ## Install

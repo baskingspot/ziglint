@@ -5,6 +5,11 @@ Changes a user of ziglint notices, newest first, in the
 
 ## [Unreleased]
 
+### Fixed
+
+- The experimental Zed extension builds for `wasm32-wasip2`, so Zed remote
+  hosts can load `extension.wasm` instead of rejecting it as a core module.
+
 ## [0.15.0] - 2027-01-01
 
 ### Added

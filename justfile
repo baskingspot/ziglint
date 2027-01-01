@@ -19,7 +19,7 @@ test-safe:
 [group("ci")]
 check: test test-safe
 
-[doc("Build the experimental Zed extension WASM. Uses a temporary rustup toolchain and the wasm32-wasip1 target; network access is required")]
+[doc("Build the experimental Zed extension WASM. Uses a temporary rustup toolchain and the wasm32-wasip2 target; network access is required")]
 [group("editors")]
 zed-build:
     #!/usr/bin/env bash
@@ -28,10 +28,10 @@ zed-build:
     cargo_home="${TMPDIR:-/tmp}/ziglint-cargo"
     nix shell nixpkgs#rustup -c env RUSTUP_HOME="$rustup_home" CARGO_HOME="$cargo_home" sh -c '
         set -euo pipefail
-        rustup toolchain install stable --profile minimal --target wasm32-wasip1
+        rustup toolchain install stable --profile minimal --target wasm32-wasip2
         cd editors/zed
-        rustup run stable cargo build --release --target wasm32-wasip1
-        cp target/wasm32-wasip1/release/ziglint_zed.wasm extension.wasm
+        rustup run stable cargo build --release --target wasm32-wasip2
+        cp target/wasm32-wasip2/release/ziglint_zed.wasm extension.wasm
     '
 
 [doc("Smoke-test the language server over stdio: initialize, diagnostics, code actions, .zon and scope filters, shutdown")]
