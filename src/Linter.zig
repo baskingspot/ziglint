@@ -11656,6 +11656,17 @@ test "isArbitraryWidthInt recognises Zig integer spellings" {
 /// the CLI does. The semantic path answers differently from the syntactic
 /// fallback for local aliases, so Z012 needs coverage on both.
 fn lintWithSemantics(rule: rules.Rule, source: [:0]const u8) !usize {
+    return lintWithLibPath(rule, source, null);
+}
+
+fn lintWithInstalledStd(rule: rules.Rule, source: [:0]const u8) !usize {
+    const lib_path = (try zig_env.detect(testing.allocator, testing.io)) orelse
+        return error.MissingZigLibDir;
+    defer testing.allocator.free(lib_path);
+    return lintWithLibPath(rule, source, lib_path);
+}
+
+fn lintWithLibPath(rule: rules.Rule, source: [:0]const u8, lib_path: ?[]const u8) !usize {
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
@@ -11663,7 +11674,7 @@ fn lintWithSemantics(rule: rules.Rule, source: [:0]const u8) !usize {
     const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
     defer testing.allocator.free(path);
 
-    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, lib_path);
     defer graph.deinit();
     var resolver: TypeResolver = .init(testing.allocator, &graph);
     defer resolver.deinit();
@@ -11681,6 +11692,48 @@ fn lintWithSemantics(rule: rules.Rule, source: [:0]const u8) !usize {
     defer linter.deinit();
     linter.lint();
     return linter.diagnosticCount(rule);
+}
+
+// Each case needs a declaration from the installed std, not just a path named `std`.
+test "Z010: installed std supplies the createModule parameter type" {
+    try testing.expectEqual(1, try lintWithInstalledStd(.Z010,
+        \\const std = @import("std");
+        \\const Module = std.Build.Module;
+        \\pub fn build(b: *std.Build) void {
+        \\    _ = b.createModule(Module.CreateOptions{ .optimize = .fast });
+        \\}
+    ));
+}
+
+test "Z029: installed std supplies the assert parameter type" {
+    try testing.expectEqual(1, try lintWithInstalledStd(.Z029,
+        \\const std = @import("std");
+        \\fn check(ok: bool) void { std.debug.assert(@as(bool, ok)); }
+    ));
+}
+
+test "Z038: installed std supplies the Timestamp constructor return type" {
+    try testing.expectEqual(1, try lintWithInstalledStd(.Z038,
+        \\const std = @import("std");
+        \\const Io = std.Io;
+        \\pub const start = Io.Timestamp.fromNanoseconds(0);
+    ));
+}
+
+test "Z041: installed std supplies the optimize field type" {
+    try testing.expectEqual(1, try lintWithInstalledStd(.Z041,
+        \\const std = @import("std");
+        \\pub fn build(b: *std.Build) void {
+        \\    _ = b.createModule(.{ .optimize = .ReleaseFast });
+        \\}
+    ));
+}
+
+test "Z045: installed std declares ArrayList as a type function" {
+    try testing.expectEqual(1, try lintWithInstalledStd(.Z045,
+        \\const std = @import("std");
+        \\fn example() void { _ = comptime std.ArrayList(u8); }
+    ));
 }
 
 test "Z012: local alias of private type is flagged with semantics" {
