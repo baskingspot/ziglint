@@ -45,6 +45,12 @@ lsp-smoke:
 ziglint *ARGS:
     zig build run -- {{ ARGS }}
 
+[doc("Diff all rules on the installed std and local repos against main: `just diff-rules ../cli ../stdx` or `just diff-rules --base origin/main ../cli`")]
+[group("dev")]
+[positional-arguments]
+diff-rules +REPOS:
+    @python3 tools/diff_rules.py "$@"
+
 [doc("Build the Nix package in the sandbox with no network, and print its version. A Nix build has no .git, so the version comes from build.zig.zon")]
 [group("test")]
 package:
