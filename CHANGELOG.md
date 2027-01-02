@@ -7,6 +7,10 @@ Changes a user of ziglint notices, newest first, in the
 
 ### Fixed
 
+- Z035 no longer suggests an alias when any prefix of the qualified path
+  resolves to a `var`; later writes would make the alias hold a stale snapshot.
+  For an unresolved import, a file-wide write to the aliased path or a prefix
+  also suppresses the alias.
 - An invalid `.ziglint.zon` fails the run with a diagnostic naming the file and
   location instead of falling back to default rules. A missing file still
   selects the default config.

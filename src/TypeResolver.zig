@@ -561,6 +561,43 @@ pub fn findModuleDecl(
     return methodDefForDecl(tree, root.node, mod.path);
 }
 
+/// Finds a direct member declaration of a container in a loaded module.
+pub fn findContainerDecl(
+    self: *TypeResolver,
+    module_path: []const u8,
+    container: Ast.Node.Index,
+    name: []const u8,
+) ?MethodDef {
+    self.graph.addModulePublic(module_path);
+    const mod = self.graph.getModule(module_path) orelse return null;
+    const decl = self.findDeclNodeInScope(&mod.tree, container, name) orelse return null;
+    return methodDefForDecl(&mod.tree, decl, mod.path);
+}
+
+/// Resolves an `@import` initializer to a loaded module path owned by the
+/// graph. Returns null when the graph cannot map the import.
+pub fn resolveImportNodeModule(
+    self: *TypeResolver,
+    tree: *const Ast,
+    init_node: Ast.Node.Index,
+    from_module: []const u8,
+) ?[]const u8 {
+    const main = tree.nodeMainToken(init_node);
+    if (!tokenIs(tree, main, "@import")) return null;
+    var buf: [2]Ast.Node.Index = undefined;
+    const params = tree.builtinCallParams(&buf, init_node) orelse return null;
+    if (params.len != 1) return null;
+    const raw = tree.tokenSlice(tree.nodeMainToken(params[0]));
+    if (raw.len < 2 or raw[0] != '"') return null;
+    const import_str = raw[1 .. raw.len - 1];
+    const resolved = (self.graph.resolveImportPath(import_str, from_module) catch
+        return null) orelse return null;
+    defer self.graph.allocator.free(resolved);
+    const canonical = self.graph.canonicalPath(resolved) catch return null;
+    self.graph.addModulePublic(canonical);
+    return canonical;
+}
+
 /// Finds the declaration a field access names, without following aliases.
 ///
 /// Used by deprecation checks for non-call references such as

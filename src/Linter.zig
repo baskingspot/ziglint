@@ -617,13 +617,46 @@ fn checkUnusedDecls(self: *Linter) void {
     }
 }
 
+fn isAssignmentTag(tag: Ast.Node.Tag) bool {
+    return switch (tag) {
+        .assign,
+        .assign_mul,
+        .assign_div,
+        .assign_mod,
+        .assign_add,
+        .assign_sub,
+        .assign_shl,
+        .assign_shl_sat,
+        .assign_shr,
+        .assign_bit_and,
+        .assign_bit_xor,
+        .assign_bit_or,
+        .assign_mul_wrap,
+        .assign_add_wrap,
+        .assign_sub_wrap,
+        .assign_mul_sat,
+        .assign_add_sat,
+        .assign_sub_sat,
+        => true,
+        else => false,
+    };
+}
+
 /// True when `node` is on the left side of an assignment.
 fn isAssignmentTarget(self: *Linter, node: Ast.Node.Index) bool {
     var child = node;
     while (self.parent_map[@backingInt(child)].unwrap()) |parent| {
-        if (self.tree.nodeTag(parent) == .assign) {
+        const tag = self.tree.nodeTag(parent);
+        if (isAssignmentTag(tag)) {
             const data = self.tree.nodeData(parent).node_and_node;
             return data[0] == child;
+        }
+        if (tag == .assign_destructure) {
+            const destructure = self.tree.assignDestructure(parent);
+            for (destructure.ast.variables) |target| {
+                if (target == child) return true;
+            }
+            return false;
         }
         child = parent;
     }
@@ -1104,10 +1137,315 @@ fn rangeMentionsAlias(
     return false;
 }
 
+const max_alias_path_segments = 32;
+const max_alias_seen = 16;
+
+const PathStack = struct {
+    items: [max_alias_path_segments][]const u8 = undefined,
+    len: usize = 0,
+
+    fn push(self: *PathStack, segment: []const u8) bool {
+        if (self.len == self.items.len) return false;
+        self.items[self.len] = segment;
+        self.len += 1;
+        return true;
+    }
+
+    fn pop(self: *PathStack) ?[]const u8 {
+        if (self.len == 0) return null;
+        self.len -= 1;
+        return self.items[self.len];
+    }
+};
+
+const PathContext = union(enum) {
+    module: struct {
+        module_path: []const u8,
+        /// Where to resolve local names in this file. Null at module root or
+        /// after crossing an import: another tree's node index is invalid here.
+        scope_site: ?Ast.Node.Index = null,
+        /// Container scope for an initializer inside a namespace.
+        container: ?Ast.Node.Index = null,
+    },
+    container: struct {
+        module_path: []const u8,
+        node: Ast.Node.Index,
+    },
+    unresolved,
+};
+
+const ResolvedPathDecl = struct {
+    tree: *const Ast,
+    module_path: []const u8,
+    node: Ast.Node.Index,
+    scope_container: ?Ast.Node.Index,
+};
+
+/// True when any prefix of the aliased path resolves to a `var`; false when
+/// the path is immutable; null when an import cannot be resolved.
+fn pathHasVarPrefix(self: *Linter, path_node: Ast.Node.Index) ?bool {
+    const resolver = self.type_resolver orelse return null;
+    const module_path = self.module_path orelse return null;
+
+    var stack: PathStack = .{};
+    if (!appendPathSegmentsReversed(&self.tree, path_node, &stack)) return false;
+    var context: PathContext = .{ .module = .{
+        .module_path = module_path,
+        .scope_site = path_node,
+    } };
+
+    var seen: [max_alias_seen]ResolvedPathDecl = undefined;
+    var seen_len: usize = 0;
+    while (stack.pop()) |name| {
+        const decl = self.resolvePathDecl(resolver, context, name) orelse return null;
+        for (seen[0..seen_len]) |prior| {
+            if (prior.tree == decl.tree and prior.node == decl.node) return false;
+        }
+        if (seen_len == seen.len) return false;
+        seen[seen_len] = decl;
+        seen_len += 1;
+
+        const var_decl = decl.tree.fullVarDecl(decl.node) orelse return null;
+        if (decl.tree.tokenTag(var_decl.ast.mut_token) == .keyword_var) return true;
+        const init_node = var_decl.ast.init_node.unwrap() orelse return null;
+        const next = self.followConstInit(resolver, decl, init_node, &stack) orelse return null;
+        switch (next) {
+            .unresolved => return null,
+            else => context = next,
+        }
+    }
+    return false;
+}
+
+fn appendPathSegmentsReversed(
+    tree: *const Ast,
+    node: Ast.Node.Index,
+    stack: *PathStack,
+) bool {
+    if (identifierPathParts(tree, node)) |parts| {
+        for (parts.fields[0..parts.count]) |token| {
+            if (!stack.push(tokenText(tree, token))) return false;
+        }
+        return stack.push(tokenText(tree, parts.root_token));
+    }
+    if (tree.nodeTag(node) != .identifier) return false;
+    return stack.push(tokenText(tree, tree.nodeMainToken(node)));
+}
+
+fn rootBindingNode(
+    self: *Linter,
+    root_node: Ast.Node.Index,
+    use_site: Ast.Node.Index,
+) ?Ast.Node.Index {
+    const name = tokenText(&self.tree, self.tree.nodeMainToken(root_node));
+    return self.findScopedVarDeclNode(name, use_site);
+}
+
+/// File-wide fallback when an import cannot be resolved: a write to the
+/// aliased path or a prefix of it makes the alias a stale snapshot.
+fn aliasPathIsWritten(
+    self: *Linter,
+    path_node: Ast.Node.Index,
+    write_targets: []const Ast.Node.Index,
+) bool {
+    const candidate = identifierPathParts(&self.tree, path_node) orelse return false;
+    const candidate_root = identifierPathRoot(&self.tree, path_node);
+    const candidate_binding = self.rootBindingNode(
+        candidate_root,
+        path_node,
+    ) orelse return false;
+    for (write_targets) |target| {
+        if (writeTargetAffectsAlias(self, target, candidate, candidate_binding)) return true;
+    }
+    return false;
+}
+
+fn writeTargetAffectsAlias(
+    self: *Linter,
+    target: Ast.Node.Index,
+    candidate: PathParts,
+    candidate_binding: Ast.Node.Index,
+) bool {
+    const write_root = identifierPathRoot(&self.tree, target);
+    if (self.tree.nodeTag(write_root) != .identifier) return false;
+    if (!tokenTextEql(
+        &self.tree,
+        self.tree.nodeMainToken(write_root),
+        candidate.root_token,
+    )) return false;
+    const write_parts = identifierPathParts(&self.tree, target);
+    const write_count = if (write_parts) |parts| parts.count else 0;
+    if (write_count > candidate.count) return false;
+    var depth: usize = 0;
+    while (depth < write_count) : (depth += 1) {
+        const write_token = write_parts.?.fields[write_count - 1 - depth];
+        const candidate_token = candidate.fields[candidate.count - 1 - depth];
+        if (!tokenTextEql(&self.tree, write_token, candidate_token)) return false;
+    }
+    const write_binding = self.rootBindingNode(write_root, target) orelse return false;
+    return write_binding == candidate_binding;
+}
+
+fn resolvePathDecl(
+    self: *Linter,
+    resolver: *TypeResolver,
+    context: PathContext,
+    name: []const u8,
+) ?ResolvedPathDecl {
+    switch (context) {
+        .module => |m| {
+            if (m.scope_site) |scope_site| {
+                if (self.module_path) |self_path| {
+                    if (mem.eql(u8, m.module_path, self_path)) {
+                        if (self.findScopedVarDeclNode(name, scope_site)) |node| {
+                            return .{
+                                .tree = &self.tree,
+                                .module_path = m.module_path,
+                                .node = node,
+                                .scope_container = null,
+                            };
+                        }
+                    }
+                }
+            }
+            if (m.container) |container| {
+                if (resolver.findContainerDecl(m.module_path, container, name)) |def| {
+                    return resolvedFromDef(resolver, def, container);
+                }
+            }
+            const def = resolver.findModuleDecl(m.module_path, name) orelse return null;
+            return resolvedFromDef(resolver, def, null);
+        },
+        .container => |c| {
+            const def = resolver.findContainerDecl(c.module_path, c.node, name) orelse return null;
+            return resolvedFromDef(resolver, def, c.node);
+        },
+        .unresolved => return null,
+    }
+}
+
+fn resolvedFromDef(
+    resolver: *TypeResolver,
+    def: TypeResolver.MethodDef,
+    scope_container: ?Ast.Node.Index,
+) ?ResolvedPathDecl {
+    const mod = resolver.graph.getModule(def.module_path) orelse return null;
+    return .{
+        .tree = &mod.tree,
+        .module_path = mod.path,
+        .node = def.node,
+        .scope_container = scope_container,
+    };
+}
+
+fn findScopedVarDeclNode(
+    self: *Linter,
+    name: []const u8,
+    use_site: Ast.Node.Index,
+) ?Ast.Node.Index {
+    if (self.parent_map.len == 0) return null;
+    const init_node = self.findTypeAliasInit(
+        name,
+        use_site,
+        self.findEnclosingContainer(use_site),
+    ) orelse return null;
+    const parent = self.parent_map[@backingInt(init_node)].unwrap() orelse return null;
+    return switch (self.tree.nodeTag(parent)) {
+        .simple_var_decl,
+        .aligned_var_decl,
+        .local_var_decl,
+        .global_var_decl,
+        => parent,
+        else => null,
+    };
+}
+
+fn followConstInit(
+    self: *Linter,
+    resolver: *TypeResolver,
+    decl: ResolvedPathDecl,
+    init_node: Ast.Node.Index,
+    stack: *PathStack,
+) ?PathContext {
+    const tree = decl.tree;
+    switch (tree.nodeTag(init_node)) {
+        .container_decl,
+        .container_decl_trailing,
+        .container_decl_two,
+        .container_decl_two_trailing,
+        .container_decl_arg,
+        .container_decl_arg_trailing,
+        .tagged_union,
+        .tagged_union_trailing,
+        .tagged_union_two,
+        .tagged_union_two_trailing,
+        .tagged_union_enum_tag,
+        .tagged_union_enum_tag_trailing,
+        => return .{ .container = .{
+            .module_path = decl.module_path,
+            .node = init_node,
+        } },
+        .identifier, .field_access => {
+            if (!appendPathSegmentsReversed(tree, init_node, stack)) return null;
+            return .{ .module = .{
+                .module_path = decl.module_path,
+                .scope_site = if (decl.tree == @as(*const Ast, &self.tree)) init_node else null,
+                .container = decl.scope_container,
+            } };
+        },
+        .builtin_call_two,
+        .builtin_call_two_comma,
+        .builtin_call,
+        .builtin_call_comma,
+        => {
+            const canonical = resolver.resolveImportNodeModule(
+                tree,
+                init_node,
+                decl.module_path,
+            ) orelse return .unresolved;
+            return .{ .module = .{
+                .module_path = canonical,
+                .scope_site = null,
+            } };
+        },
+        else => return null,
+    }
+}
+
+/// True when the alias path root resolves through scoped const aliases to an
+/// import binding in this file. Checks the actual binding at each declaration,
+/// not only the root name.
+fn aliasRootedAtImport(self: *Linter, path_node: Ast.Node.Index, depth: usize) bool {
+    if (depth >= max_alias_seen) return false;
+    const root = identifierPathRoot(&self.tree, path_node);
+    const parent = self.rootBindingNode(root, path_node) orelse return false;
+    if (self.importPathForBinding(parent) != null) return true;
+    const var_decl = self.tree.fullVarDecl(parent) orelse return false;
+    if (self.tree.tokenTag(var_decl.ast.mut_token) == .keyword_var) return false;
+    const init_node = var_decl.ast.init_node.unwrap() orelse return false;
+    if (!isIdentifierPath(&self.tree, init_node)) return false;
+    return self.aliasRootedAtImport(init_node, depth + 1);
+}
+
 fn collectAliases(self: *Linter, aliases: *std.ArrayList(Alias)) void {
+    var write_targets: std.ArrayList(Ast.Node.Index) = .empty;
+    defer write_targets.deinit(self.allocator);
     for (0..self.tree.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
-        switch (self.tree.nodeTag(node)) {
+        const tag = self.tree.nodeTag(node);
+        if (isAssignmentTag(tag)) {
+            const data = self.tree.nodeData(node).node_and_node;
+            write_targets.append(self.allocator, data[0]) catch return;
+            continue;
+        }
+        if (tag == .assign_destructure) {
+            const destructure = self.tree.assignDestructure(node);
+            for (destructure.ast.variables) |target| {
+                write_targets.append(self.allocator, target) catch return;
+            }
+            continue;
+        }
+        switch (tag) {
             .simple_var_decl,
             .aligned_var_decl,
             .local_var_decl,
@@ -1132,29 +1470,14 @@ fn collectAliases(self: *Linter, aliases: *std.ArrayList(Alias)) void {
     // `const testing = std.testing;` is one; `const start_len = list.items.len;`
     // is a snapshot of a runtime value, and replacing a later `list.items.len`
     // with it would silently change the program.
-    var rooted: std.StringHashMapUnmanaged(void) = .empty;
-    defer rooted.deinit(self.allocator);
-    var roots = self.import_bindings.keyIterator();
-    while (roots.next()) |name| {
-        rooted.put(self.allocator, name.*, {}) catch return;
-    }
-
-    var changed = true;
-    while (changed) {
-        changed = false;
-        for (aliases.items) |alias| {
-            if (rooted.contains(alias.name)) continue;
-            const root = identifierPathRoot(&self.tree, alias.rhs_node);
-            const root_name = self.tree.tokenSlice(self.tree.nodeMainToken(root));
-            if (!rooted.contains(root_name)) continue;
-            rooted.put(self.allocator, alias.name, {}) catch return;
-            changed = true;
-        }
-    }
-
     var keep: usize = 0;
     for (aliases.items) |alias| {
-        if (!rooted.contains(alias.name)) continue;
+        if (!self.aliasRootedAtImport(alias.rhs_node, 0)) continue;
+        if (self.pathHasVarPrefix(alias.rhs_node)) |mutable| {
+            if (mutable) continue;
+        } else if (self.aliasPathIsWritten(alias.rhs_node, write_targets.items)) {
+            continue;
+        }
         aliases.items[keep] = alias;
         keep += 1;
     }
@@ -1341,6 +1664,14 @@ fn buildParentMap(self: *Linter) void {
                 }
                 continue;
             },
+            .assign_destructure => {
+                const destructure = self.tree.assignDestructure(node);
+                self.parent_map[@backingInt(destructure.ast.value_expr)] = node.toOptional();
+                for (destructure.ast.variables) |target| {
+                    self.parent_map[@backingInt(target)] = node.toOptional();
+                }
+                continue;
+            },
             .@"switch", .switch_comma => {
                 const full_switch = self.tree.fullSwitch(node) orelse continue;
                 self.parent_map[@backingInt(full_switch.ast.condition)] = node.toOptional();
@@ -1481,8 +1812,26 @@ fn getNodeChildren(self: *Linter, node: Ast.Node.Index) ChildList {
             children.append(data[0]);
         },
 
-        // assign: node_and_node = [lhs, rhs]
-        .assign => {
+        // assign and compound assignment: node_and_node = [lhs, rhs]
+        .assign,
+        .assign_mul,
+        .assign_div,
+        .assign_mod,
+        .assign_add,
+        .assign_sub,
+        .assign_shl,
+        .assign_shl_sat,
+        .assign_shr,
+        .assign_bit_and,
+        .assign_bit_xor,
+        .assign_bit_or,
+        .assign_mul_wrap,
+        .assign_add_wrap,
+        .assign_sub_wrap,
+        .assign_mul_sat,
+        .assign_add_sat,
+        .assign_sub_sat,
+        => {
             const data = self.tree.nodeData(node).node_and_node;
             children.append(data[0]);
             children.append(data[1]);
@@ -11946,6 +12295,354 @@ test "Z035: shadowed path root does not match alias" {
     defer linter.deinit();
     linter.lint();
     try testing.expectEqual(0, linter.diagnosticCount(.Z035));
+}
+
+const TestSourceFile = struct {
+    name: []const u8,
+    data: []const u8,
+};
+
+fn lintZ035WithFiles(files: []const TestSourceFile, main_name: []const u8) !usize {
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    for (files) |file| {
+        try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = file.name, .data = file.data });
+    }
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, main_name, testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+
+    const source = graph.getModule(path).?.source;
+    var linter: Linter = .initWithSemantics(
+        testing.allocator,
+        source,
+        path,
+        &resolver,
+        path,
+        null,
+    );
+    defer linter.deinit();
+    linter.lint();
+    return linter.diagnosticCount(.Z035);
+}
+
+fn lintZ035WithImport(lib_source: []const u8, source: []const u8) !usize {
+    return lintZ035WithFiles(&.{
+        .{ .name = "lib.zig", .data = lib_source },
+        .{ .name = "test.zig", .data = source },
+    }, "test.zig");
+}
+
+test "Z035: mutable alias target is not suggested" {
+    const lib_source =
+        \\pub const c = struct {
+        \\    pub var fmgr_hook: ?*const fn (u32) void = null;
+        \\};
+    ;
+    const source =
+        \\const pguana = @import("lib.zig");
+        \\const handler = struct {
+        \\    fn f(_: u32) void {}
+        \\}.f;
+        \\
+        \\test "x" {
+        \\    const c = pguana.c;
+        \\    const old = c.fmgr_hook;
+        \\    defer c.fmgr_hook = old;
+        \\    c.fmgr_hook = &handler;
+        \\    _ = old;
+        \\    c.fmgr_hook.?(1);
+        \\}
+    ;
+    try testing.expectEqual(0, try lintZ035WithImport(lib_source, source));
+}
+
+test "Z035: var prefix suppresses alias suggestion" {
+    const lib_source =
+        \\pub const Handler = struct { tag: u8 };
+        \\pub var current: Handler = .{ .tag = 0 };
+        \\pub const state = struct {
+        \\    pub var hook: u8 = 0;
+        \\};
+        \\pub const holder = struct {
+        \\    pub var current: Handler = .{ .tag = 0 };
+        \\};
+    ;
+    const source =
+        \\const lib = @import("lib.zig");
+        \\
+        \\fn useMutablePrefix() void {
+        \\    const old = lib.current.tag;
+        \\    _ = old;
+        \\    _ = lib.current.tag;
+        \\}
+        \\
+        \\fn useNestedVar() void {
+        \\    const old = lib.state.hook;
+        \\    _ = old;
+        \\    _ = lib.state.hook;
+        \\}
+        \\
+        \\fn useDeepPrefix() void {
+        \\    const old = lib.holder.current.tag;
+        \\    _ = old;
+        \\    _ = lib.holder.current.tag;
+        \\}
+    ;
+    try testing.expectEqual(0, try lintZ035WithImport(lib_source, source));
+}
+
+test "Z035: alias initializer resolves shadowing at declaration" {
+    const lib_source =
+        \\pub const c = struct {
+        \\    pub var fmgr_hook: ?*const fn (u32) void = null;
+        \\};
+    ;
+    const source =
+        \\const pguana = @import("lib.zig");
+        \\const handler = struct {
+        \\    fn f(_: u32) void {}
+        \\}.f;
+        \\
+        \\test "x" {
+        \\    const c = pguana.c;
+        \\    {
+        \\        const pguana = struct {};
+        \\        const old = c.fmgr_hook;
+        \\        defer c.fmgr_hook = old;
+        \\        c.fmgr_hook = &handler;
+        \\        _ = old;
+        \\        c.fmgr_hook.?(1);
+        \\    }
+        \\}
+    ;
+    try testing.expectEqual(0, try lintZ035WithImport(lib_source, source));
+}
+
+test "Z035: cyclic const aliases terminate" {
+    const lib_source =
+        \\pub const a = b;
+        \\pub const b = a;
+    ;
+    const source =
+        \\const lib = @import("lib.zig");
+        \\const old = lib.a.value;
+        \\
+        \\fn use() void {
+        \\    _ = old;
+        \\    _ = lib.a.value;
+        \\}
+    ;
+    try testing.expectEqual(1, try lintZ035WithImport(lib_source, source));
+}
+
+test "Z035: nested namespace alias keeps container scope" {
+    const lib_source =
+        \\pub const ns = struct {
+        \\    const Inner = struct {
+        \\        pub var hook: u8 = 0;
+        \\    };
+        \\    pub const c = Inner;
+        \\};
+    ;
+    const source =
+        \\const lib = @import("lib.zig");
+        \\const old = lib.ns.c.hook;
+        \\
+        \\fn use() void {
+        \\    _ = old;
+        \\    _ = lib.ns.c.hook;
+        \\}
+    ;
+    try testing.expectEqual(0, try lintZ035WithImport(lib_source, source));
+}
+
+test "Z035: unresolved import with a write suppresses alias" {
+    const source =
+        \\const pguana = @import("pguana_c");
+        \\const old = pguana.c.fmgr_hook;
+        \\
+        \\fn use() void {
+        \\    pguana.c.fmgr_hook = null;
+        \\    _ = old;
+        \\    _ = pguana.c.fmgr_hook;
+        \\}
+    ;
+    try testing.expectEqual(0, try lintZ035WithImport("", source));
+}
+
+test "Z035: unresolved prefix write suppresses alias" {
+    const source =
+        \\const pguana = @import("pguana_c");
+        \\const old = pguana.c.fmgr_hook;
+        \\
+        \\fn use() void {
+        \\    pguana.c = undefined;
+        \\    _ = old;
+        \\    _ = pguana.c.fmgr_hook;
+        \\}
+    ;
+    try testing.expectEqual(0, try lintZ035WithImport("", source));
+}
+
+test "Z035: unresolved write keeps namespace and skips index expressions" {
+    const source =
+        \\const pguana = @import("pguana_c");
+        \\const c = pguana.c;
+        \\
+        \\fn use(buf: []u8) void {
+        \\    buf[pguana.c.indexOf(0) orelse 0] = 1;
+        \\    c.fmgr_hook = null;
+        \\    _ = pguana.c;
+        \\}
+    ;
+    try testing.expectEqual(1, try lintZ035WithImport("", source));
+}
+
+test "Z035: unresolved re-export write suppresses alias" {
+    const lib_source = "pub const c = @import(\"generated\").c;\n";
+    const source =
+        \\const lib = @import("lib.zig");
+        \\const old = lib.c.x;
+        \\fn use() void {
+        \\    lib.c.x = 2;
+        \\    _ = old;
+        \\    _ = lib.c.x;
+        \\}
+    ;
+    try testing.expectEqual(0, try lintZ035WithImport(lib_source, source));
+}
+
+test "Z035: unresolved local compound write suppresses alias" {
+    const source =
+        \\fn f() u8 {
+        \\    const c = @import("generated");
+        \\    const old = c.x;
+        \\    c.x += 1;
+        \\    return old +% c.x;
+        \\}
+    ;
+    try testing.expectEqual(0, try lintZ035WithImport("", source));
+}
+
+test "Z035: compound assignment target is not reported" {
+    var linter: Linter = .init(testing.allocator,
+        \\const lib = @import("lib.zig");
+        \\const old = lib.value;
+        \\fn use() void {
+        \\    lib.value += 1;
+        \\    _ = old;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(0, linter.diagnosticCount(.Z035));
+}
+
+test "Z035: alias name collision does not root a parameter snapshot" {
+    const lib_source = "pub var hook: u8 = 1;\n";
+    const source =
+        \\const lib = @import("lib.zig");
+        \\fn a() u8 {
+        \\    const old = lib.hook;
+        \\    return old;
+        \\}
+        \\fn b(ptr: *struct { tag: u8 }) u8 {
+        \\    const p = ptr;
+        \\    const old = p.tag;
+        \\    p.tag = 2;
+        \\    return old +% p.tag;
+        \\}
+    ;
+    try testing.expectEqual(0, try lintZ035WithImport(lib_source, source));
+}
+
+test "Z035: unresolved import without a write still reports" {
+    const source =
+        \\const pguana = @import("pguana_c");
+        \\const old = pguana.c.fmgr_hook;
+        \\
+        \\fn use() void {
+        \\    _ = old;
+        \\    _ = pguana.c.fmgr_hook;
+        \\}
+    ;
+    try testing.expectEqual(1, try lintZ035WithImport("", source));
+}
+
+test "Z035: duplicate import names in different scopes are distinct" {
+    var linter: Linter = .init(testing.allocator,
+        \\fn a() u8 {
+        \\    const x = @import("a.zig");
+        \\    const y = x.v;
+        \\    return y +% x.v;
+        \\}
+        \\fn b() u8 {
+        \\    const x = @import("b.zig");
+        \\    return x.v;
+        \\}
+    , "test.zig", null);
+    defer linter.deinit();
+    linter.lint();
+    try testing.expectEqual(1, linter.diagnosticCount(.Z035));
+}
+
+test "Z035: re-export import cycle keeps module root scope" {
+    const a_source =
+        \\pub var hook: u8 = 0;
+        \\const b = @import("b.zig");
+        \\pub fn f() u8 {
+        \\    const old = b.api.hook;
+        \\    return old +% b.api.hook;
+        \\}
+    ;
+    const b_source =
+        \\pub const Other = struct {};
+        \\pub const more = 1;
+        \\pub const api = @import("a.zig");
+    ;
+    try testing.expectEqual(0, try lintZ035WithFiles(&.{
+        .{ .name = "a.zig", .data = a_source },
+        .{ .name = "b.zig", .data = b_source },
+    }, "a.zig"));
+}
+
+test "Z035: immutable const paths still report" {
+    const lib_source =
+        \\pub const Handler = struct { tag: u8 };
+        \\pub const current: Handler = .{ .tag = 0 };
+        \\pub const c = struct {
+        \\    pub const stable: u8 = 1;
+        \\};
+        \\pub const state = struct {
+        \\    pub const stable: u8 = 1;
+        \\};
+    ;
+    const source =
+        \\const lib = @import("lib.zig");
+        \\const c = lib.c;
+        \\
+        \\fn immutablePath() void {
+        \\    const tag = lib.current.tag;
+        \\    _ = tag;
+        \\    _ = lib.current.tag;
+        \\}
+        \\
+        \\fn constMember() void {
+        \\    const stable = lib.state.stable;
+        \\    _ = stable;
+        \\    _ = lib.state.stable;
+        \\}
+        \\
+        \\fn namespace() void {
+        \\    _ = lib.c.stable;
+        \\}
+    ;
+    try testing.expectEqual(3, try lintZ035WithImport(lib_source, source));
 }
 
 test "Z014: detect snake_case error set" {
