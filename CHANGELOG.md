@@ -7,6 +7,10 @@ Changes a user of ziglint notices, newest first, in the
 
 ### Fixed
 
+- Method alias lookup and type-reference resolution follow long alias chains
+  without fixed depth caps. A type behind more than 64 aliases no longer
+  triggers a false Z027, and a function behind more than 8 local aliases still
+  resolves.
 - The language server applies unsaved editor buffers to the module graph
   before resolving types, so an edited file no longer resolves against stale
   disk node positions.
