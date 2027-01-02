@@ -1138,7 +1138,6 @@ fn rangeMentionsAlias(
 }
 
 const max_alias_path_segments = 32;
-const max_alias_seen = 16;
 
 const PathStack = struct {
     items: [max_alias_path_segments][]const u8 = undefined,
@@ -1171,7 +1170,6 @@ const PathContext = union(enum) {
         module_path: []const u8,
         node: Ast.Node.Index,
     },
-    unresolved,
 };
 
 const ResolvedPathDecl = struct {
@@ -1194,25 +1192,15 @@ fn pathHasVarPrefix(self: *Linter, path_node: Ast.Node.Index) ?bool {
         .scope_site = path_node,
     } };
 
-    var seen: [max_alias_seen]ResolvedPathDecl = undefined;
-    var seen_len: usize = 0;
+    var steps: usize = 0;
     while (stack.pop()) |name| {
+        steps += 1;
+        if (steps > max_alias_path_segments) return null;
         const decl = self.resolvePathDecl(resolver, context, name) orelse return null;
-        for (seen[0..seen_len]) |prior| {
-            if (prior.tree == decl.tree and prior.node == decl.node) return false;
-        }
-        if (seen_len == seen.len) return false;
-        seen[seen_len] = decl;
-        seen_len += 1;
-
         const var_decl = decl.tree.fullVarDecl(decl.node) orelse return null;
         if (decl.tree.tokenTag(var_decl.ast.mut_token) == .keyword_var) return true;
         const init_node = var_decl.ast.init_node.unwrap() orelse return null;
-        const next = self.followConstInit(resolver, decl, init_node, &stack) orelse return null;
-        switch (next) {
-            .unresolved => return null,
-            else => context = next,
-        }
+        context = self.followConstInit(resolver, decl, init_node, &stack) orelse return null;
     }
     return false;
 }
@@ -1320,7 +1308,6 @@ fn resolvePathDecl(
             const def = resolver.findContainerDecl(c.module_path, c.node, name) orelse return null;
             return resolvedFromDef(resolver, def, c.node);
         },
-        .unresolved => return null,
     }
 }
 
@@ -1402,7 +1389,7 @@ fn followConstInit(
                 tree,
                 init_node,
                 decl.module_path,
-            ) orelse return .unresolved;
+            ) orelse return null;
             return .{ .module = .{
                 .module_path = canonical,
                 .scope_site = null,
@@ -1416,7 +1403,7 @@ fn followConstInit(
 /// import binding in this file. Checks the actual binding at each declaration,
 /// not only the root name.
 fn aliasRootedAtImport(self: *Linter, path_node: Ast.Node.Index, depth: usize) bool {
-    if (depth >= max_alias_seen) return false;
+    if (depth >= max_alias_path_segments) return false;
     const root = identifierPathRoot(&self.tree, path_node);
     const parent = self.rootBindingNode(root, path_node) orelse return false;
     if (self.importPathForBinding(parent) != null) return true;
@@ -1457,8 +1444,7 @@ fn collectAliases(self: *Linter, aliases: *std.ArrayList(Alias)) void {
         if (!tokenIs(&self.tree, var_decl.ast.mut_token, "const")) continue;
 
         const init_node = var_decl.ast.init_node.unwrap() orelse continue;
-        if (self.tree.nodeTag(init_node) != .field_access) continue;
-        if (!isIdentifierPath(&self.tree, init_node)) continue;
+        if (identifierPathParts(&self.tree, init_node) == null) continue;
 
         const name = tokenText(&self.tree, var_decl.ast.mut_token + 1);
         if (mem.eql(u8, name, "_")) continue;
@@ -12335,6 +12321,37 @@ fn lintZ035WithImport(lib_source: []const u8, source: []const u8) !usize {
         .{ .name = "lib.zig", .data = lib_source },
         .{ .name = "test.zig", .data = source },
     }, "test.zig");
+}
+
+fn longAliasPathSource(allocator: Allocator, field_count: usize) ![]u8 {
+    var path: std.ArrayList(u8) = .empty;
+    defer path.deinit(allocator);
+    try path.appendSlice(allocator, "g");
+    var i: usize = 1;
+    while (i < field_count) : (i += 1) try path.appendSlice(allocator, ".n");
+    try path.appendSlice(allocator, ".x");
+
+    var source: std.ArrayList(u8) = .empty;
+    errdefer source.deinit(allocator);
+    try source.appendSlice(allocator, "const g = @import(\"generated\");\nfn f() u8 {\n");
+    try source.appendSlice(allocator, "    const old = ");
+    try source.appendSlice(allocator, path.items);
+    try source.appendSlice(allocator, ";\n    ");
+    try source.appendSlice(allocator, path.items);
+    try source.appendSlice(allocator, " = 2;\n    return old +% ");
+    try source.appendSlice(allocator, path.items);
+    try source.appendSlice(allocator, ";\n}\n");
+    return source.toOwnedSlice(allocator);
+}
+
+test "Z035: overlong alias paths are not suggested" {
+    for ([_]usize{ 16, 17 }) |field_count| {
+        const source = try longAliasPathSource(testing.allocator, field_count);
+        defer testing.allocator.free(source);
+        try testing.expectEqual(0, try lintZ035WithFiles(&.{
+            .{ .name = "test.zig", .data = source },
+        }, "test.zig"));
+    }
 }
 
 test "Z035: mutable alias target is not suggested" {
