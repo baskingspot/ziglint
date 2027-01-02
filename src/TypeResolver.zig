@@ -62,6 +62,29 @@ const ResolveKey = struct {
     node: Ast.Node.Index,
 };
 
+/// Brent cycle detector over declaration node identities. O(1) memory and no
+/// fixed depth cap for iterative alias walks.
+const NodeCycle = struct {
+    tortoise: Ast.Node.Index,
+    power: usize = 1,
+    lam: usize = 0,
+
+    fn init(node: Ast.Node.Index) NodeCycle {
+        return .{ .tortoise = node };
+    }
+
+    fn advance(self: *NodeCycle, node: Ast.Node.Index) bool {
+        self.lam += 1;
+        if (node == self.tortoise) return true;
+        if (self.lam == self.power) {
+            self.tortoise = node;
+            self.power *= 2;
+            self.lam = 0;
+        }
+        return false;
+    }
+};
+
 allocator: Allocator,
 graph: *ModuleGraph,
 /// TypeInfos owned by pointer, slice, and optional children. Method lookup
@@ -976,11 +999,14 @@ fn findMethodInFileAsStruct(
     const tree = &mod.tree;
 
     var current_name = method_name;
-    var tortoise = method_name;
-    var power: usize = 1;
-    var lam: usize = 0;
+    var cycle: ?NodeCycle = null;
     while (true) {
         const root = self.findRootDecl(tree, current_name) orelse return null;
+        if (cycle) |*seen| {
+            if (seen.advance(root.node)) return null;
+        } else {
+            cycle = .init(root.node);
+        }
         const decl = root.node;
         const tag = tree.nodeTag(decl);
         if (tag == .fn_decl) {
@@ -1012,15 +1038,7 @@ fn findMethodInFileAsStruct(
         if (init_tag != .identifier) return null;
 
         // It's an alias like `const ArrayListUnmanaged = ArrayList;`.
-        const next_name = tokenText(tree, tree.nodeMainToken(init_node));
-        lam += 1;
-        if (mem.eql(u8, tortoise, next_name)) return null;
-        if (lam == power) {
-            tortoise = next_name;
-            power *= 2;
-            lam = 0;
-        }
-        current_name = next_name;
+        current_name = tokenText(tree, tree.nodeMainToken(init_node));
     }
 }
 
@@ -1240,9 +1258,7 @@ fn resolveRootIdentifierType(
     module_path: []const u8,
 ) TypeInfo {
     var current = root;
-    var tortoise = root.node;
-    var power: usize = 1;
-    var lam: usize = 0;
+    var cycle = NodeCycle.init(root.node);
     while (true) {
         const tag = tree.nodeTag(current.node);
         switch (tag) {
@@ -1253,20 +1269,8 @@ fn resolveRootIdentifierType(
             => {
                 const var_decl = tree.fullVarDecl(current.node) orelse return .unknown;
                 if (var_decl.ast.type_node.unwrap()) |type_node| {
-                    if (tree.nodeTag(type_node) == .identifier) {
-                        const next_name = tokenText(tree, tree.nodeMainToken(type_node));
-                        if (self.findRootDecl(tree, next_name)) |next_root| {
-                            lam += 1;
-                            if (next_root.node == tortoise) return .unknown;
-                            if (lam == power) {
-                                tortoise = next_root.node;
-                                power *= 2;
-                                lam = 0;
-                            }
-                            current = next_root;
-                            continue;
-                        }
-                    }
+                    // An explicitly typed value has the type named by its
+                    // annotation; it is not itself a type alias.
                     return self.resolveNodeType(tree, type_node, module_path);
                 }
 
@@ -1293,13 +1297,7 @@ fn resolveRootIdentifierType(
                 if (init_tag == .identifier) {
                     const next_name = tokenText(tree, tree.nodeMainToken(init_node));
                     if (self.findRootDecl(tree, next_name)) |next_root| {
-                        lam += 1;
-                        if (next_root.node == tortoise) return .unknown;
-                        if (lam == power) {
-                            tortoise = next_root.node;
-                            power *= 2;
-                            lam = 0;
-                        }
+                        if (cycle.advance(next_root.node)) return .unknown;
                         current = next_root;
                         continue;
                     }
@@ -3034,12 +3032,12 @@ fn rootVarDeclIsTypeRef(
     module_path: []const u8,
 ) bool {
     var current = root;
-    var tortoise = root.node;
-    var power: usize = 1;
-    var lam: usize = 0;
+    var cycle = NodeCycle.init(root.node);
     while (true) {
         const var_decl = tree.fullVarDecl(current.node) orelse return false;
         if (var_decl.ast.type_node.unwrap()) |type_node| {
+            // An explicitly typed value is not a type alias unless its type
+            // annotation is the `type` keyword.
             if (tree.nodeTag(type_node) == .identifier) {
                 return mem.eql(u8, tokenText(tree, tree.nodeMainToken(type_node)), "type");
             }
@@ -3053,29 +3051,30 @@ fn rootVarDeclIsTypeRef(
         const next_name = tokenText(tree, tree.nodeMainToken(init_node));
         if (resolvePrimitiveType(next_name) != null or mem.eql(u8, next_name, "type")) return true;
         const next_root = self.findRootDecl(tree, next_name) orelse {
-            if (next_name.len > 0 and std.ascii.isUpper(next_name[0]) and
-                !mem.eql(u8, next_name, "Self"))
-            {
-                if (self.resolveLocalAlias(tree, init_node, next_name, module_path)) |info| {
-                    return isTypeInfo(info);
-                }
-            }
-            return false;
+            return self.localAliasIsTypeRef(tree, init_node, next_name, module_path);
         };
         switch (tree.nodeTag(next_root.node)) {
             .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
-                lam += 1;
-                if (next_root.node == tortoise) return false;
-                if (lam == power) {
-                    tortoise = next_root.node;
-                    power *= 2;
-                    lam = 0;
-                }
+                if (cycle.advance(next_root.node)) return false;
                 current = next_root;
             },
-            else => return false,
+            else => return self.localAliasIsTypeRef(tree, init_node, next_name, module_path),
         }
     }
+}
+
+fn localAliasIsTypeRef(
+    self: *TypeResolver,
+    tree: *const Ast,
+    use_node: Ast.Node.Index,
+    name: []const u8,
+    module_path: []const u8,
+) bool {
+    if (name.len == 0 or !std.ascii.isUpper(name[0]) or mem.eql(u8, name, "Self")) {
+        return false;
+    }
+    const info = self.resolveLocalAlias(tree, use_node, name, module_path) orelse return false;
+    return isTypeInfo(info);
 }
 
 fn isTypeInfo(info: TypeInfo) bool {
@@ -3264,6 +3263,62 @@ test "resolveNodeType and isTypeRef agree on type-alias cycles" {
 
     try testing.expect(resolver.typeOf(path, use_init) == .unknown);
     try testing.expect(!resolver.isTypeRef(path, use_init));
+}
+
+test "resolveNodeType and isTypeRef distinguish explicit typed values" {
+    const source =
+        \\const T = struct { pub const member = 1; };
+        \\const x: T = .{};
+        \\const y = x;
+    ;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+    const mod = graph.getModule(path).?;
+    const root_decls = mod.tree.rootDecls();
+    const y_decl = mod.tree.fullVarDecl(root_decls[2]).?;
+    const y_init = y_decl.ast.init_node.unwrap().?;
+
+    try testing.expect(resolver.typeOf(path, y_init) == .user_type);
+    try testing.expect(!resolver.isTypeRef(path, y_init));
+    try testing.expect(resolver.typeOf(path, root_decls[1]) == .user_type);
+    try testing.expect(!resolver.isTypeRef(path, root_decls[1]));
+}
+
+test "isTypeRef: local alias resolves when root name is not a variable" {
+    const source =
+        \\fn Foo() void {}
+        \\fn f() void {
+        \\    const Foo = struct {};
+        \\    const value = Foo;
+        \\}
+    ;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+    const mod = graph.getModule(path).?;
+    var value_init: ?Ast.Node.Index = null;
+    for (0..mod.tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        const var_decl = mod.tree.fullVarDecl(node) orelse continue;
+        if (!tokenIs(&mod.tree, var_decl.ast.mut_token + 1, "value")) continue;
+        value_init = var_decl.ast.init_node.unwrap();
+        break;
+    }
+
+    try testing.expect(resolver.isTypeRef(path, value_init.?));
 }
 
 test "resolve primitive types" {
