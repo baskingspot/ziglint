@@ -1258,7 +1258,7 @@ fn resolveRootIdentifierType(
     module_path: []const u8,
 ) TypeInfo {
     var current = root;
-    var cycle = NodeCycle.init(root.node);
+    var cycle: NodeCycle = .init(root.node);
     while (true) {
         const tag = tree.nodeTag(current.node);
         switch (tag) {
@@ -3032,7 +3032,7 @@ fn rootVarDeclIsTypeRef(
     module_path: []const u8,
 ) bool {
     var current = root;
-    var cycle = NodeCycle.init(root.node);
+    var cycle: NodeCycle = .init(root.node);
     while (true) {
         const var_decl = tree.fullVarDecl(current.node) orelse return false;
         if (var_decl.ast.type_node.unwrap()) |type_node| {
@@ -3293,9 +3293,10 @@ test "resolveNodeType and isTypeRef distinguish explicit typed values" {
 
 test "isTypeRef: local alias resolves when root name is not a variable" {
     const source =
+        \\const T = struct {};
         \\fn Foo() void {}
         \\fn f() void {
-        \\    const Foo = struct {};
+        \\    const Foo = T;
         \\    const value = Foo;
         \\}
     ;
