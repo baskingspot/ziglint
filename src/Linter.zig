@@ -9923,6 +9923,15 @@ test "Z041: resolve optimize fields in build options" {
     try testing.expectEqual(2, linter.diagnosticCount(.Z041));
 }
 
+test "Z041: installed std supplies the optimize field type" {
+    try testing.expectEqual(1, try lintWithInstalledStd(.Z041,
+        \\const std = @import("std");
+        \\pub fn build(b: *std.Build) void {
+        \\    _ = b.createModule(.{ .optimize = .ReleaseFast });
+        \\}
+    ));
+}
+
 test "Z041: distinguish static calls from value receivers" {
     try testing.expectEqual(1, try lintWithSemantics(.Z041,
         \\const std = @import("std");
@@ -11717,15 +11726,6 @@ test "Z038: installed std supplies the Timestamp constructor return type" {
         \\const std = @import("std");
         \\const Io = std.Io;
         \\pub const start = Io.Timestamp.fromNanoseconds(0);
-    ));
-}
-
-test "Z041: installed std supplies the optimize field type" {
-    try testing.expectEqual(1, try lintWithInstalledStd(.Z041,
-        \\const std = @import("std");
-        \\pub fn build(b: *std.Build) void {
-        \\    _ = b.createModule(.{ .optimize = .ReleaseFast });
-        \\}
     ));
 }
 
