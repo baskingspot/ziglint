@@ -61,8 +61,19 @@ const Document = struct {
 
         const config = if (path.len == 0)
             Config{}
-        else
-            Config.load(config_arena.allocator(), io, path) catch Config{};
+        else config: {
+            // The CLI does not load config for LSP. Report a parse error on
+            // stderr and keep running with defaults, as the LSP did before.
+            var diagnostic_buf: [4096]u8 = undefined;
+            var diagnostic_writer = Io.File.stderr().writer(io, &diagnostic_buf);
+            defer diagnostic_writer.interface.flush() catch {};
+            break :config Config.loadWithDiagnostic(
+                config_arena.allocator(),
+                io,
+                path,
+                &diagnostic_writer.interface,
+            ) catch Config{};
+        };
 
         self.* = .{
             .allocator = allocator,

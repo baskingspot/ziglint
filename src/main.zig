@@ -96,6 +96,11 @@ fn run(
     };
     config.environ_map = environ_map;
 
+    if (config.lsp) {
+        try lsp_server.run(gpa, io, environ_map);
+        return 0;
+    }
+
     var json_buf: [64 * 1024]u8 = undefined;
     var json_writer = Io.File.stdout().writer(io, &json_buf);
     if (config.output_format == .json) config.json_writer = &json_writer.interface;
@@ -112,11 +117,6 @@ fn run(
         error.InvalidConfig => return 1,
         error.OutOfMemory => return err,
     };
-
-    if (config.lsp) {
-        try lsp_server.run(gpa, io, environ_map);
-        return 0;
-    }
 
     if (config.format) {
         if (!config.stdin) resolvePaths(&config);
