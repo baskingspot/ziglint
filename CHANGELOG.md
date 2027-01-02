@@ -7,6 +7,9 @@ Changes a user of ziglint notices, newest first, in the
 
 ### Fixed
 
+- An invalid `.ziglint.zon` fails the run with a diagnostic naming the file and
+  location instead of falling back to default rules. A missing file still
+  selects the default config.
 - The experimental Zed extension builds for `wasm32-wasip2`, so Zed remote
   hosts can load `extension.wasm` instead of rejecting it as a core module.
 

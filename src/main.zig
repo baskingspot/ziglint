@@ -77,12 +77,24 @@ pub fn main(init: process.Init) !u8 {
     var args: cli.Args = try .initAllocator(init.minimal.args, allocator);
     defer args.deinit();
 
-    var config = parseArgs(allocator, &args, stderr) catch |err| switch (err) {
+    return run(allocator, init.gpa, io, &args, init.environ_map, use_color, stderr);
+}
+
+fn run(
+    allocator: Allocator,
+    gpa: Allocator,
+    io: Io,
+    args: *cli.Args,
+    environ_map: *const process.Environ.Map,
+    use_color: bool,
+    stderr: *Io.Writer,
+) !u8 {
+    var config = parseArgs(allocator, args, stderr) catch |err| switch (err) {
         error.HelpOrVersion => return 0,
         error.InvalidArgs => return 1,
         else => return err,
     };
-    config.environ_map = init.environ_map;
+    config.environ_map = environ_map;
 
     var json_buf: [64 * 1024]u8 = undefined;
     var json_writer = Io.File.stdout().writer(io, &json_buf);
@@ -91,10 +103,18 @@ pub fn main(init: process.Init) !u8 {
 
     // Load config file from first CLI path (or current directory)
     const start_path = if (config.paths.len > 0) config.paths[0] else null;
-    config.file_config = FileConfig.load(allocator, io, start_path) catch .{};
+    config.file_config = FileConfig.loadWithDiagnostic(
+        allocator,
+        io,
+        start_path,
+        stderr,
+    ) catch |err| switch (err) {
+        error.InvalidConfig => return 1,
+        error.OutOfMemory => return err,
+    };
 
     if (config.lsp) {
-        try lsp_server.run(init.gpa, io, init.environ_map);
+        try lsp_server.run(gpa, io, environ_map);
         return 0;
     }
 
@@ -109,7 +129,7 @@ pub fn main(init: process.Init) !u8 {
     }
 
     if (config.explain_rule != null or config.list_rules) {
-        return printRuleHelp(io, &config, init.environ_map);
+        return printRuleHelp(io, &config, environ_map);
     }
 
     applyOnlyRules(&config);
@@ -1958,4 +1978,52 @@ test "exitCode maps findings to status 1" {
     try testing.expectEqual(@as(u8, 0), exitCode(0));
     try testing.expectEqual(@as(u8, 1), exitCode(1));
     try testing.expectEqual(@as(u8, 1), exitCode(7));
+}
+
+fn runCliWithConfig(config_source: []const u8, stderr: *Io.Writer) !u8 {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = ".ziglint.zon",
+        .data = config_source,
+    });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+
+    var args: cli.Args = .fromSlice(&.{root});
+    var environ_map: process.Environ.Map = .init(testing.allocator);
+    defer environ_map.deinit();
+    var arena_state: heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    return run(
+        arena_state.allocator(),
+        testing.allocator,
+        testing.io,
+        &args,
+        &environ_map,
+        false,
+        stderr,
+    );
+}
+
+test "CLI rejects an invalid config with exit 1 and a diagnostic" {
+    var stderr_buf: [2048]u8 = undefined;
+    var stderr: Io.Writer = .fixed(&stderr_buf);
+
+    const status = try runCliWithConfig(".{ .rules = ", &stderr);
+
+    try testing.expectEqual(@as(u8, 1), status);
+    try testing.expect(mem.find(u8, stderr.buffered(), ".ziglint.zon") != null);
+    try testing.expect(mem.find(u8, stderr.buffered(), "error:") != null);
+}
+
+test "CLI rejects an unknown config key with exit 1 and a diagnostic" {
+    var stderr_buf: [2048]u8 = undefined;
+    var stderr: Io.Writer = .fixed(&stderr_buf);
+
+    const status = try runCliWithConfig(".{ .exclude = .{ \"src\" } }\n", &stderr);
+
+    try testing.expectEqual(@as(u8, 1), status);
+    try testing.expect(mem.find(u8, stderr.buffered(), ".ziglint.zon") != null);
+    try testing.expect(mem.find(u8, stderr.buffered(), "unexpected field 'exclude'") != null);
 }
