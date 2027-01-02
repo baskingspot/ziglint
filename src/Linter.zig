@@ -19,6 +19,7 @@ const ModuleGraph = @import("ModuleGraph.zig");
 const rules = @import("rules.zig");
 const token_text = @import("token_text.zig");
 const TypeResolver = @import("TypeResolver.zig");
+const zig_env = @import("zig_env.zig");
 
 pub const DeprecationKey = struct {
     module_path_hash: u64,
@@ -10200,37 +10201,9 @@ test "Z011: detect deprecated type function alias" {
 }
 
 test "Z011: detect deprecated stdlib function (ArrayListUnmanaged)" {
-
-    // Detect zig lib path by running zig env
-    const zig_lib_path = blk: {
-        const result = std.process.run(testing.allocator, testing.io, .{
-            .argv = &.{ "zig", "env" },
-            .stdout_limit = .limited(64 * 1024),
-            .stderr_limit = .limited(4 * 1024),
-        }) catch break :blk null;
-        defer testing.allocator.free(result.stdout);
-        defer testing.allocator.free(result.stderr);
-
-        switch (result.term) {
-            .exited => |code| if (code != 0) break :blk null,
-            else => break :blk null,
-        }
-
-        const needle = ".lib_dir = \"";
-        const start_idx = mem.find(u8, result.stdout, needle) orelse break :blk null;
-        const value_start = start_idx + needle.len;
-        const end_idx = mem.findPos(
-            u8,
-            result.stdout,
-            value_start,
-            "\"",
-        ) orelse break :blk null;
-        break :blk testing.allocator.dupe(u8, result.stdout[value_start..end_idx]) catch null;
-    };
-
-    // Skip test if zig isn't available
-    if (zig_lib_path == null) return;
-    defer testing.allocator.free(zig_lib_path.?);
+    const zig_lib_path = (try zig_env.detect(testing.allocator, testing.io)) orelse
+        return error.MissingZigLibDir;
+    defer testing.allocator.free(zig_lib_path);
 
     const source =
         \\const std = @import("std");
@@ -10764,48 +10737,18 @@ test "Z011: detect deprecated type function in type positions" {
     try testing.expectEqual(6, linter.diagnosticCount(.Z011));
 }
 
-test "Z011: deprecated stdlib corpus - real Zig 0.15.2 deprecations" {
-    const builtin = @import("builtin");
-    if (builtin.zig_version.major == 0 and builtin.zig_version.minor >= 16) return;
+test "Z011: deprecated stdlib corpus - real Zig 0.17.1 deprecations" {
+    const zig_lib_path = (try zig_env.detect(testing.allocator, testing.io)) orelse
+        return error.MissingZigLibDir;
+    defer testing.allocator.free(zig_lib_path);
 
-    // Detect zig lib path by running zig env
-    const zig_lib_path = blk: {
-        const result = std.process.run(testing.allocator, testing.io, .{
-            .argv = &.{ "zig", "env" },
-            .stdout_limit = .limited(64 * 1024),
-            .stderr_limit = .limited(4 * 1024),
-        }) catch break :blk null;
-        defer testing.allocator.free(result.stdout);
-        defer testing.allocator.free(result.stderr);
-
-        switch (result.term) {
-            .exited => |code| if (code != 0) break :blk null,
-            else => break :blk null,
-        }
-
-        const needle = ".lib_dir = \"";
-        const start_idx = mem.find(u8, result.stdout, needle) orelse break :blk null;
-        const value_start = start_idx + needle.len;
-        const end_idx = mem.findPos(
-            u8,
-            result.stdout,
-            value_start,
-            "\"",
-        ) orelse break :blk null;
-        break :blk testing.allocator.dupe(u8, result.stdout[value_start..end_idx]) catch null;
-    };
-
-    // Skip test if zig isn't available
-    if (zig_lib_path == null) return;
-    defer testing.allocator.free(zig_lib_path.?);
-
-    // Test cases: each uses a real deprecated function from Zig 0.15.2 stdlib
+    // Each case uses a real deprecated declaration in the installed Zig 0.17
+    // standard library. The installed standard library is the corpus: the
+    // test must fail if these declarations stop reporting.
     const test_cases = [_]struct {
         name: []const u8,
         source: [:0]const u8,
-        expected_count: usize, // Minimum number of Z011 warnings expected
-        skip: bool = false, // Skip test if true (for known issues)
-        skip_reason: []const u8 = "",
+        expected_count: usize,
     }{
         .{
             .name = "std.mem.copyBackwards",
@@ -10820,50 +10763,22 @@ test "Z011: deprecated stdlib corpus - real Zig 0.15.2 deprecations" {
             .expected_count = 1,
         },
         .{
-            .name = "std.meta.intToEnum",
+            .name = "std.mem.indexOf",
             .source =
             \\const std = @import("std");
-            \\const MyEnum = enum { a, b, c };
-            \\pub fn main() !void {
-            \\    _ = try std.meta.intToEnum(MyEnum, 1);
-            \\}
-            ,
-            .expected_count = 1,
-            .skip = true,
-            .skip_reason = "No longer deprecated in Zig 0.16 stdlib",
-        },
-        .{
-            .name = "std.meta.TagPayload",
-            .source =
-            \\const std = @import("std");
-            \\const U = union(enum) { a: u32, b: []const u8 };
             \\pub fn main() void {
-            \\    const T = std.meta.TagPayload(U, U.a);
-            \\    _ = T;
+            \\    _ = std.mem.indexOf(u8, "abc", "b");
             \\}
             ,
             .expected_count = 1,
         },
         .{
-            .name = "std.meta.TagPayloadByName",
+            .name = "std.meta.fieldInfo",
             .source =
             \\const std = @import("std");
-            \\const U = union(enum) { a: u32, b: []const u8 };
+            \\const Point = struct { x: u8 };
             \\pub fn main() void {
-            \\    const T = std.meta.TagPayloadByName(U, "a");
-            \\    _ = T;
-            \\}
-            ,
-            .expected_count = 1,
-        },
-        .{
-            .name = "std.enums.nameCast",
-            .source =
-            \\const std = @import("std");
-            \\const E = enum { foo, bar };
-            \\pub fn main() void {
-            \\    const e = std.enums.nameCast(E, .foo);
-            \\    _ = e;
+            \\    _ = std.meta.fieldInfo(Point, .x);
             \\}
             ,
             .expected_count = 1,
@@ -10880,16 +10795,6 @@ test "Z011: deprecated stdlib corpus - real Zig 0.15.2 deprecations" {
             .expected_count = 1,
         },
         .{
-            .name = "std.Io.null_writer",
-            .source =
-            \\const std = @import("std");
-            \\pub fn main() void {
-            \\    _ = std.Io.null_writer;
-            \\}
-            ,
-            .expected_count = 1,
-        },
-        .{
             .name = "std.ArrayListAligned",
             .source =
             \\const std = @import("std");
@@ -10900,34 +10805,35 @@ test "Z011: deprecated stdlib corpus - real Zig 0.15.2 deprecations" {
             .expected_count = 1,
         },
         .{
-            .name = "std.fs.File.readToEndAlloc",
+            .name = "std.debug.runtime_safety",
             .source =
             \\const std = @import("std");
-            \\pub fn main() !void {
-            \\    const file = try std.fs.cwd().openFile("test.txt", .{});
-            \\    defer file.close();
-            \\    _ = try file.readToEndAlloc(std.heap.page_allocator, 1024);
+            \\pub fn main() void {
+            \\    _ = std.debug.runtime_safety;
             \\}
             ,
             .expected_count = 1,
-            .skip = true,
-            .skip_reason = "TypeResolver cannot resolve types of local variables " ++
-                "(requires flow analysis)",
         },
         .{
-            .name = "std.fs.File.deprecatedReader",
+            .name = "std.fs.path.basename",
             .source =
             \\const std = @import("std");
-            \\pub fn main() !void {
-            \\    const file = try std.fs.cwd().openFile("test.txt", .{});
-            \\    defer file.close();
-            \\    _ = file.deprecatedReader();
+            \\pub fn main() void {
+            \\    _ = std.fs.path.basename("a/b");
             \\}
             ,
             .expected_count = 1,
-            .skip = true,
-            .skip_reason = "TypeResolver cannot resolve types of local variables " ++
-                "(requires flow analysis)",
+        },
+        .{
+            .name = "std.fmt.bufPrint",
+            .source =
+            \\const std = @import("std");
+            \\pub fn main() void {
+            \\    var buf: [8]u8 = undefined;
+            \\    _ = std.fmt.bufPrint(&buf, "x", .{});
+            \\}
+            ,
+            .expected_count = 1,
         },
     };
 
@@ -10935,11 +10841,6 @@ test "Z011: deprecated stdlib corpus - real Zig 0.15.2 deprecations" {
     defer tmp_dir.cleanup();
 
     for (test_cases) |tc| {
-        if (tc.skip) {
-            print("Test case '{s}': SKIP ({s})\n", .{ tc.name, tc.skip_reason });
-            continue;
-        }
-
         try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = tc.source });
         const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
         defer testing.allocator.free(path);
@@ -10970,10 +10871,10 @@ test "Z011: deprecated stdlib corpus - real Zig 0.15.2 deprecations" {
         }
 
         print(
-            "Test case '{s}': expected >={d}, got {d} ",
+            "Test case '{s}': expected {d}, got {d} ",
             .{ tc.name, tc.expected_count, z011_count },
         );
-        if (z011_count < tc.expected_count) {
+        if (z011_count != tc.expected_count) {
             print("FAIL\n", .{});
             print("  All diagnostics:\n", .{});
             for (linter.diagnostics.items) |d| {
@@ -10982,7 +10883,7 @@ test "Z011: deprecated stdlib corpus - real Zig 0.15.2 deprecations" {
         } else {
             print("PASS\n", .{});
         }
-        try testing.expect(z011_count >= tc.expected_count);
+        try testing.expectEqual(tc.expected_count, z011_count);
     }
 }
 
