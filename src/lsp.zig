@@ -618,10 +618,18 @@ fn lintDocument(
     if (document.path.len != 0) {
         graph = createGraph(arena, io, document.path, zig_lib_path, environ_map);
         if (graph) |module_graph| {
-            const type_resolver = arena.create(TypeResolver) catch null;
-            if (type_resolver) |resolver_value| {
-                resolver_value.* = TypeResolver.init(arena, module_graph);
-                resolver = resolver_value;
+            // The editor buffer can differ from disk. Align the graph tree
+            // with the text the linter parses before any node-index lookup.
+            const buffer_applied = if (module_graph.setModuleSource(
+                document.path,
+                document.text,
+            )) |_| true else |_| false;
+            if (buffer_applied) {
+                const type_resolver = arena.create(TypeResolver) catch null;
+                if (type_resolver) |resolver_value| {
+                    resolver_value.* = TypeResolver.init(arena, module_graph);
+                    resolver = resolver_value;
+                }
             }
         }
     }
@@ -844,6 +852,45 @@ fn uriToPath(allocator: Allocator, uri: []const u8) !?[]u8 {
 
     const result = try path.toOwnedSlice(allocator);
     return result;
+}
+
+test "lintDocument uses the unsaved buffer tree for semantics" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "buffer.zig",
+        .data = "pub fn main() void {}\n",
+    });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "buffer.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    const buffer_source =
+        \\const std = @import("std");
+        \\const testing = std.testing;
+        \\pub fn main() void {
+        \\    _ = std;
+        \\}
+        \\test "check" {
+        \\    try std.testing.expect(true);
+        \\}
+    ;
+    const document = try Document.init(
+        testing.allocator,
+        testing.io,
+        "file:///tmp/buffer.zig",
+        buffer_source,
+        2,
+        path,
+        null,
+    );
+    defer document.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var linted = lintDocument(arena_state.allocator(), testing.io, document, null, null);
+    defer linted.deinit();
+    try testing.expect(linted.resolver != null);
+    linted.linter.lint();
 }
 
 test "uriToPath decodes a file URI" {

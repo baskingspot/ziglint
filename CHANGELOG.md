@@ -7,6 +7,9 @@ Changes a user of ziglint notices, newest first, in the
 
 ### Fixed
 
+- The language server applies unsaved editor buffers to the module graph
+  before resolving types, so an edited file no longer resolves against stale
+  disk node positions.
 - Z035 no longer suggests an alias when any prefix of the qualified path
   resolves to a `var`; later writes would make the alias hold a stale snapshot.
   For an unresolved import, a file-wide write to the aliased path or a prefix
