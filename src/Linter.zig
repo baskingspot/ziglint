@@ -16929,3 +16929,30 @@ test "Z045: allow comptime on a runtime local variable" {
     linter.lint();
     try testing.expectEqual(0, linter.diagnosticCount(.Z045));
 }
+
+fn typeAliasChainSource(allocator: Allocator, alias_count: usize) ![:0]u8 {
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(allocator);
+    try source.appendSlice(allocator, "const T1 = struct { pub const member = 1; };\n");
+    var i: usize = 2;
+    while (i <= alias_count) : (i += 1) {
+        const line = try allocator.print("const T{d} = T{d};\n", .{ i, i - 1 });
+        defer allocator.free(line);
+        try source.appendSlice(allocator, line);
+    }
+    const use_line = try allocator.print(
+        "fn f() void {{\n    _ = T{d}.member;\n}}\n",
+        .{alias_count},
+    );
+    defer allocator.free(use_line);
+    try source.appendSlice(allocator, use_line);
+    return allocator.dupeSentinel(u8, source.items, 0);
+}
+
+test "Z027: long type-alias chain remains a type reference" {
+    for ([_]usize{ 64, 2048 }) |alias_count| {
+        const source = try typeAliasChainSource(testing.allocator, alias_count);
+        defer testing.allocator.free(source);
+        try testing.expectEqual(0, try lintWithSemantics(.Z027, source));
+    }
+}

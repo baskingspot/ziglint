@@ -52,10 +52,9 @@ const MethodKeyContext = struct {
 
 const MethodCache = stdx.swiss.Custom(MethodKeyContext, MethodKey, CachedMethod);
 
-/// A self-referential declaration (`const testing = testing;`, `const a = b;
-/// const b = a;`) would otherwise recurse until the stack overflows. The
-/// static stack holds the nodes currently being resolved; re-entering one
-/// returns unknown. Hitting the cap is treated the same as a cycle.
+/// General recursive resolution is bounded; type alias paths themselves are
+/// walked iteratively. Re-entering an active node or exceeding this guard
+/// returns unknown consistently from both `resolveNodeType` and `nodeIsTypeRef`.
 const max_resolve_depth = 64;
 
 const ResolveKey = struct {
@@ -79,9 +78,7 @@ optimize_std_supported: ?bool = null,
 /// One-entry cache for the declaration index of the tree in use.
 last_decl_tree: ?*const Ast,
 last_decl_index: ?*const ModuleGraph.DeclIndex,
-/// Guards `resolveLocalAlias` against a self-referential decl chain.
-local_alias_depth: u8,
-/// Call stack of nodes being resolved, used to stop declaration cycles.
+/// Call stack of nodes being resolved, used to stop general recursion cycles.
 resolving: [max_resolve_depth]ResolveKey,
 resolving_len: usize,
 
@@ -260,7 +257,6 @@ pub fn init(allocator: Allocator, graph: *ModuleGraph) TypeResolver {
         .owned_types = .empty,
         .owned_paths = .empty,
         .method_cache = .initContext(.{}),
-        .local_alias_depth = 0,
         .resolving = undefined,
         .resolving_len = 0,
         .last_decl_tree = null,
@@ -967,62 +963,65 @@ fn findMethodInModuleUncached(
     return self.findMethodInType(tree, type_node, method_name, mod.path);
 }
 
-/// For file-as-struct modules (like fs/File.zig), look for methods in root declarations.
+/// For file-as-struct modules (like fs/File.zig), look for methods in root
+/// declarations. Follows root aliases without a depth cap, using Brent's
+/// cycle check on declaration names.
 fn findMethodInFileAsStruct(
     self: *TypeResolver,
     module_path: []const u8,
     method_name: []const u8,
 ) ?MethodDef {
-    return self.findMethodInFileAsStructDepth(module_path, method_name, 0);
-}
-
-fn findMethodInFileAsStructDepth(
-    self: *TypeResolver,
-    module_path: []const u8,
-    method_name: []const u8,
-    depth: usize,
-) ?MethodDef {
-    if (depth > 8) return null;
     self.graph.addModulePublic(module_path);
     const mod = self.graph.getModule(module_path) orelse return null;
     const tree = &mod.tree;
 
-    const root = self.findRootDecl(tree, method_name) orelse return null;
-    const decl = root.node;
-    const tag = tree.nodeTag(decl);
-    if (tag == .fn_decl) {
-        return .{
-            .module_path = mod.path,
-            .node = decl,
-            .name_token = root.name_token,
-        };
-    }
-    if (tag != .simple_var_decl and tag != .aligned_var_decl and
-        tag != .local_var_decl and tag != .global_var_decl) return null;
+    var current_name = method_name;
+    var tortoise = method_name;
+    var power: usize = 1;
+    var lam: usize = 0;
+    while (true) {
+        const root = self.findRootDecl(tree, current_name) orelse return null;
+        const decl = root.node;
+        const tag = tree.nodeTag(decl);
+        if (tag == .fn_decl) {
+            return .{
+                .module_path = mod.path,
+                .node = decl,
+                .name_token = root.name_token,
+            };
+        }
+        if (tag != .simple_var_decl and tag != .aligned_var_decl and
+            tag != .local_var_decl and tag != .global_var_decl) return null;
 
-    // Handle const declarations (may be aliases to functions)
-    const var_decl = tree.fullVarDecl(decl) orelse return null;
-    const init_node = var_decl.ast.init_node.unwrap() orelse return null;
-    const init_tag = tree.nodeTag(init_node);
+        // Handle const declarations (may be aliases to functions)
+        const var_decl = tree.fullVarDecl(decl) orelse return null;
+        const init_node = var_decl.ast.init_node.unwrap() orelse return null;
+        const init_tag = tree.nodeTag(init_node);
 
-    if (init_tag == .identifier) {
-        // It's an alias like `const ArrayListUnmanaged = ArrayList;`
-        // Follow the alias to find the actual function
-        const alias_target = tokenText(tree, tree.nodeMainToken(init_node));
-        return self.findMethodInFileAsStructDepth(module_path, alias_target, depth + 1);
+        if (init_tag == .fn_decl) {
+            // Inline function definition
+            var buf: [1]Ast.Node.Index = undefined;
+            const fn_proto = tree.fullFnProto(&buf, init_node) orelse return null;
+            const fn_name_token = fn_proto.name_token orelse root.name_token;
+            return .{
+                .module_path = mod.path,
+                .node = init_node,
+                .name_token = fn_name_token,
+            };
+        }
+        if (init_tag != .identifier) return null;
+
+        // It's an alias like `const ArrayListUnmanaged = ArrayList;`.
+        const next_name = tokenText(tree, tree.nodeMainToken(init_node));
+        lam += 1;
+        if (mem.eql(u8, tortoise, next_name)) return null;
+        if (lam == power) {
+            tortoise = next_name;
+            power *= 2;
+            lam = 0;
+        }
+        current_name = next_name;
     }
-    if (init_tag == .fn_decl) {
-        // Inline function definition
-        var buf: [1]Ast.Node.Index = undefined;
-        const fn_proto = tree.fullFnProto(&buf, init_node) orelse return null;
-        const fn_name_token = fn_proto.name_token orelse root.name_token;
-        return .{
-            .module_path = mod.path,
-            .node = init_node,
-            .name_token = fn_name_token,
-        };
-    }
-    return null;
 }
 
 fn findTypeDecl(self: *TypeResolver, tree: *const Ast, type_name: []const u8) ?Ast.Node.Index {
@@ -1214,8 +1213,8 @@ fn resolveIdentifier(
         return .unknown;
     }
 
-    if (self.findDeclarationInModule(tree, name, module_path)) |decl_type| {
-        return decl_type;
+    if (self.findRootDecl(tree, name)) |root| {
+        return self.resolveRootIdentifierType(tree, root, module_path);
     }
 
     // A type alias declared inside a function (or container) is not a root
@@ -1231,6 +1230,88 @@ fn resolveIdentifier(
     return .unknown;
 }
 
+/// Resolve a root declaration through an alias chain iteratively. Brent's
+/// cycle check bounds memory and detects cycles without consuming recursion
+/// depth for each hop.
+fn resolveRootIdentifierType(
+    self: *TypeResolver,
+    tree: *const Ast,
+    root: RootDecl,
+    module_path: []const u8,
+) TypeInfo {
+    var current = root;
+    var tortoise = root.node;
+    var power: usize = 1;
+    var lam: usize = 0;
+    while (true) {
+        const tag = tree.nodeTag(current.node);
+        switch (tag) {
+            .simple_var_decl,
+            .aligned_var_decl,
+            .local_var_decl,
+            .global_var_decl,
+            => {
+                const var_decl = tree.fullVarDecl(current.node) orelse return .unknown;
+                if (var_decl.ast.type_node.unwrap()) |type_node| {
+                    if (tree.nodeTag(type_node) == .identifier) {
+                        const next_name = tokenText(tree, tree.nodeMainToken(type_node));
+                        if (self.findRootDecl(tree, next_name)) |next_root| {
+                            lam += 1;
+                            if (next_root.node == tortoise) return .unknown;
+                            if (lam == power) {
+                                tortoise = next_root.node;
+                                power *= 2;
+                                lam = 0;
+                            }
+                            current = next_root;
+                            continue;
+                        }
+                    }
+                    return self.resolveNodeType(tree, type_node, module_path);
+                }
+
+                const init_node = var_decl.ast.init_node.unwrap() orelse return .unknown;
+                const init_tag = tree.nodeTag(init_node);
+                if (isContainerDecl(init_tag)) {
+                    return .{ .user_type = .{
+                        .module_path = module_path,
+                        .name = tokenText(tree, current.name_token),
+                        .kind = .type_decl,
+                    } };
+                }
+                if (init_tag == .builtin_call_two or init_tag == .builtin_call_two_comma) {
+                    const main_token = tree.nodeMainToken(init_node);
+                    const builtin_name = tokenText(tree, main_token);
+                    if (mem.eql(u8, builtin_name, "@This")) {
+                        return .{ .user_type = .{
+                            .module_path = module_path,
+                            .name = tokenText(tree, current.name_token),
+                            .kind = .type_decl,
+                        } };
+                    }
+                }
+                if (init_tag == .identifier) {
+                    const next_name = tokenText(tree, tree.nodeMainToken(init_node));
+                    if (self.findRootDecl(tree, next_name)) |next_root| {
+                        lam += 1;
+                        if (next_root.node == tortoise) return .unknown;
+                        if (lam == power) {
+                            tortoise = next_root.node;
+                            power *= 2;
+                            lam = 0;
+                        }
+                        current = next_root;
+                        continue;
+                    }
+                }
+                return self.resolveNodeType(tree, init_node, module_path);
+            },
+            .fn_decl => return self.resolveFnDecl(tree, current.node, module_path),
+            else => return .unknown,
+        }
+    }
+}
+
 fn resolveLocalAlias(
     self: *TypeResolver,
     tree: *const Ast,
@@ -1238,10 +1319,6 @@ fn resolveLocalAlias(
     name: []const u8,
     module_path: []const u8,
 ) ?TypeInfo {
-    if (self.local_alias_depth >= 4) return null;
-    self.local_alias_depth += 1;
-    defer self.local_alias_depth -= 1;
-
     // Search only the top-level declaration that encloses the use site.
     // Two functions can each spell `const U = ...` differently.
     const target_token = tree.nodeMainToken(target_node);
@@ -1338,30 +1415,6 @@ fn resolvePrimitiveType(name: []const u8) ?TypeInfo.Primitive {
         .{ "anyopaque", .anyopaque },
     });
     return primitives.get(name);
-}
-
-fn findDeclarationInModule(
-    self: *TypeResolver,
-    tree: *const Ast,
-    name: []const u8,
-    module_path: []const u8,
-) ?TypeInfo {
-    const root = self.findRootDecl(tree, name) orelse return null;
-    const decl_node = root.node;
-    return switch (tree.nodeTag(decl_node)) {
-        .simple_var_decl,
-        .aligned_var_decl,
-        .local_var_decl,
-        .global_var_decl,
-        => self.resolveVarDeclWithName(
-            tree,
-            decl_node,
-            module_path,
-            tokenText(tree, root.name_token),
-        ),
-        .fn_decl => self.resolveFnDecl(tree, decl_node, module_path),
-        else => null,
-    };
 }
 
 fn resolveVarDecl(
@@ -2959,10 +3012,9 @@ fn identifierIsTypeRef(
     if (resolvePrimitiveType(name) != null) return true;
     if (mem.eql(u8, name, "type")) return true;
     if (self.findRootDecl(tree, name)) |root| {
-        const decl_node = root.node;
-        switch (tree.nodeTag(decl_node)) {
+        switch (tree.nodeTag(root.node)) {
             .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
-                return self.varDeclIsTypeRef(tree, decl_node, module_path);
+                return self.rootVarDeclIsTypeRef(tree, root, module_path);
             },
             else => {},
         }
@@ -2973,6 +3025,57 @@ fn identifierIsTypeRef(
         }
     }
     return false;
+}
+
+fn rootVarDeclIsTypeRef(
+    self: *TypeResolver,
+    tree: *const Ast,
+    root: RootDecl,
+    module_path: []const u8,
+) bool {
+    var current = root;
+    var tortoise = root.node;
+    var power: usize = 1;
+    var lam: usize = 0;
+    while (true) {
+        const var_decl = tree.fullVarDecl(current.node) orelse return false;
+        if (var_decl.ast.type_node.unwrap()) |type_node| {
+            if (tree.nodeTag(type_node) == .identifier) {
+                return mem.eql(u8, tokenText(tree, tree.nodeMainToken(type_node)), "type");
+            }
+            return false;
+        }
+        const init_node = var_decl.ast.init_node.unwrap() orelse return false;
+        const init_tag = tree.nodeTag(init_node);
+        if (isContainerDecl(init_tag)) return true;
+        if (init_tag != .identifier) return self.nodeIsTypeRef(tree, init_node, module_path);
+
+        const next_name = tokenText(tree, tree.nodeMainToken(init_node));
+        if (resolvePrimitiveType(next_name) != null or mem.eql(u8, next_name, "type")) return true;
+        const next_root = self.findRootDecl(tree, next_name) orelse {
+            if (next_name.len > 0 and std.ascii.isUpper(next_name[0]) and
+                !mem.eql(u8, next_name, "Self"))
+            {
+                if (self.resolveLocalAlias(tree, init_node, next_name, module_path)) |info| {
+                    return isTypeInfo(info);
+                }
+            }
+            return false;
+        };
+        switch (tree.nodeTag(next_root.node)) {
+            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
+                lam += 1;
+                if (next_root.node == tortoise) return false;
+                if (lam == power) {
+                    tortoise = next_root.node;
+                    power *= 2;
+                    lam = 0;
+                }
+                current = next_root;
+            },
+            else => return false,
+        }
+    }
 }
 
 fn isTypeInfo(info: TypeInfo) bool {
@@ -3044,6 +3147,123 @@ fn memberDeclIsType(
 fn builtinCallIsTypeRef(_: *TypeResolver, tree: *const Ast, node: Ast.Node.Index) bool {
     const builtin_name = tokenText(tree, tree.nodeMainToken(node));
     return mem.eql(u8, builtin_name, "@import") or isTypeReturningBuiltin(builtin_name);
+}
+
+fn functionAliasChainSource(allocator: Allocator, alias_count: usize) ![:0]u8 {
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(allocator);
+    try source.appendSlice(allocator, "pub fn target() void {}\n");
+    var i: usize = 1;
+    while (i < alias_count) : (i += 1) {
+        const line = try allocator.print("const a{d} = a{d};\n", .{ i, i + 1 });
+        defer allocator.free(line);
+        try source.appendSlice(allocator, line);
+    }
+    const last = try allocator.print(
+        "const a{d} = target;\n",
+        .{alias_count},
+    );
+    defer allocator.free(last);
+    try source.appendSlice(allocator, last);
+    return allocator.dupeSentinel(u8, source.items, 0);
+}
+
+fn typeAliasChainSource(allocator: Allocator, alias_count: usize) ![:0]u8 {
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(allocator);
+    try source.appendSlice(allocator, "const T1 = struct { pub const member = 1; };\n");
+    var i: usize = 2;
+    while (i <= alias_count) : (i += 1) {
+        const line = try allocator.print("const T{d} = T{d};\n", .{ i, i - 1 });
+        defer allocator.free(line);
+        try source.appendSlice(allocator, line);
+    }
+    const use_line = try allocator.print(
+        "const use = T{d};\n",
+        .{alias_count},
+    );
+    defer allocator.free(use_line);
+    try source.appendSlice(allocator, use_line);
+    return allocator.dupeSentinel(u8, source.items, 0);
+}
+
+test "findFnInCurrentModule: thousands-long alias chain" {
+    const source = try functionAliasChainSource(testing.allocator, 2048);
+    defer testing.allocator.free(source);
+
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+
+    try testing.expect(resolver.findFnInCurrentModule(path, "a1") != null);
+}
+
+test "findFnInCurrentModule: alias cycle terminates" {
+    const source =
+        \\const a = b;
+        \\const b = a;
+    ;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+
+    try testing.expect(resolver.findFnInCurrentModule(path, "a") == null);
+}
+
+test "resolveNodeType and isTypeRef agree on a thousands-long type-alias chain" {
+    const source = try typeAliasChainSource(testing.allocator, 2048);
+    defer testing.allocator.free(source);
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+    const mod = graph.getModule(path).?;
+    const use_decl = mod.tree.fullVarDecl(mod.tree.rootDecls()[mod.tree.rootDecls().len - 1]).?;
+    const use_init = use_decl.ast.init_node.unwrap().?;
+
+    try testing.expect(resolver.typeOf(path, use_init) == .user_type);
+    try testing.expect(resolver.isTypeRef(path, use_init));
+}
+
+test "resolveNodeType and isTypeRef agree on type-alias cycles" {
+    const source =
+        \\const A = B;
+        \\const B = A;
+        \\const use = A;
+    ;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "test.zig", .data = source });
+    const path = try tmp_dir.dir.realPathFileAlloc(testing.io, "test.zig", testing.allocator);
+    defer testing.allocator.free(path);
+    var graph: ModuleGraph = try .init(testing.allocator, testing.io, path, null);
+    defer graph.deinit();
+    var resolver: TypeResolver = .init(testing.allocator, &graph);
+    defer resolver.deinit();
+    const mod = graph.getModule(path).?;
+    const use_decl = mod.tree.fullVarDecl(mod.tree.rootDecls()[2]).?;
+    const use_init = use_decl.ast.init_node.unwrap().?;
+
+    try testing.expect(resolver.typeOf(path, use_init) == .unknown);
+    try testing.expect(!resolver.isTypeRef(path, use_init));
 }
 
 test "resolve primitive types" {
